@@ -54,3 +54,30 @@ The channels acceptance run needs a deployed gateway, an approved test number an
 - [`configuration.md`](../../packages/oracle-runtime-workers/docs/configuration.md) — every variable, binding and migration.
 - [`testing.md`](../../packages/oracle-runtime-workers/docs/testing.md) — what each suite proves.
 - [`operations.md`](../../packages/oracle-runtime-workers/docs/operations.md) — the runbook.
+
+## Try the Weather skill over MCP
+
+Start the example with `pnpm dev` and its local `.dev.vars`. For this public
+forecast demo, the required Matrix password and OpenRouter key can be any
+non-empty placeholders. Weather uses Open-Meteo and needs no user session.
+
+From another terminal, add the local Worker to an interactive Claude Code
+session with MCP Skills enabled (Claude Code 2.1.331 or later):
+
+```sh
+claude mcp add --scope local --transport http weather http://127.0.0.1:8787/mcp
+claude
+```
+
+Run `/weather:weather-brief Give me a two-day forecast for Cape Town`. The skill
+reads `references/forecast-format.md` and calls `get_weather_forecast`.
+A tools-only client can call the same public forecast operation directly.
+
+The example passes the bundled files to `WeatherPlugin` and explicitly selects
+the skill and tool with `publishPublicMcp`. The publication accepts the local
+origins in `src/index.ts`. Add your deployment's HTTPS origin when serving it
+elsewhere. Existing oracles opt in through `createOracleWorker({ publicMcp })`.
+Plugin authors supply original files under `skills` and implement
+`getPublicMcpTools` for stateless reads safe to expose to anonymous callers.
+User-specific and delegated handlers run through the regular oracle. A standalone
+Worker can import `createPublicMcpHandler` from `@ixo/oracle-runtime-workers/mcp`.

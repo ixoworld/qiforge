@@ -251,6 +251,8 @@ export {
   type PkcePair,
 } from './llm/chatgpt-oauth';
 
+type PublicMcpHandler = (request: Request) => Promise<Response> | Response;
+
 export interface CreateOracleWorkerOptions {
   config: OracleConfig;
   plugins?: OraclePlugin[];
@@ -284,6 +286,8 @@ export interface CreateOracleWorkerOptions {
    * env-selected provider is the default unless this names another.
    */
   decisionProviderPolicy?: RuntimeCoreOptions['decisionProviderPolicy'];
+  /** A publisher from the optional /mcp package entry point. Serves exactly /mcp. */
+  publicMcp?: (core: RuntimeCore) => PublicMcpHandler;
   /** Extra host routes mounted on the shell. */
   routes?: PluginRoute[];
   /** Host routes exempt from UCAN auth. */
@@ -383,6 +387,7 @@ export function createOracleWorker(
     return app;
   };
 
+  const publishers = new WeakMap<object, PublicMcpHandler>();
   const UserOracleDO = createUserOracleDO({
     core: coreFor,
     ...(opts.hooks ? { hooks: opts.hooks } : {}),
@@ -394,6 +399,14 @@ export function createOracleWorker(
     MatrixGatewayDO,
     core: coreFor,
     fetch: async (request, env, ctx) => {
+      if (opts.publicMcp && new URL(request.url).pathname === '/mcp') {
+        let publish = publishers.get(env);
+        if (!publish) {
+          publish = opts.publicMcp(coreFor(env));
+          publishers.set(env, publish);
+        }
+        return publish(request);
+      }
       // Make sure the Matrix bot is running; the call is idempotent and cheap
       // once started. Done in the background so it never delays a request.
       ctx.waitUntil(
