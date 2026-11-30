@@ -38,8 +38,13 @@ const oracle = createOracleWorker({
     new DrillPlugin(),
     ...BUNDLED_WORKERS_PLUGINS,
   ],
+  // Local dev and the devnet deployment (wrangler.devnet.jsonc).
   taskCardMcp: publishTaskCardMcp({
-    origins: ['http://localhost:8787', 'http://127.0.0.1:8787'],
+    origins: [
+      'http://localhost:8787',
+      'http://127.0.0.1:8787',
+      'https://mike-devnet-oracle.ixo-api.workers.dev',
+    ],
   }),
   publicMcp: publishPublicMcp({
     origins: ['http://localhost:8787', 'http://127.0.0.1:8787'],
