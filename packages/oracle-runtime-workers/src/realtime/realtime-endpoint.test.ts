@@ -20,9 +20,8 @@ import {
   TEST_BARE_DELEGATION,
   TEST_BROKEN_SESSION,
   TEST_GOOD_TOKEN,
+  TEST_HELD_TOKEN,
   TEST_MISSING_SESSION,
-  TEST_SLOW_AUTH_MS,
-  TEST_SLOW_TOKEN,
   TEST_USER_DID,
   type RealtimeTestDO,
 } from './test-do';
@@ -984,15 +983,19 @@ describe('RealtimeEndpoint before authentication', () => {
     const c = (await open(s)).client!;
     await c.next((f) => f.startsWith('0{'), 'OPEN');
     for (let i = 0; i < 5; i += 1)
-      c.ws.send(`40${JSON.stringify({ invocation: TEST_SLOW_TOKEN })}`);
+      c.ws.send(`40${JSON.stringify({ invocation: TEST_HELD_TOKEN })}`);
+    // Engine.IO answers a ping even before authentication. Its pong shows
+    // the entire burst reached the endpoint while the first check was pending.
+    c.ws.send('2');
+    await c.next((frame) => frame === '3', 'pong after CONNECT burst');
+    expect(await s.authenticationCount()).toBe(1);
+    expect(c.frames.filter((f) => f.startsWith('40'))).toHaveLength(0);
+    await s.finishHeldAuthentication();
     await c.next(isEvent('connected'), 'connected');
-    // Past the slow validation: any CONNECT that was let through would have
-    // finished by now.
-    await new Promise((r) => setTimeout(r, TEST_SLOW_AUTH_MS + 100));
     expect(await s.authenticationCount()).toBe(1);
     expect(c.frames.filter((f) => f.startsWith('40'))).toHaveLength(1);
     // Once authenticated, a CONNECT is acknowledged again without a new check.
-    c.ws.send(`40${JSON.stringify({ invocation: TEST_SLOW_TOKEN })}`);
+    c.ws.send(`40${JSON.stringify({ invocation: TEST_HELD_TOKEN })}`);
     await c.next(
       () => c.frames.filter((f) => f.startsWith('40')).length === 2,
       'second ack',

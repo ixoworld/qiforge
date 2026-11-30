@@ -85,7 +85,7 @@ new ExternalSkillsPlugin([
   capsuleSkillConnection({
     baseUrl: registryUrl,
     network: 'testnet',
-    mintRead: ownerDid => mintRegistryReadForOwner(ownerDid),
+    mintRead: (ownerDid) => mintRegistryReadForOwner(ownerDid),
   }),
 ]);
 ```
