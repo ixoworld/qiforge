@@ -320,6 +320,48 @@ it('checks invocation and any supplied delegation again after discovery', async 
   }
 });
 
+it('refuses the read when the credentials expire after the middleware check, without calling the object', async () => {
+  const h = await harness();
+  const expires = now() + 30;
+  h.headers.set(
+    'authorization',
+    (await credentials(h.alice.signer, h.oracle.did, expires)).authorization,
+  );
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    await h.connect();
+    expect((await h.client.listTools()).tools).toHaveLength(1);
+    // The limiter runs after the auth middleware and before the route: the
+    // invocation is valid at the middleware and expired at the recheck.
+    h.limit.mockImplementationOnce(async () => {
+      clock.mockReturnValue((expires + 1) * 1000);
+      return { success: true };
+    });
+    const result = await h.client.callTool({
+      name: 'get_task_card',
+      arguments: args,
+    });
+    expect(h.responses.at(-1)?.status).toBe(200);
+    expect(result).toMatchObject({
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            code: 'unauthorized',
+            message:
+              'The signed invocation or delegation is no longer valid for this owner. Send fresh credentials and try again.',
+          }),
+        },
+      ],
+    });
+    expect(h.read).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+    await h.client.close();
+  }
+});
+
 it('offers only the read operation and refuses disabled, cross-origin and malformed requests', async () => {
   const h = await harness();
   try {

@@ -1087,7 +1087,14 @@ export function createShell(
               current.auth.userDid !== c.get('auth').userDid ||
               (c.get('auth').delegation && !current.auth.delegation)
             )
-              return Response.json({ code: 'unauthorized' }, { status: 401 });
+              return Response.json(
+                {
+                  code: 'unauthorized',
+                  message:
+                    'The signed invocation or delegation is no longer valid for this owner. Send fresh credentials and try again.',
+                },
+                { status: 401 },
+              );
             return await readOwnerTaskCard(c, sessionId, taskId);
           } catch (err) {
             // Logged and classified like `app.onError` does for the native
