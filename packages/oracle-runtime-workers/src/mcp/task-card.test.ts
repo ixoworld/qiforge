@@ -19,6 +19,10 @@ import {
   type OracleWorkerEnv,
   type TurnIdentity,
 } from '../do/contracts';
+import {
+  OwnerCopyUnavailableError,
+  toRpcError,
+} from '../owner-store/owner-copy-errors';
 import { publishTaskCardMcp } from './task-card';
 
 const origin = 'https://oracle.example';
@@ -179,6 +183,77 @@ it('runs the native owner task-card read and consumes the same per-owner read bu
     expect(h.responses.at(-1)?.status).toBe(429);
     expect(h.read).toHaveBeenCalledTimes(3);
   } finally {
+    await h.client.close();
+  }
+});
+
+it('answers a failed owner read with a logged, fixed tool error that carries the request id', async () => {
+  const h = await harness();
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const text = (result: Awaited<ReturnType<typeof h.client.callTool>>) => {
+    expect(result.isError).toBe(true);
+    expect(result.content).toHaveLength(1);
+    const [content] = result.content as [{ type: string; text: string }];
+    expect(content.type).toBe('text');
+    return content.text;
+  };
+  try {
+    await h.connect();
+    h.headers.set('x-request-id', 'req-card-1');
+    const crash = new Error('SQLITE_IOERR: SELECT intent FROM tasks');
+    h.read.mockRejectedValueOnce(crash);
+    const crashed = text(
+      await h.client.callTool({ name: 'get_task_card', arguments: args }),
+    );
+    expect(JSON.parse(crashed)).toEqual({
+      code: 'internal_error',
+      message: 'Internal server error',
+      requestId: 'req-card-1',
+    });
+    expect(crashed).not.toContain('SQLITE');
+    expect(logged).toHaveBeenCalledWith(
+      '[shell] POST /action-interactions/mcp failed (request req-card-1):',
+      crash,
+    );
+
+    // A cold boot that could not load the owner copy: retryable, as on the native route.
+    h.read.mockRejectedValueOnce(
+      toRpcError(
+        new OwnerCopyUnavailableError(
+          h.alice.did,
+          new Error('vfs.example timed out'),
+          3,
+        ),
+      ),
+    );
+    const cold = text(
+      await h.client.callTool({ name: 'get_task_card', arguments: args }),
+    );
+    expect(JSON.parse(cold)).toEqual({
+      code: 'OWNER_COPY_UNAVAILABLE',
+      message:
+        'Your oracle data could not be loaded from your file storage. Nothing was changed; please try again in a moment.',
+      retryable: true,
+      requestId: 'req-card-1',
+    });
+    expect(cold).not.toContain('vfs.example');
+
+    const noGrant = new Error('no ixo:filesystem grant for /.oracles');
+    noGrant.name = 'VfsNoDelegationError';
+    h.read.mockRejectedValueOnce(noGrant);
+    const refused = text(
+      await h.client.callTool({ name: 'get_task_card', arguments: args }),
+    );
+    expect(JSON.parse(refused)).toMatchObject({
+      code: 'NO_VFS_DELEGATION',
+      retryable: false,
+      requestId: 'req-card-1',
+    });
+    expect(refused).not.toContain('/.oracles');
+    expect(logged).toHaveBeenCalledTimes(3);
+    expect(h.read).toHaveBeenCalledTimes(3);
+  } finally {
+    logged.mockRestore();
     await h.client.close();
   }
 });
