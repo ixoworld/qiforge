@@ -372,18 +372,26 @@ it('offers only the read operation and refuses disabled, cross-origin and malfor
       'sign_transaction',
       'create_task',
     ]) {
-      const result = await h.client
-        .callTool({ name, arguments: {} })
-        .catch(() => null);
-      expect(result?.isError ?? true).toBe(true);
+      await expect(
+        h.client.callTool({ name, arguments: {} }),
+      ).rejects.toMatchObject({
+        code: -32602,
+        message: expect.stringContaining(`Tool ${name} not found`),
+      });
+      expect(h.responses.at(-1)?.status).toBe(200);
     }
-    const invalid = await h.client
-      .callTool({
-        name: 'get_task_card',
-        arguments: { ...args, userDid: h.alice.did },
-      })
-      .catch(() => null);
-    expect(invalid?.isError ?? true).toBe(true);
+    const invalid = await h.client.callTool({
+      name: 'get_task_card',
+      arguments: { ...args, userDid: h.alice.did },
+    });
+    expect(h.responses.at(-1)?.status).toBe(200);
+    expect(invalid.isError).toBe(true);
+    expect(invalid.content).toEqual([
+      {
+        type: 'text',
+        text: 'Input validation error: Invalid arguments for tool get_task_card: Unrecognized key: "userDid"',
+      },
+    ]);
     h.headers.set('origin', 'https://other.example');
     await expect(
       h.client.callTool({ name: 'get_task_card', arguments: args }),
@@ -399,4 +407,65 @@ it('offers only the read operation and refuses disabled, cross-origin and malfor
   } finally {
     await h.client.close();
   }
+});
+
+it('answers 429 from the per-owner card-read limiter before the MCP handler runs', async () => {
+  const h = await harness();
+  h.limit.mockResolvedValue({ success: false });
+  const res = await h.send(
+    new Request(url, {
+      method: 'POST',
+      headers: {
+        ...Object.fromEntries(h.headers),
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'get_task_card', arguments: args },
+      }),
+    }),
+  );
+  expect(res.status).toBe(429);
+  expect(res.headers.get('retry-after')).toBeNull();
+  expect(await res.json()).toEqual({
+    statusCode: 429,
+    message:
+      'Rate limit exceeded — too many requests. Please slow down and try again shortly.',
+  });
+  expect(h.limit).toHaveBeenCalledExactlyOnceWith({
+    key: [h.oracle.did, 'card-read', h.alice.did].join('|'),
+  });
+  expect(h.read).not.toHaveBeenCalled();
+});
+
+it('does not mount the endpoint when taskCardMcp is not set', async () => {
+  const h = await harness();
+  const worker = createOracleWorker({ config: { name: 'test' } });
+  const res = await worker.fetch(
+    new Request(url, {
+      method: 'POST',
+      headers: {
+        ...Object.fromEntries(h.headers),
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      }),
+    }),
+    h.bindings,
+    createExecutionContext(),
+  );
+  expect(res.status).toBe(404);
+  // The generic action-interaction route answers: nothing serves MCP here.
+  expect(await res.json()).toEqual({
+    code: 'not_found',
+    message: 'Unknown interaction operation',
+  });
+  expect(h.read).not.toHaveBeenCalled();
 });
