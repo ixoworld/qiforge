@@ -52,6 +52,7 @@ export interface MergedSkill {
   /** `public` — registry skill visible to everyone; `private` — owned by the current (oracle, user) pair. */
   source: 'public' | 'private';
   cid?: string;
+  skillUri?: string;
   createdAt?: string;
 }
 
@@ -72,13 +73,17 @@ const searchSchema = z.object({
   limit: z.number().min(1).max(50).optional().describe('Default 10.'),
 });
 
-function normalizeRegistryCapsule(capsule: Capsule): MergedSkill {
+function normalizeRegistryCapsule(
+  capsule: Capsule,
+  network: string,
+): MergedSkill {
   return {
     title: capsule.name,
     description: capsule.description ?? '',
     path: `/workspace/skills/${capsule.name}`,
     source: capsule.visibility === 'private' ? 'private' : 'public',
     cid: capsule.cid,
+    skillUri: `skill://capsules/${network}/${capsule.visibility ?? 'public'}/${capsule.cid}/${encodeURIComponent(capsule.name)}/SKILL.md`,
     createdAt: capsule.createdAt
       ? new Date(capsule.createdAt).toISOString()
       : undefined,
@@ -272,7 +277,9 @@ export function createSkillsTools(opts: SkillsToolsOptions): PluginTool[] {
         offset,
       );
 
-      const registry = registryResult.capsules.map(normalizeRegistryCapsule);
+      const registry = registryResult.capsules.map((capsule) =>
+        normalizeRegistryCapsule(capsule, opts.network),
+      );
       const privateRegistry = registry.filter((s) => s.source === 'private');
       const publicRegistry = registry.filter((s) => s.source === 'public');
       const skills: MergedSkill[] = [...privateRegistry, ...publicRegistry];
@@ -308,7 +315,9 @@ export function createSkillsTools(opts: SkillsToolsOptions): PluginTool[] {
         limit,
       );
 
-      const registry = capsules.map(normalizeRegistryCapsule);
+      const registry = capsules.map((capsule) =>
+        normalizeRegistryCapsule(capsule, opts.network),
+      );
       const privateRegistry = registry.filter((s) => s.source === 'private');
       const publicRegistry = registry.filter((s) => s.source === 'public');
       const skills: MergedSkill[] = [...privateRegistry, ...publicRegistry];

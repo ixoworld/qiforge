@@ -71,3 +71,23 @@ The user's Durable Object persists a content-bound approval. Nested entry points
 **Traces.** The skill run is traced as a sub-agent is: its model and tool calls nest under the `use_external_skill` call as `External skill` in IXO Traces and LangSmith, and its model calls count once in the turn's usage. It has no tracing setting of its own. It is traced exactly when its turn is traced (for example, only the listed users on a network with a traced-user list), and the tracer's usual redaction applies. Like a sub-agent's, a traced run carries its inputs and outputs: the task, the skill's files as the model read them, tool results and the answer.
 
 Run the two-Worker tests with `pnpm --filter @ixo/oracle-runtime-workers exec vitest run src/external-skills/`. The supplier implements JSON-RPC independently of QiForge and the MCP SDK, and the oracle's scripted model drives the real LangChain tool loop.
+
+### Asks and IXO capsules
+
+The built-in Asks plugin uses the current person's connection to the network's hosted Asks MCP endpoint. The picker opens the selected root on demand. `asks_skill({name: 'create', path: 'references/open-call.md'})` reads a supporting file. Mainnet uses the released `asks` collection. Testnet and devnet use `asks-testnet`. Both releases contain every root and reference, so signing out or losing the endpoint still leaves the correct network's public instructions available.
+
+Only byte-verified files matching the bundled release can enter the native Asks context. Update the bundled JSON together with the hosted connector's `asksSkillsRelease.json` when promoting a release. The connector's `scripts/bundle-mcp-skills.py` regenerates either copy from its pinned ixo-plugins commit.
+
+Capsule search results include the native CID and a network- and visibility-qualified `skillUri`. Configure the existing external skills plugin to browse these manifests and use them with its owner approval flow:
+
+```ts
+new ExternalSkillsPlugin([
+  capsuleSkillConnection({
+    baseUrl: registryUrl,
+    network: 'testnet',
+    mintRead: ownerDid => mintRegistryReadForOwner(ownerDid),
+  }),
+]);
+```
+
+Import both functions from `@ixo/oracle-runtime-workers/external-skills`. Supply your oracle's owner-specific read invocation provider for `mintRead`. It is called for each request to the configured registry. Omitting it selects public-only discovery. Native `load_skill`, `sandbox_run` and artifact recovery continue to use the sandbox and its own authorization.

@@ -34,6 +34,7 @@ import {
 } from './approval';
 import { useSkill } from './use';
 
+export { capsuleSkillConnection } from './capsules';
 export type { ExternalSkillConnection } from './connection';
 /** Longest skill URI accepted from the parent or shown to it. */
 export const MAX_SKILL_URI_LENGTH = 512;

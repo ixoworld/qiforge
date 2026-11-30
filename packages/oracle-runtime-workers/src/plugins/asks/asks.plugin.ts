@@ -22,13 +22,7 @@ import {
   lastHumanText,
   pickSkill,
 } from './skill-pick';
-import {
-  AsksSkills,
-  folderOf,
-  workersSkillCache,
-  type Skill,
-  type SkillFolder,
-} from './skills';
+import { folderOf, releaseSkills, type Skill } from './skills';
 import {
   asksTools,
   connectAsksMcp,
@@ -107,8 +101,6 @@ export class AsksPlugin extends OraclePlugin {
 
   private keys: Promise<AsksKeys> | null = null;
 
-  private readonly skillSets = new Map<SkillFolder, AsksSkills>();
-
   private readonly decision = defineDecision(asksSkillDecisionOptions);
 
   constructor(private readonly options: AsksPluginOptions = {}) {
@@ -135,20 +127,32 @@ export class AsksPlugin extends OraclePlugin {
     return !list?.trim() || list.split(/[\s,]+/).includes(did);
   }
 
-  private skillsFor(rtCtx: RuntimeContext): Promise<Skill[]> {
+  private skillsFor(rtCtx: RuntimeContext): Skill[] {
+    const endpoint = asksMcpUrlOf(rtCtx.config.NETWORK);
     const folder = folderOf(rtCtx.config.NETWORK);
-    let set = this.skillSets.get(folder);
-    if (!set) {
-      set = new AsksSkills({
-        folder,
-        fetch: (input, init) => (this.options.fetch ?? fetch)(input, init),
-        now: () => Date.now(),
-        cache: workersSkillCache(),
-        warn: (line) => rtCtx.logger.warn(line),
-      });
-      this.skillSets.set(folder, set);
-    }
-    return set.skills(rtCtx.background);
+    if (!endpoint) return releaseSkills(folder);
+    return releaseSkills(
+      folder,
+      {
+        id: folder,
+        endpoint,
+        fetch: async (request) => {
+          const config = configSchema.parse(rtCtx.config);
+          const env = this.options.env ? this.options.env() : await workerEnv();
+          this.keys ??= deriveKeys(config.ASKS_TOKEN_KEY);
+          const conn = connectionOf(
+            env,
+            await objectNameOf(await this.keys, rtCtx.user.did),
+          );
+          const token = await conn?.token();
+          if (!token?.ok) throw new Error('Asks is disconnected');
+          request.headers.set('Authorization', 'Bearer ' + token.access);
+          return (this.options.fetch ?? fetch)(request);
+        },
+      },
+      rtCtx.user.did,
+      rtCtx.abortSignal,
+    );
   }
 
   override async getRequestTools(rtCtx: RuntimeContext): Promise<PluginTool[]> {
@@ -176,7 +180,7 @@ export class AsksPlugin extends OraclePlugin {
       conn,
       mcpUrl,
       channelOrigins: channelOriginsOf(env.CHANNEL_SERVICE_DID),
-      skills: await this.skillsFor(rtCtx),
+      skills: this.skillsFor(rtCtx),
       connect: this.options.connect ?? connectAsksMcp,
       fetch: (input, init) => (this.options.fetch ?? fetch)(input, init),
       now: () => Date.now(),
@@ -192,7 +196,7 @@ export class AsksPlugin extends OraclePlugin {
       !this.allowed(rtCtx.config, rtCtx.user.did)
     )
       return [];
-    const skills = await this.skillsFor(rtCtx);
+    const skills = this.skillsFor(rtCtx);
     let picked: Promise<Skill | null> | null = null;
     return [
       createMiddleware({
@@ -204,6 +208,13 @@ export class AsksPlugin extends OraclePlugin {
             lastHumanText(request.messages),
             skills,
             rtCtx.abortSignal,
+          ).then(async (skill) =>
+            skill
+              ? {
+                  ...skill,
+                  text: await (skill.read?.('SKILL.md') ?? skill.text),
+                }
+              : null,
           );
           const skill = await picked;
           return skill
