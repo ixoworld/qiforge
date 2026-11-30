@@ -5,6 +5,7 @@
  * module; the only Node-specific hook (`getNestModules`) is replaced by
  * `getRoutes`.
  */
+export type { BundledSkills, PublicMcpReadTool } from '../mcp/types';
 export { OraclePlugin } from './oracle-plugin';
 export type {
   RequestAdmissionContext,

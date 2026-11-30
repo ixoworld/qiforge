@@ -186,16 +186,20 @@ describe('external MCP skills over a separate workerd service binding', () => {
     },
   );
 
-  it('refuses an unlisted read before fetching from either server', async () => {
+  it('refuses an unlisted read before fetching from either server, and the run continues', async () => {
     const h = harness(undefined, undefined, ['https://beta.example/private']);
     await h.approve();
-    expect((await h.run()).error).toMatch(/approval|verification/i);
+    // The model gets a tool error for the unlisted path; the grant stands and the run goes on.
+    const run = await h.run();
+    expect(run.error).toBeUndefined();
     expect(
       h.traffic.filter((x) => x.method === 'resources/read').map((x) => x.name),
     ).toEqual([uri]);
+    expect(h.traffic.some((x) => x.server === 'beta')).toBe(false);
     expect(
-      h.traffic.some((x) => x.server === 'beta' || x.method === 'tools/call'),
-    ).toBe(false);
+      h.traffic.filter((x) => x.method === 'tools/call').map((x) => x.name),
+    ).toEqual(['lookup']);
+    expect((await h.callback('result', run.resultId)).status).toBe(200);
   });
 
   it('invalidates a grant observed to change even after rollback, refuses withdrawn access and rejects stale reviews', async () => {

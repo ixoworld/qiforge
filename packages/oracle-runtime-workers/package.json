@@ -26,6 +26,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./external-skills": "./src/external-skills/plugin.ts",
+    "./weather-skills": "./src/core/plugins/weather/skills/bundle.ts",
+    "./mcp": "./src/mcp/publish.ts",
     "./gateway": "./src/gateway-worker.ts",
     "./hub-actions/client": "./src/hub-actions/client.ts",
     "./hub-actions/request": "./src/hub-actions/request.ts",
@@ -63,6 +65,7 @@
     "@langchain/mcp-adapters": "2.0.2",
     "@langchain/openai": "1.8.0",
     "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "@noble/hashes": "^1.8.0",
     "cron-parser": "^5.5.0",
     "gray-matter": "^4.0.3",

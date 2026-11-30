@@ -44,9 +44,11 @@ Both scripts need:
   as soon as its invocation proves the user, before the Auth Hub call. The
   unauthenticated routes that cost work are limited per client IP
   (`cf-connecting-ip`): the artefact data route, socket.io upgrades,
-  `GET /matrix/status` and `POST /matrix/start`. Every key is
+  `GET /matrix/status`, `POST /matrix/start` and, when the oracle publishes
+  it, the anonymous `/mcp` endpoint (every request, before the origin check;
+  over the limit it answers `429`). Every key is
   `<ORACLE_DID>|<scope>|<subject>` (`rateLimitKey`, scopes `user`,
-  `artifact`, `socket`, `status`, `start`), and the
+  `artifact`, `socket`, `status`, `start`, `mcp`), and the
   binding's `namespace_id` must be unique per oracle on the account:
   bindings that share a `namespace_id` share their counters, even across
   Workers. No binding = no limiting (local harness). Pair it with a WAF
@@ -572,6 +574,7 @@ from. Behaviour is in [operations](operations.md).
 | `MAX_TONE_LENGTH`                                                                                  | 120 characters           | The stored `tone` preference.                                                                                                                                                                                                                                                                                                                                                   |
 | `DOC_WRITE_MAX_ATTEMPTS`, `DOC_WRITE_RETRY_BUDGET_MS`, `DOC_FLUSH_TIMEOUT_MS`                      | 4, 15 s, 20 s            | Sends of one editor or flow document write; the time to give up on it; a caller's wait for pending writes.                                                                                                                                                                                                                                                                      |
 | `MAX_DECLARED_TOOLS`                                                                               | 64                       | Browser tools and AG-UI actions kept per request (descriptions ≤ 2,048 characters, schemas ≤ 16,384).                                                                                                                                                                                                                                                                           |
+| `SKILL_RUN_LIMITS`                                                                                 | 300 steps, 600 s         | One run of the opt-in `ExternalSkillsPlugin`, which also stops at 200 tool calls and 2,000,000 tokens. Its response, discovery and answer caps and the review expiry are in [external MCP skills](external-mcp-skills.md).                                                                                                                                                      |
 
 `VFS_REQUEST_TIMEOUT_MS` (vfs plugin config, default 20,000 ms) covers a
 VFS request until its response body has been read.
