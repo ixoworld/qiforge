@@ -30,6 +30,19 @@ export default defineConfig({
     },
   },
   plugins: [
+    {
+      // Mirror Wrangler's text imports for bundled skill files under Vite.
+      name: 'bundled-skill-markdown',
+      enforce: 'pre',
+      transform(source, id) {
+        if (id.includes('/skills/') && id.endsWith('.md')) {
+          return {
+            code: `export default ${JSON.stringify(source)}`,
+            map: null,
+          };
+        }
+      },
+    },
     cloudflareTest({
       wrangler: { configPath: './test/wrangler.test.jsonc' },
       // Never open a remote Cloudflare session from tests.
