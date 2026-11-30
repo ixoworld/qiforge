@@ -5,7 +5,11 @@ import {
 } from '@modelcontextprotocol/client';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { describe, expect, it, vi } from 'vitest';
-import { WeatherPlugin, createOracleWorker } from '../index';
+import {
+  WeatherPlugin,
+  createOracleWorker,
+  type CreateOracleWorkerOptions,
+} from '../index';
 import { weatherSkills } from '../core/plugins/weather/skills/bundle';
 import { makeEnv } from '../core/test-fixtures';
 import type { OracleWorkerEnv } from '../do/contracts';
@@ -17,9 +21,10 @@ const selection = {
   weather: { skills: ['weather-brief'], tools: ['get_weather_forecast'] },
 };
 
-function oracle() {
+function oracle(overrides: Record<string, unknown> = {}) {
   const env = makeEnv({
     WEATHER_DEFAULT_UNITS: 'fahrenheit',
+    ...overrides,
   }) as unknown as OracleWorkerEnv;
   const worker = createOracleWorker({
     config: { name: 'Weather example' },
@@ -140,8 +145,8 @@ describe('public Weather MCP endpoint', () => {
     expect(ensureStarted).toHaveBeenCalledTimes(2);
   });
 
-  it('restricts request origins and refuses publication of native-only tools', async () => {
-    const { fetch, core } = oracle();
+  it('restricts request origins', async () => {
+    const { fetch } = oracle();
     expect(
       (
         await fetch(
@@ -152,11 +157,112 @@ describe('public Weather MCP endpoint', () => {
     expect((await fetch(new Request('https://other.example/mcp'))).status).toBe(
       403,
     );
+  });
+
+  it('limits every /mcp request per client IP in RATE_LIMIT', async () => {
+    const keys: string[] = [];
+    const { fetch } = oracle({
+      RATE_LIMIT: {
+        limit: async ({ key }: { key: string }) => {
+          keys.push(key);
+          return { success: false };
+        },
+      },
+    });
+    const refused = await fetch(
+      new Request(url, { headers: { 'CF-Connecting-IP': '203.0.113.7' } }),
+    );
+    expect(refused.status).toBe(429);
+    expect(keys).toEqual(['did:ixo:oracle1|mcp|203.0.113.7']);
+    // Refused before the origin check: a forbidden origin spends budget too.
+    expect(
+      (
+        await fetch(
+          new Request(url, {
+            headers: {
+              'CF-Connecting-IP': '203.0.113.7',
+              Origin: 'https://other.example',
+            },
+          }),
+        )
+      ).status,
+    ).toBe(429);
+    // Without a client IP (local runs) nothing is limited, as on the shell.
+    expect((await fetch(new Request(url))).status).not.toBe(429);
+    expect(keys).toHaveLength(2);
+  });
+
+  it('fails a bad selection at module load, before any env exists', () => {
+    const worker = (
+      publicMcp: Parameters<typeof publishPublicMcp>[0]['plugins'],
+      opts: {
+        plugins?: WeatherPlugin[];
+        manifestOverrides?: CreateOracleWorkerOptions['manifestOverrides'];
+      } = {},
+    ) =>
+      createOracleWorker({
+        config: { name: 'Weather example' },
+        plugins: opts.plugins ?? [new WeatherPlugin(weatherSkills)],
+        ...(opts.manifestOverrides
+          ? { manifestOverrides: opts.manifestOverrides }
+          : {}),
+        publicMcp: publishPublicMcp({ origins: [origin], plugins: publicMcp }),
+      });
     expect(() =>
-      publishPublicMcp({
+      publishPublicMcp({ origins: ['not a url'], plugins: selection }),
+    ).toThrow();
+    expect(() => worker({ weather: { skills: ['Weather_Brief'] } })).toThrow(
+      'Invalid MCP skill name',
+    );
+    expect(() =>
+      worker({
+        weather: { tools: ['get_weather_forecast'] },
+        other: { tools: ['get_weather_forecast'] },
+      }),
+    ).toThrow('Duplicate public MCP tool');
+    expect(() => worker({ nowhere: { skills: ['weather-brief'] } })).toThrow(
+      'Unknown MCP plugin: nowhere',
+    );
+    expect(() => worker(selection, { plugins: [new WeatherPlugin()] })).toThrow(
+      'Missing bundled SKILL.md: weather/weather-brief',
+    );
+    expect(() =>
+      worker(selection, {
+        plugins: [
+          new WeatherPlugin({
+            'weather-brief': { 'SKILL.md': 'x', '../up': 'x' },
+          }),
+        ],
+      }),
+    ).toThrow('Invalid MCP skill path');
+    expect(() =>
+      worker(selection, {
+        manifestOverrides: {
+          weather: { requires: [{ resource: 'ixo:weather', action: 'read' }] },
+        },
+      }),
+    ).toThrow('MCP plugin requires delegation: weather');
+  });
+
+  it('fails the core boot on a tool the plugin does not offer, and skips excluded plugins', () => {
+    const env = makeEnv() as unknown as OracleWorkerEnv;
+    const worker = createOracleWorker({
+      config: { name: 'Weather example' },
+      plugins: [new WeatherPlugin(weatherSkills)],
+      publicMcp: publishPublicMcp({
         origins: [origin],
         plugins: { weather: { tools: ['get_current_weather'] } },
-      })(core),
-    ).toThrow('Unknown public MCP tool');
+      }),
+    });
+    expect(() => worker.core(env)).toThrow(
+      'Unknown public MCP tool: weather/get_current_weather',
+    );
+    const excluded = createOracleWorker({
+      config: { name: 'Weather example' },
+      plugins: [new WeatherPlugin(weatherSkills)],
+      features: { weather: false },
+      publicMcp: publishPublicMcp({ origins: [origin], plugins: selection }),
+    });
+    expect(excluded.core(env).excluded).toMatchObject([{ plugin: 'weather' }]);
   });
 });

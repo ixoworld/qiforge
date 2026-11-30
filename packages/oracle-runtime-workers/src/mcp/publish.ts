@@ -3,9 +3,11 @@ import {
   SkillsExtension,
   memorySkillFiles,
 } from '@modelcontextprotocol/server/ext/skills';
+import { mergeManifestOverride } from '../core/manifest';
 import { RUNTIME_VERSION } from '../traces/runtime-version';
-import type { RuntimeCore } from '../core';
-import type { PublicMcpReadTool } from './types';
+import type { PluginManifest } from '../plugin-api/types';
+import type { OraclePlugin } from '../plugin-api/oracle-plugin';
+import type { PublicMcpPublisher, PublicMcpReadTool } from './types';
 
 interface PublicMcpOptions {
   /** Exact origins where this endpoint is served, including the local dev port. */
@@ -16,61 +18,113 @@ interface PublicMcpOptions {
   >;
 }
 
-/** Opt in to publishing selected public skill files and stateless read tools at /mcp. */
-export function publishPublicMcp(options: PublicMcpOptions) {
-  return (core: RuntimeCore) => {
-    const files: Record<string, string | Uint8Array> = Object.create(null);
-    const tools = new Map<string, PublicMcpReadTool>();
-    for (const [name, members] of Object.entries(options.plugins)) {
-      const plugin = core.plugins.find((candidate) => candidate.name === name);
-      if (!plugin) {
-        if (core.excluded.some((entry) => entry.plugin === name)) continue;
-        throw new Error(`Unknown MCP plugin: ${name}`);
+/**
+ * Opt in to publishing selected public skill files and stateless read tools
+ * at /mcp. Checks the selection in three steps, each as early as it can run:
+ * the origins, names and tool list here; the plugins, their manifests and
+ * skill files in `check` (at module load in `createOracleWorker`); and the
+ * tools each plugin offers in `publish`, which needs the env's core.
+ */
+export function publishPublicMcp(
+  options: PublicMcpOptions,
+): PublicMcpPublisher {
+  for (const origin of options.origins) new URL(origin);
+  const toolNames = new Set<string>();
+  for (const [name, members] of Object.entries(options.plugins)) {
+    for (const skill of members.skills ?? []) {
+      if (![name, skill].every((part) => SKILL_NAME.test(part)))
+        throw new Error(`Invalid MCP skill name: ${name}/${skill}`);
+    }
+    for (const toolName of members.tools ?? []) {
+      if (toolNames.has(toolName))
+        throw new Error(`Duplicate public MCP tool: ${toolName}`);
+      toolNames.add(toolName);
+    }
+  }
+
+  return {
+    check(plugins, manifestOverrides = {}) {
+      for (const [name, members] of Object.entries(options.plugins)) {
+        const plugin = plugins.find((candidate) => candidate.name === name);
+        if (!plugin) throw new Error(`Unknown MCP plugin: ${name}`);
+        assertNoDelegation(
+          name,
+          mergeManifestOverride(plugin.manifest, manifestOverrides[name]),
+        );
+        skillFiles(plugin, members.skills);
       }
-      const manifest = core.registries.manifests
-        .collect()
-        .find((entry) => entry.pluginName === name)?.manifest;
-      if (manifest?.requires?.length)
-        throw new Error(`MCP plugin requires delegation: ${name}`);
-      for (const skill of members.skills ?? []) {
-        if (
-          ![name, skill].every((part) =>
-            /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(part),
-          )
-        )
-          throw new Error(`Invalid MCP skill name: ${name}/${skill}`);
-        const directory = plugin.skills?.[skill];
-        if (!directory || !Object.hasOwn(directory, 'SKILL.md'))
-          throw new Error(`Missing bundled SKILL.md: ${name}/${skill}`);
-        for (const [path, bytes] of Object.entries(directory)) {
-          if (
-            path.includes('\\') ||
-            path
-              .split('/')
-              .some((part) => !part || part === '..' || part === '.')
-          )
-            throw new Error(`Invalid MCP skill path: ${name}/${skill}/${path}`);
-          files[`${name}/${skill}/${path}`] = bytes;
+    },
+    publish(core) {
+      const files: Record<string, string | Uint8Array> = Object.create(null);
+      const tools: PublicMcpReadTool[] = [];
+      for (const [name, members] of Object.entries(options.plugins)) {
+        const plugin = core.plugins.find(
+          (candidate) => candidate.name === name,
+        );
+        if (!plugin) {
+          if (core.excluded.some((entry) => entry.plugin === name)) continue;
+          throw new Error(`Unknown MCP plugin: ${name}`);
+        }
+        assertNoDelegation(
+          name,
+          core.registries.manifests
+            .collect()
+            .find((entry) => entry.pluginName === name)?.manifest,
+        );
+        Object.assign(files, skillFiles(plugin, members.skills));
+        const available = plugin.getPublicMcpTools?.(core.buildCtx(name)) ?? [];
+        for (const toolName of members.tools ?? []) {
+          const tool = available.find(
+            (candidate) => candidate.name === toolName,
+          );
+          if (!tool)
+            throw new Error(`Unknown public MCP tool: ${name}/${toolName}`);
+          tools.push(tool);
         }
       }
-      const available = plugin.getPublicMcpTools?.(core.buildCtx(name)) ?? [];
-      for (const toolName of members.tools ?? []) {
-        const tool = available.find((candidate) => candidate.name === toolName);
-        if (!tool)
-          throw new Error(`Unknown public MCP tool: ${name}/${toolName}`);
-        if (tools.has(toolName))
-          throw new Error(`Duplicate public MCP tool: ${toolName}`);
-        tools.set(toolName, tool);
-      }
-    }
 
-    return createPublicMcpHandler({
-      name: core.identity.name,
-      origins: options.origins,
-      files,
-      tools: [...tools.values()],
-    });
+      return createPublicMcpHandler({
+        name: core.identity.name,
+        origins: options.origins,
+        files,
+        tools,
+      });
+    },
   };
+}
+
+const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function assertNoDelegation(
+  name: string,
+  manifest: PluginManifest | undefined,
+): void {
+  if (manifest?.requires?.length)
+    throw new Error(`MCP plugin requires delegation: ${name}`);
+}
+
+/** The selected skills' files under `<plugin>/<skill>/`, each skill with its SKILL.md. */
+function skillFiles(
+  plugin: OraclePlugin,
+  skills: readonly string[] = [],
+): Record<string, string | Uint8Array> {
+  const files: Record<string, string | Uint8Array> = Object.create(null);
+  for (const skill of skills) {
+    const directory = plugin.skills?.[skill];
+    if (!directory || !Object.hasOwn(directory, 'SKILL.md'))
+      throw new Error(`Missing bundled SKILL.md: ${plugin.name}/${skill}`);
+    for (const [path, bytes] of Object.entries(directory)) {
+      if (
+        path.includes('\\') ||
+        path.split('/').some((part) => !part || part === '..' || part === '.')
+      )
+        throw new Error(
+          `Invalid MCP skill path: ${plugin.name}/${skill}/${path}`,
+        );
+      files[`${plugin.name}/${skill}/${path}`] = bytes;
+    }
+  }
+  return files;
 }
 
 /** Standalone Workers can serve the same public MCP contract without an oracle core. */

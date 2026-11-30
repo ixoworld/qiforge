@@ -295,7 +295,8 @@ export function rateLimitKey(
     | 'status'
     | 'start'
     | 'credentials-response'
-    | 'credentials-check',
+    | 'credentials-check'
+    | 'mcp',
   subject: string,
 ): string {
   return `${env.ORACLE_DID}|${scope}|${subject}`;
@@ -309,7 +310,13 @@ export function rateLimitKey(
  */
 export async function ipOverLimit(
   env: OracleWorkerEnv,
-  scope: 'artifact' | 'socket' | 'status' | 'start' | 'credentials-response',
+  scope:
+    | 'artifact'
+    | 'socket'
+    | 'status'
+    | 'start'
+    | 'credentials-response'
+    | 'mcp',
   ip: string | undefined,
   limiter: RateLimit | undefined = env.RATE_LIMIT,
 ): Promise<boolean> {

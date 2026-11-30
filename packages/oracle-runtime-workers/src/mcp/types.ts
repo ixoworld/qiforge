@@ -1,4 +1,7 @@
 import type { z } from 'zod';
+import type { RuntimeCore } from '../core';
+import type { PluginManifestOverride } from '../core/manifest';
+import type { OraclePlugin } from '../plugin-api/oracle-plugin';
 
 /** Files relative to each Agent Skill's root, including its original SKILL.md. */
 export type BundledSkills = Readonly<
@@ -11,4 +14,22 @@ export interface PublicMcpReadTool {
   description: string;
   schema: z.ZodObject;
   read(args: unknown, signal: AbortSignal): Promise<string>;
+}
+
+export type PublicMcpHandler = (
+  request: Request,
+) => Promise<Response> | Response;
+
+/** What `publishPublicMcp` returns and `createOracleWorker({ publicMcp })` takes. */
+export interface PublicMcpPublisher {
+  /**
+   * Checks the selection against the oracle's own plugins and manifest
+   * overrides, without an env. `createOracleWorker` runs it at module load.
+   */
+  check(
+    plugins: readonly OraclePlugin[],
+    manifestOverrides?: Partial<Record<string, PluginManifestOverride>>,
+  ): void;
+  /** Builds the /mcp handler with one env's core; `createOracleWorker` runs it when it builds that core. */
+  publish(core: RuntimeCore): PublicMcpHandler;
 }

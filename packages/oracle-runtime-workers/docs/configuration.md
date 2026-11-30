@@ -44,9 +44,11 @@ Both scripts need:
   as soon as its invocation proves the user, before the Auth Hub call. The
   unauthenticated routes that cost work are limited per client IP
   (`cf-connecting-ip`): the artefact data route, socket.io upgrades,
-  `GET /matrix/status` and `POST /matrix/start`. Every key is
+  `GET /matrix/status`, `POST /matrix/start` and, when the oracle publishes
+  it, the anonymous `/mcp` endpoint (every request, before the origin check;
+  over the limit it answers `429`). Every key is
   `<ORACLE_DID>|<scope>|<subject>` (`rateLimitKey`, scopes `user`,
-  `artifact`, `socket`, `status`, `start`), and the
+  `artifact`, `socket`, `status`, `start`, `mcp`), and the
   binding's `namespace_id` must be unique per oracle on the account:
   bindings that share a `namespace_id` share their counters, even across
   Workers. No binding = no limiting (local harness). Pair it with a WAF

@@ -77,6 +77,10 @@ The example passes the bundled files to `WeatherPlugin` and explicitly selects
 the skill and tool with `publishPublicMcp`. The publication accepts the local
 origins in `src/index.ts`. Add your deployment's HTTPS origin when serving it
 elsewhere. Existing oracles opt in through `createOracleWorker({ publicMcp })`.
+Every `/mcp` request spends one unit of the `RATE_LIMIT` binding per client IP
+(`<ORACLE_DID>|mcp|<ip>`, `429` over the limit; no binding means no limit). A
+bad selection fails at module load, so the deploy itself fails; only a tool the
+plugin does not offer is found when the env's runtime core is built.
 Plugin authors supply original files under `skills` and implement
 `getPublicMcpTools` for stateless reads safe to expose to anonymous callers.
 User-specific and delegated handlers run through the regular oracle. A standalone
