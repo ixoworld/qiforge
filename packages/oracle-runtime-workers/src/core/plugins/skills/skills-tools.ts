@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { shownEntry } from '../../../external-skills/shown-uri';
 import { tool } from '../../../plugin-api/tool-helper';
 import type { PluginTool, RuntimeContext } from '../../../plugin-api/types';
 import { UcanMintUnavailableError } from '../../../plugin-api/ucan-errors';
@@ -73,17 +74,22 @@ const searchSchema = z.object({
   limit: z.number().min(1).max(50).optional().describe('Default 10.'),
 });
 
-function normalizeRegistryCapsule(
+export function normalizeRegistryCapsule(
   capsule: Capsule,
   network: string,
 ): MergedSkill {
+  // Only a URI the external skills plugin would show; otherwise no skillUri.
+  const skillUri = shownEntry(
+    `skill://capsules/${network}/${capsule.visibility ?? 'public'}/${capsule.cid}/${capsule.name}/SKILL.md`,
+    capsule.name,
+  )?.uri;
   return {
     title: capsule.name,
     description: capsule.description ?? '',
     path: `/workspace/skills/${capsule.name}`,
     source: capsule.visibility === 'private' ? 'private' : 'public',
     cid: capsule.cid,
-    skillUri: `skill://capsules/${network}/${capsule.visibility ?? 'public'}/${capsule.cid}/${encodeURIComponent(capsule.name)}/SKILL.md`,
+    ...(skillUri ? { skillUri } : {}),
     createdAt: capsule.createdAt
       ? new Date(capsule.createdAt).toISOString()
       : undefined,
