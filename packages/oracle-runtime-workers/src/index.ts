@@ -388,6 +388,12 @@ export function createOracleWorker(
       const core = coreFor(env);
       // Validated with the core: half-configured feedback fails the boot.
       const feedback = feedbackConfigFromEnv(env);
+      // Not fatal (the rest of the oracle works), but every task-card MCP
+      // request would quietly get the action-interactions gate's 404.
+      if (opts.taskCardMcp && env.ACTION_INTERACTIONS_ENABLED !== 'true')
+        console.warn(
+          '[shell] taskCardMcp is set but ACTION_INTERACTIONS_ENABLED is not "true": POST /action-interactions/mcp answers 404 until it is enabled',
+        );
       app = createShell({
         taskCardMcp: opts.taskCardMcp,
         routes: [...core.pluginRoutes, ...(opts.routes ?? [])],

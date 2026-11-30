@@ -469,3 +469,37 @@ it('does not mount the endpoint when taskCardMcp is not set', async () => {
   });
   expect(h.read).not.toHaveBeenCalled();
 });
+
+it('warns once per shell when taskCardMcp is set without ACTION_INTERACTIONS_ENABLED', async () => {
+  const h = await harness();
+  h.bindings.ACTION_INTERACTIONS_ENABLED = 'false';
+  const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const post = () =>
+    h.send(
+      new Request(url, {
+        method: 'POST',
+        headers: {
+          ...Object.fromEntries(h.headers),
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      }),
+    );
+  try {
+    for (const res of [await post(), await post()]) {
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({
+        code: 'unavailable',
+        message: 'Action interactions are disabled',
+      });
+    }
+    expect(warned.mock.calls).toEqual([
+      [
+        '[shell] taskCardMcp is set but ACTION_INTERACTIONS_ENABLED is not "true": POST /action-interactions/mcp answers 404 until it is enabled',
+      ],
+    ]);
+  } finally {
+    warned.mockRestore();
+  }
+});
