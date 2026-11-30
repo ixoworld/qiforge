@@ -2006,6 +2006,14 @@ ids, outside the runtime's control).
 The constants named here are listed in
 [configuration](configuration.md#built-in-limits).
 
+- **External MCP skills** (the opt-in `ExternalSkillsPlugin`): a supplier
+  that cannot be reached leaves every approval as it was (the tool says so,
+  the owner routes answer `503`); only a definite refusal, a changed manifest
+  or a failed verification ends one. A run stops at its first limit and
+  names it. Each refusal is logged under `[external-skills]` as `transient`
+  or `refused`, without the owner's DID, the task or the answer. Details and
+  values in [external MCP skills](external-mcp-skills.md).
+
 - **VFS file tools** act only on the file whose path equals the one given:
   `*` and `?` are not wildcards there (a real file whose name contains them
   still resolves), and a path that matches two files is refused.
