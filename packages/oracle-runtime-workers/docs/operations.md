@@ -2014,6 +2014,16 @@ The constants named here are listed in
   or `refused`, without the owner's DID, the task or the answer. Details and
   values in [external MCP skills](external-mcp-skills.md).
 
+- **Asks skills**: the model reads only the bundled release; the hosted
+  connector is compared in the background, once per isolate and network
+  folder, and a failed check is retried after `SKILLS_DRIFT_RETRY_MS`. A
+  difference is one `[asks] skills drift: …` warning naming the folder and
+  each path as `missing`, `extra` or `different`. A check that could not be
+  completed is one `[asks] skills drift check for <folder> could not be
+completed …` warning with the error's class, code and first line. A match
+  logs nothing. Details and how to promote a release:
+  [external MCP skills](external-mcp-skills.md#asks-and-ixo-capsules).
+
 - **VFS file tools** act only on the file whose path equals the one given:
   `*` and `?` are not wildcards there (a real file whose name contains them
   still resolves), and a path that matches two files is refused.
