@@ -1,5 +1,11 @@
 # @ixo/oracle-runtime-workers
 
+## 0.67.0
+
+### Minor Changes
+
+- [#589](https://github.com/ixoworld/qiforge/pull/589) [`266e49d`](https://github.com/ixoworld/qiforge/commit/266e49d627794a218bad31658a74b65ed013371b) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Expose an opt-in MCP tool for reading the signed caller's task card through the Workers oracle's native owner and session checks: `createOracleWorker({ taskCardMcp: publishTaskCardMcp({ origins }) })` with `ACTION_INTERACTIONS_ENABLED=true` serves `get_task_card` at `POST /action-interactions/mcp`. A read that fails comes back as a fixed tool error with its code and request id and is logged, as are the MCP SDK's own refusals; the option without the flag logs a warning.
+
 ## 0.66.0
 
 ### Minor Changes
