@@ -131,28 +131,35 @@ export class AsksPlugin extends OraclePlugin {
     const endpoint = asksMcpUrlOf(rtCtx.config.NETWORK);
     const folder = folderOf(rtCtx.config.NETWORK);
     if (!endpoint) return releaseSkills(folder);
-    return releaseSkills(
-      folder,
-      {
-        id: folder,
-        endpoint,
-        fetch: async (request) => {
-          const config = configSchema.parse(rtCtx.config);
-          const env = this.options.env ? this.options.env() : await workerEnv();
-          this.keys ??= deriveKeys(config.ASKS_TOKEN_KEY);
-          const conn = connectionOf(
-            env,
-            await objectNameOf(await this.keys, rtCtx.user.did),
-          );
-          const token = await conn?.token();
-          if (!token?.ok) throw new Error('Asks is disconnected');
-          request.headers.set('Authorization', 'Bearer ' + token.access);
-          return (this.options.fetch ?? fetch)(request);
-        },
+    // The drift check runs in the background with this person's sign-in; it
+    // never takes the turn's abort signal, so a turn that ends does not cut it.
+    return releaseSkills(folder, {
+      connect: async () => {
+        const config = configSchema.parse(rtCtx.config);
+        const env = this.options.env ? this.options.env() : await workerEnv();
+        this.keys ??= deriveKeys(config.ASKS_TOKEN_KEY);
+        const conn = connectionOf(
+          env,
+          await objectNameOf(await this.keys, rtCtx.user.did),
+        );
+        // A missing binding is logged by `getRequestTools`.
+        if (!conn) return null;
+        const token = await conn.token();
+        if (!token.ok && token.reason === 'unreachable')
+          throw new Error('asks did not answer the sign-in refresh');
+        if (!token.ok) return null;
+        return {
+          id: folder,
+          endpoint,
+          fetch: (request) => {
+            request.headers.set('Authorization', 'Bearer ' + token.access);
+            return (this.options.fetch ?? fetch)(request);
+          },
+        };
       },
-      rtCtx.user.did,
-      rtCtx.abortSignal,
-    );
+      warn: (line) => rtCtx.logger.warn(line),
+      ...(rtCtx.background ? { background: rtCtx.background } : {}),
+    });
   }
 
   override async getRequestTools(rtCtx: RuntimeContext): Promise<PluginTool[]> {

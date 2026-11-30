@@ -7,7 +7,75 @@ import {
   pickSkill,
   type AsksSkillDecision,
 } from './skill-pick';
-import { releaseSkills, folderOf } from './skills';
+import { descriptionOf, folderOf, releaseSkills } from './skills';
+import release from './skills.bundled.json';
+
+const skillText = (name: string, description: string) =>
+  `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n`;
+
+it('reads the folder of the network: asks on mainnet, asks-testnet on testnet and devnet', () => {
+  expect([
+    folderOf('mainnet'),
+    folderOf('testnet'),
+    folderOf('devnet'),
+  ]).toEqual(['asks', 'asks-testnet', 'asks-testnet']);
+});
+
+describe('the one-line description from the frontmatter', () => {
+  it('plain, with quotes inside', () => {
+    expect(
+      descriptionOf(skillText('jobs', 'Find paid work. Use when "jobs".')),
+    ).toBe('Find paid work. Use when "jobs".');
+  });
+
+  it('double-quoted, with escapes', () => {
+    expect(
+      descriptionOf(
+        skillText('asks', String.raw`"The entry: say \"try\" or C:\\x.\tTab."`),
+      ),
+    ).toBe('The entry: say "try" or C:\\x.\tTab.');
+  });
+
+  it("single-quoted, with a doubled ''", () => {
+    expect(
+      descriptionOf(skillText('help', `'The person''s money: ask.'`)),
+    ).toBe("The person's money: ask.");
+  });
+
+  it('missing: no frontmatter, or none in it', () => {
+    expect(descriptionOf('no frontmatter')).toBe('');
+    expect(descriptionOf('---\nname: jobs\n---\n\n# jobs\n')).toBe('');
+  });
+
+  it('a malformed quoted value comes back as written, never throws', () => {
+    for (const raw of [
+      String.raw`"unterminated \"`,
+      String.raw`"bad \q escape"`,
+      '"two" "strings"',
+    ])
+      expect(descriptionOf(skillText('jobs', raw))).toBe(raw);
+  });
+});
+
+it('every bundled skill in both folders has a name and a description, and every listed path resolves', async () => {
+  for (const folder of ['asks', 'asks-testnet'] as const) {
+    const skills = releaseSkills(folder);
+    expect(skills.length).toBeGreaterThan(0);
+    const files: Record<string, string> = release[folder];
+    const listed: string[] = [];
+    for (const skill of skills) {
+      expect(skill.name).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+      expect(skill.description.trim()).not.toBe('');
+      expect(skill.paths).toContain('SKILL.md');
+      for (const path of skill.paths!) {
+        expect(await skill.read!(path)).toBe(files[`${skill.name}/${path}`]);
+        listed.push(`${skill.name}/${path}`);
+      }
+    }
+    // Every bundled file belongs to exactly one skill.
+    expect(listed.sort()).toEqual(Object.keys(files).sort());
+  }
+});
 
 it('keeps network releases separate and bounds file reads to the selected directory', async () => {
   const main = releaseSkills(folderOf('mainnet')).find(
