@@ -763,16 +763,34 @@ export function skillTool(
     ].join('\n'),
     schema: z.object({
       name: z.string().describe('The skill name, from the list.'),
+      path: z
+        .string()
+        .optional()
+        .describe(
+          'A relative file path shown in the skill. Defaults to SKILL.md.',
+        ),
     }),
     effect: 'read',
     handler: async (args) => {
-      const { name } = args as { name: string };
+      const { name, path = 'SKILL.md' } = args as {
+        name: string;
+        path?: string;
+      };
       const skill = skills.find(
         (one) => one.name === name.trim().toLowerCase(),
       );
-      return skill
-        ? `${skillNote(inside)}\n\n${skill.text}`
-        : `No asks skill is called "${name}". The skills: ${skills.map((one) => one.name).join(', ')}.`;
+      if (!skill)
+        return `No asks skill is called "${name}". The skills: ${skills.map((one) => one.name).join(', ')}.`;
+      if (!(skill.paths ?? ['SKILL.md']).includes(path))
+        return 'No such file in this skill.';
+      const text = await (skill.read?.(path) ?? skill.text);
+      const paths =
+        path === 'SKILL.md' ? skill.paths?.filter((p) => p !== path) : [];
+      return [
+        skillNote(inside),
+        text,
+        ...(paths?.length ? ['Supporting files: ' + paths.join(', ')] : []),
+      ].join('\n\n');
     },
   };
 }

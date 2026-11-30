@@ -19,10 +19,12 @@ entry on asks' side ([Turning it on](#turning-it-on)).
   be bound is left out and logged, so it never fails the turn: `propertyNames`
   is stripped first, and LangChain's `toJsonSchema` makes the final check.
 - `asks_connect`, `asks_status` and `asks_disconnect` for the sign-in.
-- `asks_skill`: the asks skills, read live from `ixoworld/ixo-plugins`
-  (`plugins/asks/skills` on mainnet, `plugins/asks-testnet/skills` on testnet
-  and devnet). They are cached for an hour and fall back to a bundled copy. At
-  most 30 skills are read, each cut at 16,000 characters.
+- `asks_skill`: the asks skills and their supporting files (`path`), from the
+  reviewed release bundled in `skills.bundled.json` (`asks` on mainnet,
+  `asks-testnet` on testnet and devnet). A read never waits on the network.
+  In the background, the bundle is compared once with what the hosted
+  connector serves, and a difference is logged
+  ([external MCP skills](external-mcp-skills.md#asks-and-ixo-capsules)).
 - A skill pick: once the plugin is loaded for a thread, a bounded Decision
   (`asks.pick-skill`, 2 s timeout) chooses the skill the message needs and
   puts it into the prompt before the first model call. Any error, a timeout

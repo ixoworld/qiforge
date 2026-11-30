@@ -9,6 +9,7 @@ import type { OracleWorkerEnv } from '../do/contracts';
 import type { UserKvSurface } from '../plugin-api/types';
 import { REVIEW_IDLE_TTL_MS } from './approval';
 import {
+  capsuleSkillConnection,
   ExternalSkillsPlugin,
   MAX_ANSWER_CHARS,
   MAX_DISCOVERED_SKILLS,
@@ -255,6 +256,63 @@ describe('external MCP skills: parent context and owner path', () => {
       expect((await a.run()).resultId).toEqual(expect.any(String));
     },
   );
+
+  it('keeps the approval when the capsule read delegation cannot be minted', async () => {
+    // Each owner request opens a connection: `server/discover`, then `skills/get`.
+    const methods: string[] = [];
+    let mints = 0;
+    let lostAt = 0;
+    const plugin = new ExternalSkillsPlugin([
+      capsuleSkillConnection({
+        baseUrl: 'https://capsules.example',
+        network: 'devnet',
+        mintRead: async () => (++mints === lostAt ? '' : 'owner-token'),
+        fetch: (input) => {
+          const req = new Request(input);
+          methods.push(req.headers.get('mcp-method')!);
+          return (
+            env as unknown as { SKILLS_SUPPLIER: Fetcher }
+          ).SKILLS_SUPPLIER.fetch(req);
+        },
+      }),
+    ]);
+    const kv = createMemoryUserKv();
+    const capsule = { server: 'ixo-capsules', uri };
+    const callback = (action: string, body: unknown) =>
+      plugin.handleOwnerCallback(
+        { key: action, body: JSON.stringify(body) },
+        { ownerDid: 'did:ixo:alice', kv, config, logger: console },
+      );
+    const review = await callback('review', capsule);
+    expect(review.status).toBe(200);
+    expect(
+      await callback('approve', {
+        ...capsule,
+        reviewId: review.body!.reviewId,
+        revision: review.body!.revision,
+      }),
+    ).toMatchObject({ status: 200 });
+    // Lost while connecting, then for `skills/get` itself.
+    for (const [at, sent] of [
+      [1, []],
+      [2, ['server/discover']],
+    ] as const) {
+      mints = 0;
+      lostAt = at;
+      methods.length = 0;
+      expect(await callback('review', capsule)).toMatchObject({
+        status: 503,
+        body: { error: expect.stringMatching(/approval is unchanged/) },
+      });
+      expect(methods).toEqual(sent);
+    }
+    lostAt = 0;
+    // A revoked approval would have started a fresh review.
+    expect(await callback('review', capsule)).toMatchObject({
+      status: 200,
+      body: { reviewId: review.body!.reviewId },
+    });
+  });
 
   it('revokes the approval when the supplier says the skill is gone or returns invalid metadata', async () => {
     const s = supplier();
