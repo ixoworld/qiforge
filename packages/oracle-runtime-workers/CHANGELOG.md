@@ -1,5 +1,15 @@
 # @ixo/oracle-runtime-workers
 
+## 0.66.0
+
+### Minor Changes
+
+- [#588](https://github.com/ixoworld/qiforge/pull/588) [`18d0276`](https://github.com/ixoworld/qiforge/commit/18d0276954babeffdfb161d4824934ab945f85ed) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Serve the Asks skills and their reference files from one reviewed release per network (`asks` on mainnet, `asks-testnet` on testnet and devnet), bundled with the runtime; a read never waits on the network. In the background, once per isolate, the bundle is compared with the hosted Asks connector's manifest, and a difference or a check that could not be completed is logged as one `[asks]` warning. Registry capsule results carry a `skillUri` when the external skills plugin would show it, and `capsuleSkillConnection` is exported as an optional, not yet enabled building block for owner-authorized capsule manifests; native CID execution is unchanged.
+
+- [#587](https://github.com/ixoworld/qiforge/pull/587) [`bf5addb`](https://github.com/ixoworld/qiforge/commit/bf5addb0bbf534def17556fa3739bb5d6b3544da) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Add an opt-in plugin for discovering external MCP skills and running owner-approved revisions on Cloudflare Workers. A skill run has bounded steps, tool calls, tokens, time and supplier responses; a supplier outage leaves approvals as they are; the run is logged and traced with its turn.
+
+- [#586](https://github.com/ixoworld/qiforge/pull/586) [`c27e7aa`](https://github.com/ixoworld/qiforge/commit/c27e7aa6dbf759b4da7e74c27db70f2541a6b0a8) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Publish selected bundled skills and public read tools over MCP. The Weather example serves a forecast brief, its format reference and the forecast lookup. `/mcp` is rate limited per client IP through `RATE_LIMIT`, and a bad selection fails at boot.
+
 ## 0.65.0
 
 ### Minor Changes
