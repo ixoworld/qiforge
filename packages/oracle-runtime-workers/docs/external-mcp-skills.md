@@ -90,4 +90,4 @@ new ExternalSkillsPlugin([
 ]);
 ```
 
-Import both functions from `@ixo/oracle-runtime-workers/external-skills`. Supply your oracle's owner-specific read invocation provider for `mintRead`. It is called for each request to the configured registry. Omitting it selects public-only discovery. Native `load_skill`, `sandbox_run` and artifact recovery continue to use the sandbox and its own authorization.
+Import both functions from `@ixo/oracle-runtime-workers/external-skills`. Supply your oracle's owner-specific read invocation provider for `mintRead`. It is called for each request to the configured registry. When it throws or returns no token, the request fails as a supplier that cannot be reached: the owner routes answer `503` and approvals are unchanged. Omitting it selects public-only discovery. Native `load_skill`, `sandbox_run` and artifact recovery continue to use the sandbox and its own authorization.
