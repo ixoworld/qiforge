@@ -76,11 +76,16 @@ import {
   type TopicDeliverableCommand,
 } from '../tasks/topic-deliverables';
 import { parseTranscriptPageQuery } from '../do/transcript';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import type { TaskCardMcpHandler } from '../mcp/types';
 import { routePath } from 'hono/route';
 import { cors } from 'hono/cors';
 import type { OracleWorkerEnv, TurnIdentity } from '../do/contracts';
-import { parseOwnerCopyFailure } from '../owner-store/owner-copy-errors';
+import {
+  parseOwnerCopyFailure,
+  type OwnerCopyErrorCode,
+  type OwnerCopyFailure,
+} from '../owner-store/owner-copy-errors';
 import { userObjectName } from '../do/contracts';
 import { ROUTED_USER_HEADER } from '../realtime/realtime-endpoint';
 import {
@@ -162,6 +167,7 @@ function executionWaitUntil(c: {
 }
 
 export interface ShellOptions {
+  taskCardMcp?: TaskCardMcpHandler;
   /** Routes contributed by plugins (`getRoutes`) and the host. */
   routes?: PluginRoute[];
   /** Auth exclusions contributed by plugins and the host. */
@@ -448,6 +454,9 @@ export function createShell(
         'x-auth-type',
         'x-ucan-delegation',
         'x-did',
+        ...(opts.taskCardMcp && c.req.path === '/action-interactions/mcp'
+          ? ['mcp-protocol-version', 'mcp-method', 'mcp-name']
+          : []),
         'x-timezone',
         'x-request-id',
         'x-matrix-access-token',
@@ -963,7 +972,7 @@ export function createShell(
         ? 'poll'
         : path.startsWith('/action-proposals/')
           ? 'action'
-          : card && isGet
+          : card && (isGet || path === '/action-interactions/mcp')
             ? 'card-read'
             : path === '/action-interactions/dispatch' ||
                 path === '/action-interactions/claim-dispatch'
@@ -1022,18 +1031,16 @@ export function createShell(
       ? preparedInteractionBody(c, next)
       : smallInteractionBody(c, next),
   );
-  app.get('/action-interactions/tasks/:taskId', async (c) => {
-    const sessionId = c.req.query('sessionId');
-    if (!sessionId)
-      return c.json(
-        { code: 'invalid_request', message: 'sessionId is required' },
-        400,
-      );
+  async function readOwnerTaskCard(
+    c: Context<{ Bindings: OracleWorkerEnv; Variables: Variables }>,
+    sessionId: string,
+    taskId: string,
+  ) {
     const identity = identityOf(c.get('auth'), c.req.raw.headers);
     const result = await userStub(
       c.env,
       identity.userDid,
-    ).readActionInteractionTask(identity, sessionId, c.req.param('taskId'));
+    ).readActionInteractionTask(identity, sessionId, taskId);
     if (result.ok)
       return new Response(result.value, {
         headers: {
@@ -1042,7 +1049,72 @@ export function createShell(
         },
       });
     return c.json({ code: result.code, message: result.message }, 404);
+  }
+  app.get('/action-interactions/tasks/:taskId', async (c) => {
+    const sessionId = c.req.query('sessionId');
+    if (!sessionId)
+      return c.json(
+        { code: 'invalid_request', message: 'sessionId is required' },
+        400,
+      );
+    return readOwnerTaskCard(c, sessionId, c.req.param('taskId'));
   });
+  const taskCardMcp = opts.taskCardMcp;
+  if (taskCardMcp) {
+    app.post('/action-interactions/mcp', async (c) => {
+      // A supplied delegation must still belong to this owner and be current.
+      // The native owner read itself only needs the signed invocation.
+      if (c.req.header('x-ucan-delegation') && !c.get('auth').delegation)
+        return c.json(
+          { code: 'invalid_delegation', message: 'Invalid delegation' },
+          401,
+        );
+      // One id per HTTP request: every log line and tool error of this
+      // request (each call of a batch included) carries it.
+      const requestId = errorRequestId(c.req.header('x-request-id'));
+      const response = await taskCardMcp(
+        c.req.raw,
+        async (sessionId, taskId) => {
+          try {
+            // Parsing the MCP request may have outlasted its credentials.
+            const current = await authenticate(
+              c.req.raw.headers,
+              authConfigFromEnv(c.env),
+            );
+            if (
+              !current.ok ||
+              current.auth.via !== 'invocation' ||
+              current.auth.userDid !== c.get('auth').userDid ||
+              (c.get('auth').delegation && !current.auth.delegation)
+            )
+              return Response.json(
+                {
+                  code: 'unauthorized',
+                  message:
+                    'The signed invocation or delegation is no longer valid for this owner. Send fresh credentials and try again.',
+                },
+                { status: 401 },
+              );
+            return await readOwnerTaskCard(c, sessionId, taskId);
+          } catch (err) {
+            // Logged and classified like `app.onError` does for the native
+            // GET; the tool error carries a fixed message, never the
+            // exception text.
+            return taskCardReadFailure(
+              logShellFailure('POST /action-interactions/mcp', requestId, err),
+              requestId,
+            );
+          }
+        },
+        (error) =>
+          console.warn(
+            `[shell] POST /action-interactions/mcp: MCP request refused or failed (request ${requestId}): ${errorText(error)}`,
+          ),
+      );
+      c.header('Cache-Control', 'private, no-store');
+      return response;
+    });
+  }
   app.post('/action-interactions/dispatch', async (c) => {
     const parsed = CheckDispatchSchema.safeParse(
       await c.req.json().catch(() => null),
@@ -1886,19 +1958,16 @@ export function createShell(
     if (err instanceof ChannelError)
       return c.json(channelErrorBody(err), err.status);
     const requestId = errorRequestId(c.req.header('x-request-id'));
-    console.error(
-      `[shell] ${c.req.method} ${loggedRoute(c)} failed (request ${requestId}):`,
-      err,
-    );
     // A cold boot that could not read the user's owner copy changed nothing.
     // Say precisely why: 503 + retryable for a transient store/VFS failure
     // (the object already retried with backoff), 403 for a missing
     // `ixo:filesystem` delegation or rejected credentials, where retrying
     // cannot help and the client must act.
-    // The user object throws these as an RPC envelope (a plain Error on
-    // this side); `parseOwnerCopyFailure` reads the class, the envelope or
-    // the raw store errors alike.
-    const failure = parseOwnerCopyFailure(err);
+    const failure = logShellFailure(
+      `${c.req.method} ${loggedRoute(c)}`,
+      requestId,
+      err,
+    );
     if (failure) {
       return c.json(
         {
@@ -1924,6 +1993,57 @@ export function createShell(
   });
 
   return app;
+}
+
+/**
+ * Logs an unexpected route failure (`route` is the method and route
+ * pattern, never the concrete path) with its request id and reads back an
+ * owner-copy failure, if that is what it was. The user object throws those
+ * as an RPC envelope (a plain Error on this side); `parseOwnerCopyFailure`
+ * reads the class, the envelope or the raw store errors alike.
+ */
+function logShellFailure(
+  route: string,
+  requestId: string,
+  err: unknown,
+): OwnerCopyFailure | null {
+  console.error(`[shell] ${route} failed (request ${requestId}):`, err);
+  return parseOwnerCopyFailure(err);
+}
+
+/** Fixed texts for an MCP tool error: the owner-copy messages carry store details. */
+const OWNER_COPY_TOOL_MESSAGES: Record<OwnerCopyErrorCode, string> = {
+  NO_VFS_DELEGATION:
+    'Your oracle data cannot be loaded because your authorization for this oracle does not include file storage. Authorize the oracle again, then try again. Nothing was changed.',
+  VFS_AUTH_FAILED:
+    "Your oracle data cannot be loaded because your file storage rejected the oracle's credentials. Nothing was changed.",
+  OWNER_COPY_UNAVAILABLE:
+    'Your oracle data could not be loaded from your file storage. Nothing was changed; please try again in a moment.',
+};
+
+/**
+ * The MCP task-card tool's answer to a read that threw: the same code,
+ * status and retryable distinction as the native route's `app.onError`
+ * answer, a fixed message and the request id that finds the log line.
+ */
+function taskCardReadFailure(
+  failure: OwnerCopyFailure | null,
+  requestId: string,
+): Response {
+  if (failure)
+    return Response.json(
+      {
+        code: failure.code,
+        message: OWNER_COPY_TOOL_MESSAGES[failure.code],
+        retryable: failure.retryable,
+        requestId,
+      },
+      { status: failure.httpStatus },
+    );
+  return Response.json(
+    { code: 'internal_error', message: 'Internal server error', requestId },
+    { status: 500 },
+  );
 }
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;

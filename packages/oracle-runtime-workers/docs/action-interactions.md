@@ -22,7 +22,8 @@ and every refusal of these routes (including a body over 96 KiB, or over
 answer `{statusCode, message}`; the client turns those into the codes
 `unauthorized` and `rate_limited`.
 Card routes use three per-user buckets of their own on the same binding, apart
-from chat turns (`<oracle>|<bucket>|<user>`): `card-read` for reads (`GET`),
+from chat turns (`<oracle>|<bucket>|<user>`): `card-read` for reads (`GET`, and
+`POST /action-interactions/mcp`),
 `card-dispatch` for the two dispatch checks, and `card-write` for every other
 card request. Cards left open or edited on screen never use up the budget of
 chat turns, and neither chat nor card edits can use up the dispatch check: the
@@ -264,6 +265,77 @@ as `get_task`; restricted source text and result summaries are omitted. Preparin
 a task reference requires an existing task in that user's scheduler. Cards must
 read this owner state rather than treating proposal values as current task state.
 Pending approval is display-only here; this protocol does not approve an occurrence.
+
+## Owner task cards over MCP
+
+An oracle can serve the same task-card read to MCP clients that hold the
+owner's signed invocation. It is off unless the oracle sets the option and the
+flag:
+
+```ts
+import { publishTaskCardMcp } from '@ixo/oracle-runtime-workers/mcp';
+
+createOracleWorker({
+  // config, plugins, …
+  taskCardMcp: publishTaskCardMcp({
+    origins: ['https://oracle.example.com', 'http://localhost:8787'],
+  }),
+});
+```
+
+and `ACTION_INTERACTIONS_ENABLED=true`. `origins` lists every exact origin the
+Worker is served on (its custom domain or `workers.dev` host, and the local dev
+port). A request to any other origin, or with a browser `Origin` header that is
+not the request's own origin, answers `403`. With the option set and the flag
+off, every request gets the gate's `404` and the Worker logs once when it
+builds the shell: `[shell] taskCardMcp is set but ACTION_INTERACTIONS_ENABLED
+is not "true": …`. Without the option nothing serves the path (the generic
+`/action-interactions/:id` route answers `404 not_found`).
+
+- **Endpoint.** `POST /action-interactions/mcp`, Streamable HTTP, served by
+  `createMcpHandler` from `@modelcontextprotocol/server` with a fresh,
+  stateless server per HTTP request: the 2026-07-28 revision and the 2025
+  stateless fallback. It is a shell route, after authentication, the rate
+  limit and the action-interactions gate, never the anonymous `/mcp`
+  endpoint. `GET` is not served.
+- **Tool.** Only `get_task_card({ sessionId, taskId })`, marked read-only.
+  `sessionId` must be one of the caller's existing sessions and `taskId` must
+  have the task id shape; any other argument is refused as invalid. The
+  result is one text block holding exactly the JSON body of
+  `GET /action-interactions/tasks/:taskId?sessionId=...` (`{task: …}`, with the
+  same redaction). An unknown session or task is an `isError` result with
+  the native `{code, message}` (`not_found`). The endpoint offers no other
+  tool: approving or running a task stays on its native flows.
+- **Auth.** As on every action-interaction route: send
+  `Authorization: Bearer <invocation>` and `X-Auth-Type: ucan` on each HTTP
+  request. It must be a signed invocation addressed to this oracle (a bare
+  delegation gets `401 invocation_required`), and its DID selects the
+  caller's own Durable Object. A supplied `X-UCAN-Delegation` must be current
+  and the same owner's, else `401 invalid_delegation`. Just before the read
+  the shell checks the headers again, since parsing the MCP request may have
+  outlasted them; if they no longer prove the same owner, the tool answers
+  an `isError` result `{code: 'unauthorized', message}` and the object is
+  not called. CORS also allows the `MCP-Protocol-Version`, `MCP-Method` and
+  `MCP-Name` headers on this path.
+- **Rate limit.** The `card-read` bucket, shared with the native `GET`: one
+  unit per HTTP request, whatever it carries. JSON-RPC batches are allowed
+  and count once; they are not split into tool calls. Over the limit the
+  shell answers its usual `429 {statusCode, message}` before any MCP parsing.
+- **Errors and logging.** A read that throws (a Durable Object timeout or
+  reset, a failed owner-copy load on a cold boot) is logged like the native
+  route's failures, `[shell] POST /action-interactions/mcp failed (request
+<id>): …`, and answers an `isError` result with a fixed message, never the
+  exception text. Owner-copy failures keep their code and `retryable` flag
+  (`OWNER_COPY_UNAVAILABLE` is retryable, `NO_VFS_DELEGATION` and
+  `VFS_AUTH_FAILED` are not); anything else is
+  `{code: 'internal_error', message: 'Internal server error', requestId}`.
+  The id is the client's `x-request-id` when it is a plain token, else a
+  fresh UUID, and every call of one HTTP request shares it. The MCP SDK's
+  own refusals (unsupported media type or protocol version, malformed
+  envelopes, internal errors) keep the SDK's HTTP answer and are logged as
+  `[shell] POST /action-interactions/mcp: MCP request refused or failed
+(request <id>): <reason>`. Responses carry `Cache-Control: private,
+no-store`.
 
 The extension keeps the existing draft store and dispatch precondition rather
 than adding a parallel executor. This preserves signing and permissions in the

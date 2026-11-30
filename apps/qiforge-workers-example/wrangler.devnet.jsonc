@@ -111,6 +111,8 @@
     "CHANNEL_SERVICE_DID": "did:web:channels.dev.ixo.earth",
     "AUTH_HUB_URL": "https://dev.auth.ixo.earth",
     "HUB_ACTIONS_ENABLED": "true",
+    // Action-card routes, and the owner task-card MCP endpoint (taskCardMcp).
+    "ACTION_INTERACTIONS_ENABLED": "true",
     "MODEL_CONTEXT_OVERRIDES": "google/gemini-3.1-flash-lite=32000",
     // Optional: per-user-object clean-chunk cache (default 4 MiB; 8 MiB was
     // measured indistinguishable on devnet — see docs/operations.md).

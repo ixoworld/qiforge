@@ -8,6 +8,7 @@ import { RUNTIME_VERSION } from '../traces/runtime-version';
 import type { PluginManifest } from '../plugin-api/types';
 import type { OraclePlugin } from '../plugin-api/oracle-plugin';
 import type { PublicMcpPublisher, PublicMcpReadTool } from './types';
+export { publishTaskCardMcp } from './task-card';
 
 interface PublicMcpOptions {
   /** Exact origins where this endpoint is served, including the local dev port. */

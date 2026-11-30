@@ -13,7 +13,10 @@ import {
   FlowsPlugin,
   BUNDLED_WORKERS_PLUGINS,
 } from '@ixo/oracle-runtime-workers';
-import { publishPublicMcp } from '@ixo/oracle-runtime-workers/mcp';
+import {
+  publishPublicMcp,
+  publishTaskCardMcp,
+} from '@ixo/oracle-runtime-workers/mcp';
 import { weatherSkills } from '@ixo/oracle-runtime-workers/weather-skills';
 import { config } from './config';
 import { DrillPlugin } from './drill-plugin';
@@ -35,6 +38,14 @@ const oracle = createOracleWorker({
     new DrillPlugin(),
     ...BUNDLED_WORKERS_PLUGINS,
   ],
+  // Local dev and the devnet deployment (wrangler.devnet.jsonc).
+  taskCardMcp: publishTaskCardMcp({
+    origins: [
+      'http://localhost:8787',
+      'http://127.0.0.1:8787',
+      'https://mike-devnet-oracle.ixo-api.workers.dev',
+    ],
+  }),
   publicMcp: publishPublicMcp({
     origins: ['http://localhost:8787', 'http://127.0.0.1:8787'],
     plugins: {
