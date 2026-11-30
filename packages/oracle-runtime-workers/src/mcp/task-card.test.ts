@@ -1,0 +1,264 @@
+import { createExecutionContext } from 'cloudflare:test';
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from '@modelcontextprotocol/client';
+import {
+  createDelegation,
+  createInvocation,
+  generateKeypair,
+  serializeDelegation,
+  serializeInvocation,
+  type Signer,
+} from '@ixo/ucan';
+import { expect, it, vi } from 'vitest';
+import { createOracleWorker } from '../index';
+import { makeEnv } from '../core/test-fixtures';
+import {
+  userObjectName,
+  type OracleWorkerEnv,
+  type TurnIdentity,
+} from '../do/contracts';
+import { publishTaskCardMcp } from './task-card';
+
+const origin = 'https://oracle.example';
+const url = new URL('/action-interactions/mcp', origin);
+const taskId = 'task_morning-brief_aabbccdd';
+const args = { sessionId: '$session', taskId };
+const now = () => Math.floor(Date.now() / 1000);
+
+async function credentials(
+  signer: Signer,
+  audience: string,
+  expiration = now() + 300,
+) {
+  const token = await serializeInvocation(
+    await createInvocation({
+      issuer: signer,
+      audience,
+      capability: { can: '*', with: 'ixo:oracle' },
+      expiration,
+    }),
+  );
+  return { 'x-auth-type': 'ucan', authorization: 'Bearer ' + token };
+}
+
+async function harness() {
+  const [oracle, alice, bob] = await Promise.all([
+    generateKeypair(),
+    generateKeypair(),
+    generateKeypair(),
+  ]);
+  const read = vi.fn(
+    async (
+      owner: string,
+      identity: TurnIdentity,
+      session: string,
+      id: string,
+    ) => {
+      if (
+        owner !== userObjectName(identity.userDid, oracle.did) ||
+        identity.userDid !== alice.did ||
+        session !== args.sessionId ||
+        id !== taskId
+      )
+        return { ok: false, code: 'not_found', message: 'Task not found' };
+      return {
+        ok: true,
+        value: JSON.stringify({
+          task: { ok: true, taskId: id, title: 'Morning brief' },
+        }),
+      };
+    },
+  );
+  const limit = vi.fn(async (_: { key: string }) => ({ success: true }));
+  const bindings = makeEnv({
+    ORACLE_DID: oracle.did,
+    ACTION_INTERACTIONS_ENABLED: 'true',
+    UCAN_ALLOW_BARE_DELEGATION_AUTH: 'true',
+    RATE_LIMIT: { limit },
+    USER_ORACLE: {
+      idFromName: (key: string) => key,
+      get: (owner: string) => ({
+        readActionInteractionTask: (
+          identity: TurnIdentity,
+          session: string,
+          id: string,
+        ) => read(owner, identity, session, id),
+      }),
+    },
+    MATRIX_GATEWAY: {
+      idFromName: () => '',
+      get: () => ({ ensureStarted: async () => {} }),
+    },
+  }) as unknown as OracleWorkerEnv;
+  const worker = createOracleWorker({
+    config: { name: 'test' },
+    taskCardMcp: publishTaskCardMcp({ origins: [origin] }),
+  });
+  const send = (request: Request) =>
+    worker.fetch(request, bindings, createExecutionContext());
+  const headers = new Headers(await credentials(alice.signer, oracle.did));
+  const client = new Client(
+    { name: 'card-test', version: '1' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  );
+  const responses: Response[] = [];
+  const connect = () =>
+    client.connect(
+      new StreamableHTTPClientTransport(url, {
+        fetch: async (input, init) => {
+          const req = new Request(input, init);
+          headers.forEach((v, k) => req.headers.set(k, v));
+          const res = await send(req);
+          responses.push(res);
+          return res;
+        },
+      }),
+    );
+  return {
+    oracle,
+    alice,
+    bob,
+    read,
+    limit,
+    bindings,
+    send,
+    client,
+    connect,
+    headers,
+    responses,
+  };
+}
+
+it('runs the native owner task-card read and consumes the same per-owner read budget', async () => {
+  const h = await harness();
+  try {
+    await h.connect();
+    const list = await h.client.listTools();
+    expect(list.tools.map((t) => t.name)).toEqual(['get_task_card']);
+    expect(h.read).not.toHaveBeenCalled();
+    const native = await h.send(
+      new Request(
+        origin +
+          '/action-interactions/tasks/' +
+          taskId +
+          '?sessionId=%24session',
+        { headers: h.headers },
+      ),
+    );
+    expect(native.status).toBe(200);
+    const call = await h.client.callTool({
+      name: 'get_task_card',
+      arguments: args,
+    });
+    expect(call.isError).toBe(false);
+    expect(call.content).toEqual([{ type: 'text', text: await native.text() }]);
+    expect(h.read.mock.calls[1]).toEqual(h.read.mock.calls[0]);
+    expect(
+      h.limit.mock.calls.every(
+        ([input]) =>
+          input.key === [h.oracle.did, 'card-read', h.alice.did].join('|'),
+      ),
+    ).toBe(true);
+    expect(h.responses.at(-1)?.headers.get('cache-control')).toContain(
+      'no-store',
+    );
+    const bobHeaders = await credentials(h.bob.signer, h.oracle.did);
+    h.headers.set('authorization', bobHeaders.authorization);
+    h.headers.set('x-did', h.alice.did);
+    expect(
+      (await h.client.callTool({ name: 'get_task_card', arguments: args }))
+        .isError,
+    ).toBe(true);
+    expect(h.read.mock.lastCall?.[1].userDid).toBe(h.bob.did);
+    h.limit.mockResolvedValue({ success: false });
+    await expect(
+      h.client.callTool({ name: 'get_task_card', arguments: args }),
+    ).rejects.toThrow();
+    expect(h.responses.at(-1)?.status).toBe(429);
+    expect(h.read).toHaveBeenCalledTimes(3);
+  } finally {
+    await h.client.close();
+  }
+});
+
+it('checks invocation and any supplied delegation again after discovery', async () => {
+  const h = await harness();
+  const expires = now() + 30;
+  const grant = await serializeDelegation(
+    await createDelegation({
+      issuer: h.alice.signer,
+      audience: h.oracle.did,
+      capabilities: [{ can: '*', with: 'ixo:oracle' }],
+      expiration: expires,
+    }),
+  );
+  h.headers.set('x-ucan-delegation', grant);
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    await h.connect();
+    expect((await h.client.listTools()).tools).toHaveLength(1);
+    clock.mockReturnValue(expires * 1000 + 1);
+    await expect(
+      h.client.callTool({ name: 'get_task_card', arguments: args }),
+    ).rejects.toThrow();
+    expect(h.responses.at(-1)?.status).toBe(401);
+    h.headers.delete('x-ucan-delegation');
+    clock.mockReturnValue((expires + 301) * 1000);
+    await expect(
+      h.client.callTool({ name: 'get_task_card', arguments: args }),
+    ).rejects.toThrow();
+    expect(h.responses.at(-1)?.status).toBe(401);
+    clock.mockRestore();
+    h.headers.delete('authorization');
+    h.headers.set('x-ucan-delegation', grant);
+    await expect(
+      h.client.callTool({ name: 'get_task_card', arguments: args }),
+    ).rejects.toThrow();
+    expect(h.responses.at(-1)?.status).toBe(401);
+    expect(h.read).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+    await h.client.close();
+  }
+});
+
+it('offers only the read operation and refuses disabled, cross-origin and malformed requests', async () => {
+  const h = await harness();
+  try {
+    await h.connect();
+    for (const name of [
+      'resolve_task_approval',
+      'sandbox_run',
+      'sign_transaction',
+      'create_task',
+    ]) {
+      const result = await h.client
+        .callTool({ name, arguments: {} })
+        .catch(() => null);
+      expect(result?.isError ?? true).toBe(true);
+    }
+    const invalid = await h.client
+      .callTool({
+        name: 'get_task_card',
+        arguments: { ...args, userDid: h.alice.did },
+      })
+      .catch(() => null);
+    expect(invalid?.isError ?? true).toBe(true);
+    h.headers.set('origin', 'https://other.example');
+    await expect(
+      h.client.callTool({ name: 'get_task_card', arguments: args }),
+    ).rejects.toThrow();
+    expect(h.responses.at(-1)?.status).toBe(403);
+    h.headers.delete('origin');
+    h.bindings.ACTION_INTERACTIONS_ENABLED = 'false';
+    await expect(
+      h.client.callTool({ name: 'get_task_card', arguments: args }),
+    ).rejects.toThrow();
+    expect(h.responses.at(-1)?.status).toBe(404);
+    expect(h.read).not.toHaveBeenCalled();
+  } finally {
+    await h.client.close();
+  }
+});

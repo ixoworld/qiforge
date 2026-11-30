@@ -1,4 +1,4 @@
-import { taskCardSummary } from '../plugins/tasks/tasks-tools';
+import { readTaskCard } from '../plugins/tasks/tasks-tools';
 import {
   ActionInteractionError,
   type CheckClaimDispatch,
@@ -3690,10 +3690,12 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         await this.interactionStore(identity, sessionId, {
           recordAccess: false,
         });
-        const task = await this.taskScheduler?.surface.get(taskId);
+        const task = this.taskScheduler
+          ? await readTaskCard(this.taskScheduler.surface, taskId)
+          : null;
         if (!task)
           throw new ActionInteractionError(404, 'not_found', 'Task not found');
-        return JSON.stringify({ task: taskCardSummary(task) });
+        return JSON.stringify({ task });
       });
     }
 

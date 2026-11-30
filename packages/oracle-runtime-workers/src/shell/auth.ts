@@ -144,12 +144,12 @@ class TtlCache<T> {
     }
     return hit.value;
   }
-  set(key: string, value: T, ttlMs: number): void {
+  set(key: string, value: T, expiresAt: number): void {
     if (this.map.size >= this.max) {
       const oldest = this.map.keys().next().value;
       if (oldest !== undefined) this.map.delete(oldest);
     }
-    this.map.set(key, { value, expiresAt: Date.now() + ttlMs });
+    this.map.set(key, { value, expiresAt });
   }
 }
 
@@ -182,7 +182,12 @@ async function validateInvocation(
   invocation: string,
   cfg: AuthConfig,
 ): Promise<InvocationVerdict> {
-  const key = await sha256(invocation);
+  const key = JSON.stringify([
+    cfg.oracleDid,
+    cfg.blocksyncUri,
+    cfg.maxTtlSeconds ?? DEFAULT_UCAN_AUTH_MAX_TTL_SECONDS,
+    await sha256(invocation),
+  ]);
   const cached = invocationCache.get(key);
   if (cached) return { ok: true, ...cached };
 
@@ -223,6 +228,8 @@ async function verifyInvocation(
   }
   const nowSeconds = Math.floor(Date.now() / 1000);
   const maxTtl = cfg.maxTtlSeconds ?? DEFAULT_UCAN_AUTH_MAX_TTL_SECONDS;
+  if (result.expiration <= nowSeconds)
+    return { ok: false, error: 'Auth invocation has expired' };
   if (result.expiration > nowSeconds + maxTtl) {
     return {
       ok: false,
@@ -230,11 +237,7 @@ async function verifyInvocation(
     };
   }
   const verdict = { userDid: result.invoker, expiration: result.expiration };
-  invocationCache.set(
-    key,
-    verdict,
-    Math.max(1000, (result.expiration - nowSeconds) * 1000),
-  );
+  invocationCache.set(key, verdict, result.expiration * 1000);
   return { ok: true, ...verdict };
 }
 
@@ -250,7 +253,11 @@ export async function validateDelegation(
   | { ok: true; userDid: string; expiration: number }
   | { ok: false; error: string }
 > {
-  const key = await sha256(header);
+  const key = JSON.stringify([
+    cfg.oracleDid,
+    cfg.blocksyncUri,
+    await sha256(header),
+  ]);
   const cached = delegationCache.get(key);
   if (cached) return { ok: true, ...cached };
 
@@ -275,8 +282,14 @@ export async function validateDelegation(
     return { ok: false, error: 'Delegation must declare an expiration' };
   }
   const verdict = { userDid: result.invoker, expiration: result.expiration };
-  const ttlMs = Math.max(1000, result.expiration * 1000 - Date.now());
-  delegationCache.set(key, verdict, Math.min(ttlMs, THREE_MINUTES_MS));
+  const now = Date.now();
+  const expiresAt = result.expiration * 1000;
+  if (expiresAt <= now) return { ok: false, error: 'Delegation has expired' };
+  delegationCache.set(
+    key,
+    verdict,
+    Math.min(expiresAt, now + THREE_MINUTES_MS),
+  );
   return { ok: true, ...verdict };
 }
 

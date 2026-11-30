@@ -33,3 +33,9 @@ export interface PublicMcpPublisher {
   /** Builds the /mcp handler with one env's core; `createOracleWorker` runs it when it builds that core. */
   publish(core: RuntimeCore): PublicMcpHandler;
 }
+
+/** Receives only the native card reader bound to this request's authenticated owner. */
+export type TaskCardMcpHandler = (
+  request: Request,
+  read: (sessionId: string, taskId: string) => Promise<Response>,
+) => Promise<Response>;

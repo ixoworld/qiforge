@@ -114,6 +114,14 @@ export function taskCardSummary(
   };
 }
 
+export async function readTaskCard(
+  tasks: Pick<OracleTasksSurface, 'get'>,
+  taskId: string,
+) {
+  const record = await tasks.get(taskId);
+  return record ? taskCardSummary(record) : null;
+}
+
 function failure(err: unknown): { ok: false; error: string } {
   return {
     ok: false,
@@ -259,9 +267,12 @@ function getTask(): PluginTool {
       const tasks = requireTasks(ctx);
       if (!tasks) return TASKS_UNAVAILABLE;
       try {
-        const record = await tasks.get(taskId);
-        if (!record) return { ok: false, error: 'Task not found.' };
-        return taskCardSummary(record);
+        return (
+          (await readTaskCard(tasks, taskId)) ?? {
+            ok: false,
+            error: 'Task not found.',
+          }
+        );
       } catch (err) {
         return failure(err);
       }

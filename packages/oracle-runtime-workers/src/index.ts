@@ -35,7 +35,11 @@ import {
   type ListModelsOptions,
   type PluginRoute,
 } from './shell/app';
-import type { PublicMcpHandler, PublicMcpPublisher } from './mcp/types';
+import type {
+  PublicMcpHandler,
+  PublicMcpPublisher,
+  TaskCardMcpHandler,
+} from './mcp/types';
 import type { RouteExclusion } from './shell/auth';
 import { artifactSweepIntervalMs } from './artifacts/config';
 import { sweepExpiredArtifacts } from './artifacts/sweep';
@@ -292,6 +296,8 @@ export interface CreateOracleWorkerOptions {
    * (module load) or when the env's core is built.
    */
   publicMcp?: PublicMcpPublisher;
+  /** Signed owner-only task reader, mounted under the native action-interaction gate. */
+  taskCardMcp?: TaskCardMcpHandler;
   /** Extra host routes mounted on the shell. */
   routes?: PluginRoute[];
   /** Host routes exempt from UCAN auth. */
@@ -383,6 +389,7 @@ export function createOracleWorker(
       // Validated with the core: half-configured feedback fails the boot.
       const feedback = feedbackConfigFromEnv(env);
       app = createShell({
+        taskCardMcp: opts.taskCardMcp,
         routes: [...core.pluginRoutes, ...(opts.routes ?? [])],
         authExcludedRoutes: [
           ...core.authExcludedRoutes,

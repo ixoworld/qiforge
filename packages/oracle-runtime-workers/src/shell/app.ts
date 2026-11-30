@@ -76,7 +76,8 @@ import {
   type TopicDeliverableCommand,
 } from '../tasks/topic-deliverables';
 import { parseTranscriptPageQuery } from '../do/transcript';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import type { TaskCardMcpHandler } from '../mcp/types';
 import { routePath } from 'hono/route';
 import { cors } from 'hono/cors';
 import type { OracleWorkerEnv, TurnIdentity } from '../do/contracts';
@@ -162,6 +163,7 @@ function executionWaitUntil(c: {
 }
 
 export interface ShellOptions {
+  taskCardMcp?: TaskCardMcpHandler;
   /** Routes contributed by plugins (`getRoutes`) and the host. */
   routes?: PluginRoute[];
   /** Auth exclusions contributed by plugins and the host. */
@@ -448,6 +450,9 @@ export function createShell(
         'x-auth-type',
         'x-ucan-delegation',
         'x-did',
+        ...(opts.taskCardMcp && c.req.path === '/action-interactions/mcp'
+          ? ['mcp-protocol-version', 'mcp-method', 'mcp-name']
+          : []),
         'x-timezone',
         'x-request-id',
         'x-matrix-access-token',
@@ -963,7 +968,7 @@ export function createShell(
         ? 'poll'
         : path.startsWith('/action-proposals/')
           ? 'action'
-          : card && isGet
+          : card && (isGet || path === '/action-interactions/mcp')
             ? 'card-read'
             : path === '/action-interactions/dispatch' ||
                 path === '/action-interactions/claim-dispatch'
@@ -1022,18 +1027,16 @@ export function createShell(
       ? preparedInteractionBody(c, next)
       : smallInteractionBody(c, next),
   );
-  app.get('/action-interactions/tasks/:taskId', async (c) => {
-    const sessionId = c.req.query('sessionId');
-    if (!sessionId)
-      return c.json(
-        { code: 'invalid_request', message: 'sessionId is required' },
-        400,
-      );
+  async function readOwnerTaskCard(
+    c: Context<{ Bindings: OracleWorkerEnv; Variables: Variables }>,
+    sessionId: string,
+    taskId: string,
+  ) {
     const identity = identityOf(c.get('auth'), c.req.raw.headers);
     const result = await userStub(
       c.env,
       identity.userDid,
-    ).readActionInteractionTask(identity, sessionId, c.req.param('taskId'));
+    ).readActionInteractionTask(identity, sessionId, taskId);
     if (result.ok)
       return new Response(result.value, {
         headers: {
@@ -1042,7 +1045,48 @@ export function createShell(
         },
       });
     return c.json({ code: result.code, message: result.message }, 404);
+  }
+  app.get('/action-interactions/tasks/:taskId', async (c) => {
+    const sessionId = c.req.query('sessionId');
+    if (!sessionId)
+      return c.json(
+        { code: 'invalid_request', message: 'sessionId is required' },
+        400,
+      );
+    return readOwnerTaskCard(c, sessionId, c.req.param('taskId'));
   });
+  const taskCardMcp = opts.taskCardMcp;
+  if (taskCardMcp) {
+    app.post('/action-interactions/mcp', async (c) => {
+      // A supplied delegation must still belong to this owner and be current.
+      // The native owner read itself only needs the signed invocation.
+      if (c.req.header('x-ucan-delegation') && !c.get('auth').delegation)
+        return c.json(
+          { code: 'invalid_delegation', message: 'Invalid delegation' },
+          401,
+        );
+      const response = await taskCardMcp(
+        c.req.raw,
+        async (sessionId, taskId) => {
+          // Parsing the MCP request may have outlasted its credentials.
+          const current = await authenticate(
+            c.req.raw.headers,
+            authConfigFromEnv(c.env),
+          );
+          if (
+            !current.ok ||
+            current.auth.via !== 'invocation' ||
+            current.auth.userDid !== c.get('auth').userDid ||
+            (c.get('auth').delegation && !current.auth.delegation)
+          )
+            return Response.json({ code: 'unauthorized' }, { status: 401 });
+          return readOwnerTaskCard(c, sessionId, taskId);
+        },
+      );
+      c.header('Cache-Control', 'private, no-store');
+      return response;
+    });
+  }
   app.post('/action-interactions/dispatch', async (c) => {
     const parsed = CheckDispatchSchema.safeParse(
       await c.req.json().catch(() => null),

@@ -1,3 +1,11 @@
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from '@modelcontextprotocol/client';
+import { publishTaskCardMcp } from '../mcp/task-card';
+import { createShell } from '../shell/app';
+import { userObjectName } from './contracts';
+import { TasksStore } from '../tasks/store';
 import { env, runInDurableObject } from 'cloudflare:test';
 import { emptyCheckpoint } from '@langchain/langgraph-checkpoint';
 import { describe, expect, it, vi } from 'vitest';
@@ -28,6 +36,8 @@ import {
 } from '../owner-store/ixo-vfs-store';
 import {
   createDelegation,
+  createInvocation,
+  serializeInvocation,
   generateKeypair,
   serializeDelegation,
 } from '@ixo/ucan';
@@ -3473,4 +3483,125 @@ describe('work the gateway hands over starts from a fresh invocation (loop limit
       await h.settle();
     });
   });
+});
+
+it('reads a restricted task through MCP and the native owner route over the same SQLite working copy', async () => {
+  const [oracle, owner] = await Promise.all([
+    generateKeypair(),
+    generateKeypair(),
+  ]);
+  const origin = 'https://oracle.example';
+  const sessionId = '$mcp-task';
+  const taskId = 'task_private_01234567';
+  await withObject(
+    'mcp-task-card',
+    { env: { ORACLE_DID: oracle.did } },
+    async (h) => {
+      await h.call('ready', { userDid: owner.did });
+      await newSession(h, sessionId);
+      const at = new Date().toISOString();
+      const store = new TasksStore(h.db()!, console);
+      await store.insert({
+        id: taskId,
+        title: 'Restricted brief',
+        intent: 'Private source text',
+        executionProfile: 'supplied-context-markdown',
+        status: 'active',
+        schedule: { kind: 'once', at },
+        createdAt: at,
+        updatedAt: at,
+        approval: 'before-action',
+        consecutiveFailures: 0,
+        lastResult: { ok: true, summary: 'Private result text', at },
+      });
+      const shell = createShell({
+        taskCardMcp: publishTaskCardMcp({ origins: [origin] }),
+      });
+      const bindings = {
+        ORACLE_DID: oracle.did,
+        BLOCKSYNC_GRAPHQL_URL: origin,
+        ACTION_INTERACTIONS_ENABLED: 'true',
+        USER_ORACLE: {
+          idFromName: (key: string) => key,
+          get: (key: string) => {
+            expect(key).toBe(userObjectName(owner.did, oracle.did));
+            return h.host;
+          },
+        },
+      };
+      const headers = {
+        'x-auth-type': 'ucan',
+        authorization:
+          'Bearer ' +
+          (await serializeInvocation(
+            await createInvocation({
+              issuer: owner.signer,
+              audience: oracle.did,
+              capability: { can: '*', with: 'ixo:oracle' },
+              expiration: Math.floor(Date.now() / 1000) + 300,
+            }),
+          )),
+      };
+      const native = await shell.request(
+        origin +
+          '/action-interactions/tasks/' +
+          taskId +
+          '?sessionId=' +
+          encodeURIComponent(sessionId),
+        { headers },
+        bindings,
+      );
+      expect(native.status).toBe(200);
+      const nativeText = await native.text();
+      expect(JSON.parse(nativeText)).toMatchObject({
+        task: {
+          title: 'Restricted brief',
+          restricted: true,
+          approval: 'before-action',
+          lastResult: { ok: true, at },
+        },
+      });
+      expect(nativeText).not.toMatch(/Private source text|Private result text/);
+      const client = new Client(
+        { name: 'test', version: '1' },
+        { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+      );
+      try {
+        await client.connect(
+          new StreamableHTTPClientTransport(
+            new URL('/action-interactions/mcp', origin),
+            {
+              requestInit: { headers },
+              fetch: async (input, init) =>
+                shell.request(new Request(input, init), {}, bindings),
+            },
+          ),
+        );
+        const result = await client.callTool({
+          name: 'get_task_card',
+          arguments: { sessionId, taskId },
+        });
+        expect(result.content).toEqual([{ type: 'text', text: nativeText }]);
+        expect(
+          (
+            await client.callTool({
+              name: 'get_task_card',
+              arguments: { sessionId: '$missing', taskId },
+            })
+          ).isError,
+        ).toBe(true);
+        expect(
+          (
+            await client.callTool({
+              name: 'get_task_card',
+              arguments: { sessionId, taskId: 'task_unknown_11111111' },
+            })
+          ).isError,
+        ).toBe(true);
+        expect((await store.get(taskId))?.approval).toBe('before-action');
+      } finally {
+        await client.close();
+      }
+    },
+  );
 });

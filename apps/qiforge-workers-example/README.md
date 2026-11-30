@@ -87,3 +87,11 @@ Plugin authors supply original files under `skills` and implement
 `getPublicMcpTools` for stateless reads safe to expose to anonymous callers.
 User-specific and delegated handlers run through the regular oracle. A standalone
 Worker can import `createPublicMcpHandler` from `@ixo/oracle-runtime-workers/mcp`.
+
+## Read an owner's task card over MCP
+
+An oracle can opt in to `get_task_card` with `createOracleWorker({ taskCardMcp: publishTaskCardMcp({ origins }) })`. Enable the native task-card API with `ACTION_INTERACTIONS_ENABLED=true` and include the Worker's exact origin in `origins`.
+
+Connect a Streamable HTTP MCP client to `/action-interactions/mcp`. Send `Authorization: Bearer <invocation>` and `X-Auth-Type: ucan` on each request. Use the owner's short-lived, signed `ixo:oracle` invocation addressed to this oracle. If the client also supplies `X-UCAN-Delegation`, it must be current and belong to that owner. Refresh credentials before they expire.
+
+Call `get_task_card` with an existing oracle conversation’s `sessionId` and a scheduled `taskId`. The result is the same JSON task card returned by `GET /action-interactions/tasks/<taskId>?sessionId=<sessionId>`. Both reads share the owner’s rate limit, Durable Object and session check. Restricted tasks omit their source instructions and result text. Task approval and execution continue through their native flows.
