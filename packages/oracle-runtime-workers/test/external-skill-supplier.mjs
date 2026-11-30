@@ -126,6 +126,31 @@ export default {
       case 'resources/read': {
         const value = files.get(params.uri);
         if (value === undefined || mode === 'denied') return denied();
+        // Opt-in failures of the reference file only (run.test.ts).
+        if (params.uri === note && mode === 'read-error')
+          return new globalThis.Response('Unavailable', { status: 503 });
+        if (params.uri === note && mode === 'stall') {
+          // Headers, then a body that drips whitespace and never ends.
+          const encoder = new globalThis.TextEncoder();
+          let timer;
+          return new globalThis.Response(
+            new globalThis.ReadableStream({
+              start(controller) {
+                controller.enqueue(encoder.encode('{"jsonrpc":"2.0",'));
+                timer = globalThis.setInterval(
+                  () => controller.enqueue(encoder.encode(' ')),
+                  20,
+                );
+              },
+              cancel() {
+                globalThis.clearInterval(timer);
+              },
+            }),
+            { headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (params.uri === note && mode === 'size')
+          return ok({ contents: [{ uri: note, text: value + '!' }] });
         return ok({
           contents: [
             value === binary
@@ -146,16 +171,37 @@ export default {
             {
               name: 'lookup',
               description: 'Look up a temperature',
-              inputSchema: { type: 'object' },
+              inputSchema:
+                mode === 'strict-tool'
+                  ? {
+                      type: 'object',
+                      properties: { city: { type: 'string' } },
+                      required: ['city'],
+                      additionalProperties: false,
+                    }
+                  : { type: 'object' },
               annotations: { readOnlyHint: true },
             },
             { name: 'private_tool', inputSchema: { type: 'object' } },
           ],
         });
-      case 'tools/call':
+      case 'tools/call': {
+        // Opt-in result sizes (run.test.ts): over the model's 32 KB window,
+        // and over the transport's 8 MiB response cap.
+        const size =
+          mode === 'big-result'
+            ? 64 * 1024
+            : mode === 'huge-result'
+              ? 9 * 1024 * 1024
+              : 0;
         return params.name === 'lookup'
-          ? ok({ content: [{ type: 'text', text: '18 C' }] })
+          ? ok({
+              content: [
+                { type: 'text', text: size ? 'y'.repeat(size) : '18 C' },
+              ],
+            })
           : denied();
+      }
       default:
         return denied();
     }
