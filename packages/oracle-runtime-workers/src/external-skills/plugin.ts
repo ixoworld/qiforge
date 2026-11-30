@@ -17,6 +17,7 @@ import {
   type ExternalSkillConnection,
 } from './connection';
 import {
+  approvalKey,
   approve,
   review,
   authorized,
@@ -24,19 +25,55 @@ import {
   resolveEntry,
   revoke,
   SkillPolicyError,
+  SkillUnavailableError,
   type Owner,
 } from './approval';
 import { useSkill } from './use';
 
 export type { ExternalSkillConnection } from './connection';
-const target = z.object({ server: z.string().min(1), uri: z.string().min(1) });
+/** Longest skill URI accepted from the parent or shown to it. */
+export const MAX_SKILL_URI_LENGTH = 512;
+/** Catalogue entries checked against the store and returned to the parent per discovery call. */
+export const MAX_DISCOVERED_SKILLS = 50;
+/**
+ * Longest stored answer, in UTF-16 code units. JSON escapes at most 6 bytes per unit, so the stored
+ * result stays far below the store's 256 KiB value limit.
+ */
+export const MAX_ANSWER_CHARS = 32_768;
+const target = z.object({
+  server: z.string().min(1),
+  uri: z.string().min(1).max(MAX_SKILL_URI_LENGTH),
+});
 const invoke = target.extend({ task: z.string().min(1).max(16000) });
 const output = target.extend({
   answer: z.string(),
+  truncated: z.boolean().default(false),
   revision: z.string(),
-  grant: z.string(),
+  grant: z.uuid(),
 });
 const resultNamespace = 'external-mcp-skill-results';
+// The Agent Skills name rule the SDK validates; checked again so the parent only ever sees a slug.
+const skillName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// A canonical SKILL.md URI without percent-escapes, query, fragment or user info: no room for prose.
+const plainSkillUri =
+  /^[a-z][a-z0-9+.-]*:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?(?:\/[A-Za-z0-9._~-]+)*\/SKILL\.md$/;
+
+/** The supplier-written fields the parent may see, or undefined when either could carry text. */
+function shownEntry(uri: string, name: string) {
+  if (name.length > 64 || !skillName.test(name) || !URL.canParse(uri))
+    return undefined;
+  const href = new URL(uri).href;
+  return href.length <= MAX_SKILL_URI_LENGTH && plainSkillUri.test(href)
+    ? { uri: href, name }
+    : undefined;
+}
+
+function boundAnswer(answer: string) {
+  if (answer.length <= MAX_ANSWER_CHARS) return { answer, truncated: false };
+  // Do not end on half a surrogate pair.
+  const cut = answer.slice(0, MAX_ANSWER_CHARS).replace(/[\uD800-\uDBFF]$/, '');
+  return { answer: cut, truncated: true };
+}
 
 function ownerScope(
   did: string,
@@ -108,7 +145,7 @@ export class ExternalSkillsPlugin extends OraclePlugin {
 
     const catalogSchema = z.object({
       server: z.string().optional(),
-      uri: z.string().optional(),
+      uri: z.string().max(MAX_SKILL_URI_LENGTH).optional(),
     });
     return [
       tool(
@@ -130,30 +167,29 @@ export class ExternalSkillsPlugin extends OraclePlugin {
                     skills,
                     uri,
                   );
-                  return {
-                    server,
-                    uri,
-                    name: skill.frontmatter.name,
-                    description: skill.frontmatter.description,
-                    revision,
-                  };
+                  const shown = shownEntry(skill.uri, skill.frontmatter.name);
+                  return { server, uri, name: shown?.name, revision };
                 }
+                // A listing's invalid entries are not definite about the skill (a page boundary that
+                // moved repeats a URI): the approval is checked against skills/get when it is used.
                 const { skills: entries, invalid } = await skills.list();
-                for (const item of invalid)
-                  if (item.uri && URL.canParse(item.uri))
-                    await revoke(owner, source, item.uri);
                 const catalog = [];
-                for (const skill of entries) {
+                let hidden = 0;
+                for (const skill of entries.slice(0, MAX_DISCOVERED_SKILLS)) {
                   const { revision } = await observe(owner, source, skill);
-                  catalog.push({
-                    server,
-                    uri: skill.uri,
-                    name: skill.frontmatter.name,
-                    description: skill.frontmatter.description,
-                    loadable: !!revision,
-                  });
+                  const shown = shownEntry(skill.uri, skill.frontmatter.name);
+                  if (shown)
+                    catalog.push({ server, ...shown, loadable: !!revision });
+                  else hidden++;
                 }
-                return { skills: catalog, invalid: invalid.length };
+                return {
+                  skills: catalog,
+                  invalid: invalid.length,
+                  hidden,
+                  ...(entries.length > MAX_DISCOVERED_SKILLS && {
+                    truncated: `Only the first ${MAX_DISCOVERED_SKILLS} of ${entries.length} skills were checked. Resolve an exact skill URI to check another.`,
+                  }),
+                };
               },
             );
           } catch (error) {
@@ -163,8 +199,7 @@ export class ExternalSkillsPlugin extends OraclePlugin {
         {
           name: 'discover_external_skills',
           schema: catalogSchema,
-          description:
-            'List configured servers, discover skill metadata on one server, or resolve an exact skill URI there. Metadata is supplied by that server.',
+          description: `List configured servers, discover skills on one server, or resolve an exact skill URI there. Returns only each skill's name and URI, never what it does: to learn that, ask the owner to review the skill through /mcp-skills/review, which shows them its full manifest. Skills whose name or URI cannot be shown safely are only counted ("hidden"). At most ${MAX_DISCOVERED_SKILLS} skills are checked per call; "truncated" says when the list was cut, and an exact URI can still be resolved.`,
           effect: 'read',
         },
       ),
@@ -187,7 +222,7 @@ export class ExternalSkillsPlugin extends OraclePlugin {
             await owner.kv.set(
               resultNamespace,
               id,
-              { ...result, server, uri },
+              { ...result, ...boundAnswer(result.answer), server, uri },
               { idleTtlMs: 3_600_000, maxEntries: 32 },
             );
             return {
@@ -236,13 +271,17 @@ export class ExternalSkillsPlugin extends OraclePlugin {
           );
           const data = reply.body ?? {};
           const responseBody =
-            action === 'review' && reply.status === 200
-              ? {
-                  ...data,
-                  manifest: JSON.parse(data.manifest!),
-                  readTools: JSON.parse(data.readTools!),
-                }
-              : data;
+            reply.status !== 200
+              ? data
+              : action === 'review'
+                ? {
+                    ...data,
+                    manifest: JSON.parse(data.manifest!),
+                    readTools: JSON.parse(data.readTools!),
+                  }
+                : action === 'result'
+                  ? { ...data, truncated: data.truncated === 'true' }
+                  : data;
           return Response.json(responseBody, {
             status: reply.status,
             headers: { 'Cache-Control': 'no-store' },
@@ -266,20 +305,23 @@ export class ExternalSkillsPlugin extends OraclePlugin {
         if (!stored.success) return { status: 404 };
         const result = stored.data;
         const source = this.source(result.server);
-        await withConnection(
-          source,
-          owner.did,
-          undefined,
-          async (_, skills) => {
-            const held = await resolveEntry(owner, source, skills, result.uri);
-            if (held.revision !== result.revision)
-              throw new SkillPolicyError('Skill changed. Run it again.');
-            await authorized(owner, held, result.grant);
+        // The stored answer is served while the grant it was produced under stands; no supplier call.
+        await authorized(
+          owner,
+          {
+            key: await approvalKey(owner, source, result.uri),
+            revision: result.revision,
           },
+          result.grant,
         );
         return {
           status: 200,
-          body: { server: source.id, uri: result.uri, answer: result.answer },
+          body: {
+            server: source.id,
+            uri: result.uri,
+            answer: result.answer,
+            truncated: String(result.truncated),
+          },
         };
       }
       const body: unknown = JSON.parse(call.body);
@@ -320,9 +362,10 @@ export class ExternalSkillsPlugin extends OraclePlugin {
     } catch (error) {
       return {
         status:
-          error instanceof SkillPolicyError ||
-          error instanceof z.ZodError ||
-          error instanceof SyntaxError
+          !(error instanceof SkillUnavailableError) &&
+          (error instanceof SkillPolicyError ||
+            error instanceof z.ZodError ||
+            error instanceof SyntaxError)
             ? 400
             : 503,
         body: { error: failure(error) },
