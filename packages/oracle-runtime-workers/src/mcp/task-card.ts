@@ -16,7 +16,11 @@ export function publishTaskCardMcp(options: {
     const browser = request.headers.get('origin');
     if (!origins.has(origin) || (browser !== null && browser !== origin))
       return new Response('Forbidden', { status: 403 });
-    // A fresh server closes over one request's owner. No session or tool result is shared.
+    // A fresh handler and server close over one request's owner and reader.
+    // No session or tool result is shared. A handler built once could take
+    // the reader only through `fetch(request, { authInfo })`, smuggled as a
+    // function in `AuthInfo.extra`, and would share its in-flight set, event
+    // bus and subscription cap across owners.
     return createMcpHandler(
       () => {
         const server = new McpServer({
@@ -43,9 +47,9 @@ export function publishTaskCardMcp(options: {
           },
         );
         return server;
-        // `onerror` only reports (unsupported media type or protocol version,
-        // malformed envelopes, internal errors); it never changes the response.
       },
+      // Reporting only (unsupported media type or protocol version, malformed
+      // envelopes, internal errors): it never changes the response.
       { onerror: onError },
     ).fetch(request);
   };

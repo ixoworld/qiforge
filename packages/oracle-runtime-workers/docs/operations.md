@@ -21,6 +21,7 @@ Public (UCAN-authenticated unless noted):
 | `GET /runs/active`                                                              | Every active run of the caller's chats, for a chat list's live status ([durable runs](#turns-durable-runs)).                        |
 | `POST /channels/turn`                                                           | IXO Channels ingress, own channel UCAN policy; refusals carry a `code` ([channels](channels.md#errors)).                            |
 | `PUT/GET /topic-deliverables/:operationId`, `POST …/:operationId/cancel`        | Owner-only Topic deliverables (`TOPIC_DELIVERABLES_ENABLED=true`, else 404; [architecture](architecture.md#topic-deliverable-api)). |
+| `POST /action-interactions/mcp`                                                 | MCP tool `get_task_card` ([`taskCardMcp`](action-interactions.md#owner-task-cards-over-mcp), `ACTION_INTERACTIONS_ENABLED`).        |
 | `POST/GET/DELETE /delegation`                                                   | The user's deposited UCAN delegation.                                                                                               |
 | `GET /socket.io/*`                                                              | The realtime channel (websocket transport only).                                                                                    |
 | `/byo-llm/*`                                                                    | Bring-your-own-credential lane (`BYO_LLM_ENABLED`).                                                                                 |
