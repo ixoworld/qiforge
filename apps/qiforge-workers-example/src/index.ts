@@ -13,6 +13,8 @@ import {
   FlowsPlugin,
   BUNDLED_WORKERS_PLUGINS,
 } from '@ixo/oracle-runtime-workers';
+import { publishPublicMcp } from '@ixo/oracle-runtime-workers/mcp';
+import { weatherSkills } from '@ixo/oracle-runtime-workers/weather-skills';
 import { config } from './config';
 import { DrillPlugin } from './drill-plugin';
 
@@ -27,12 +29,18 @@ const oracle = createOracleWorker({
   // constructs it explicitly. DrillPlugin only exists with DRILL_TOOLS=true
   // (the durable-run tests).
   plugins: [
-    new WeatherPlugin(),
+    new WeatherPlugin(weatherSkills),
     new SkillsPlugin(),
     new FlowsPlugin(),
     new DrillPlugin(),
     ...BUNDLED_WORKERS_PLUGINS,
   ],
+  publicMcp: publishPublicMcp({
+    origins: ['http://localhost:8787', 'http://127.0.0.1:8787'],
+    plugins: {
+      weather: { skills: ['weather-brief'], tools: ['get_weather_forecast'] },
+    },
+  }),
   routes: [
     {
       method: 'GET',

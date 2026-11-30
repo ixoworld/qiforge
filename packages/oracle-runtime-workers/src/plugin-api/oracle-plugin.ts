@@ -1,3 +1,4 @@
+import type { BundledSkills, PublicMcpReadTool } from '../mcp/types';
 import type { DecisionRegistration } from '@ixo/common/ai/decisions';
 import type {
   RequestAdmissionContext,
@@ -91,6 +92,12 @@ export abstract class OraclePlugin {
    * for an `always` plugin the user's delegation can use.
    */
   readonly operatingGuide?: string;
+
+  /** Optional portable skill directories supplied with this plugin. */
+  readonly skills?: BundledSkills;
+
+  /** Reads the host may select for anonymous MCP publication. */
+  getPublicMcpTools?(ctx: PluginContext): PublicMcpReadTool[];
 
   /** Hard dependencies — boot fails if any is missing. */
   readonly dependsOn?: string[];
