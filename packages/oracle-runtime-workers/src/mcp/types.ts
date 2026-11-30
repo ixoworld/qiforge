@@ -34,8 +34,14 @@ export interface PublicMcpPublisher {
   publish(core: RuntimeCore): PublicMcpHandler;
 }
 
-/** Receives only the native card reader bound to this request's authenticated owner. */
+/**
+ * Receives only the native card reader bound to this request's authenticated
+ * owner. `read` never throws: a failed read comes back as an error response
+ * the shell has already logged. `onError` reports the MCP SDK's own
+ * rejections and internal errors to the shell's log.
+ */
 export type TaskCardMcpHandler = (
   request: Request,
   read: (sessionId: string, taskId: string) => Promise<Response>,
+  onError: (error: Error) => void,
 ) => Promise<Response>;

@@ -258,6 +258,27 @@ it('answers a failed owner read with a logged, fixed tool error that carries the
   }
 });
 
+it("logs the MCP SDK's own rejections with the request id", async () => {
+  const h = await harness();
+  const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const headers = new Headers(h.headers);
+    headers.set('content-type', 'text/plain');
+    headers.set('accept', 'application/json, text/event-stream');
+    headers.set('x-request-id', 'req-card-2');
+    const res = await h.send(
+      new Request(url, { method: 'POST', headers, body: '{}' }),
+    );
+    expect(res.status).toBe(415);
+    expect(warned).toHaveBeenCalledWith(
+      '[shell] POST /action-interactions/mcp: MCP request refused or failed (request req-card-2): Unsupported Media Type: Content-Type must be application/json',
+    );
+    expect(h.read).not.toHaveBeenCalled();
+  } finally {
+    warned.mockRestore();
+  }
+});
+
 it('checks invocation and any supplied delegation again after discovery', async () => {
   const h = await harness();
   const expires = now() + 30;

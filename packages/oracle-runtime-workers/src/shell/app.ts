@@ -1099,6 +1099,10 @@ export function createShell(
             );
           }
         },
+        (error) =>
+          console.warn(
+            `[shell] POST /action-interactions/mcp: MCP request refused or failed (request ${requestId}): ${errorText(error)}`,
+          ),
       );
       c.header('Cache-Control', 'private, no-store');
       return response;
