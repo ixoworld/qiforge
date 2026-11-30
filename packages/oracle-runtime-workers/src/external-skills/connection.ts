@@ -1,5 +1,7 @@
 import {
   Client,
+  SdkError,
+  SdkErrorCode,
   StreamableHTTPClientTransport,
 } from '@modelcontextprotocol/client';
 import {
@@ -21,6 +23,16 @@ export const REQUEST_DEADLINE_MS = 30_000;
 
 /** The supplier broke a transport limit. The message is the host's, never the supplier's. */
 export class SupplierLimitError extends Error {}
+
+/** The transport limit behind `error`, which the SDK may have wrapped. */
+export function supplierLimitOf(error: unknown) {
+  let current = error;
+  for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
+    if (current instanceof SupplierLimitError) return current;
+    current = current.cause;
+  }
+  return undefined;
+}
 
 /** `body`, errored once it streams more than `limit` bytes or `signal` aborts. */
 function boundedBody(
@@ -159,7 +171,8 @@ export async function withConnection<T>(
     await client.connect(transport);
     const skills = new SkillsClient(client, { skipInvalid: true });
     if (!skills.supported || !client.getServerCapabilities()?.resources)
-      throw new Error(
+      throw new SdkError(
+        SdkErrorCode.CapabilityNotSupported,
         'The configured server does not advertise MCP Skills and Resources',
       );
     return await work(client, skills);

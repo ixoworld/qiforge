@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRuntimeCore } from '../core';
+import { ExternalSkillsPlugin } from '../external-skills/plugin';
 import { DEFAULT_MODEL_ID } from '../core/llm';
 import { makeEnv } from '../core/test-fixtures';
 import type { ModelCallReport } from '../llm/model-call';
@@ -332,9 +333,16 @@ async function userObject(
     while (background.length > 0)
       await Promise.allSettled(background.splice(0));
   };
+  /** A signed owner route's call, as the shell forwards it to this object. */
+  const ownerCallback = async (plugin: string, key: string, body: unknown) =>
+    (await call('ownerCallback', USER_DID, plugin, {
+      key,
+      body: JSON.stringify(body),
+    })) as { status: number; body?: Record<string, string> };
   return {
     turn,
     drain,
+    ownerCallback,
     reports,
     async close(): Promise<void> {
       await drain();
@@ -722,6 +730,7 @@ function completionChunks(
   model: string,
   reply: { text: string } | { tool: string; args: Record<string, unknown> },
   usage: Record<string, unknown>,
+  id = `gen-${model}`,
 ): Array<Record<string, unknown>> {
   const delta =
     'text' in reply
@@ -742,7 +751,7 @@ function completionChunks(
           ],
         };
   const base = {
-    id: `gen-${model}`,
+    id,
     object: 'chat.completion.chunk',
     created: 1,
     model,
@@ -763,12 +772,51 @@ function completionChunks(
   ];
 }
 
+type ScriptedReply = {
+  model: string;
+  /** The completion's id, `gen-<model>` by default; a message with the same id replaces the earlier one. */
+  id?: string;
+  reply: { text: string } | { tool: string; args: Record<string, unknown> };
+  usage: Record<string, unknown>;
+};
+
 /**
  * OpenRouter for a turn that calls a sub-agent: the main model asks the
  * sub-agent, the sub-agent calls its tool and answers, the main model
  * replies. The traces ingest as in `stubServices`.
  */
 function stubSubAgentServices() {
+  return stubScriptedServices((body) => {
+    const sub = body.includes(SUB_PROMPT);
+    const hasToolResult = body.includes('"role":"tool"');
+    const reply = body.includes('word title')
+      ? { text: 'A title' }
+      : sub
+        ? hasToolResult
+          ? { text: 'x is 42' }
+          : { tool: 'lookup', args: {} }
+        : hasToolResult
+          ? { text: 'Here is x.' }
+          : { tool: 'call_research_agent', args: { task: 'find x' } };
+    const usage = sub
+      ? {
+          prompt_tokens: 300,
+          completion_tokens: 9,
+          total_tokens: 309,
+          cost: 0.0001,
+        }
+      : {
+          prompt_tokens: 1234,
+          completion_tokens: 7,
+          total_tokens: 1241,
+          cost: 0.00042,
+        };
+    return { model: sub ? 'openai/sub-model' : DEFAULT_MODEL_ID, reply, usage };
+  });
+}
+
+/** OpenRouter answering each request body from `script`; the traces ingest as in `stubServices`. */
+function stubScriptedServices(script: (body: string) => ScriptedReply) {
   const received: Received[] = [];
   vi.stubGlobal(
     'fetch',
@@ -795,32 +843,8 @@ function stubSubAgentServices() {
         typeof parsed === 'object' &&
         parsed !== null &&
         Reflect.get(parsed, 'stream') === true;
-      const sub = body.includes(SUB_PROMPT);
-      const hasToolResult = body.includes('"role":"tool"');
-      const reply = body.includes('word title')
-        ? { text: 'A title' }
-        : sub
-          ? hasToolResult
-            ? { text: 'x is 42' }
-            : { tool: 'lookup', args: {} }
-          : hasToolResult
-            ? { text: 'Here is x.' }
-            : { tool: 'call_research_agent', args: { task: 'find x' } };
-      const usage = sub
-        ? {
-            prompt_tokens: 300,
-            completion_tokens: 9,
-            total_tokens: 309,
-            cost: 0.0001,
-          }
-        : {
-            prompt_tokens: 1234,
-            completion_tokens: 7,
-            total_tokens: 1241,
-            cost: 0.00042,
-          };
-      const model = sub ? 'openai/sub-model' : DEFAULT_MODEL_ID;
-      const chunks = completionChunks(model, reply, usage);
+      const { model, reply, usage, id = `gen-${model}` } = script(body);
+      const chunks = completionChunks(model, reply, usage, id);
       if (!stream) {
         const message =
           'text' in reply
@@ -840,7 +864,7 @@ function stubSubAgentServices() {
                 ],
               };
         return Response.json({
-          id: `gen-${model}`,
+          id,
           object: 'chat.completion',
           created: 1,
           model,
@@ -940,6 +964,155 @@ describe('IXO Traces of a user object turn with a sub-agent', () => {
         ).not.toContain('lookup');
       },
       [research],
+    );
+  });
+});
+
+/** The skill run's system prompt (`useSkill`): how the stub tells its model calls apart. */
+const SKILL_PROMPT = 'Answer the user task using the supplied external skill.';
+const SKILL_URI = 'skill://guide/SKILL.md';
+
+/**
+ * A turn whose main model loads the external-skills capability and runs an approved skill; the skill's
+ * own model answers at once. The supplier is the separate test Worker (`test/external-skill-supplier.mjs`).
+ */
+function stubExternalSkillServices() {
+  let skillCalls = 0;
+  const services = stubScriptedServices((body) => {
+    if (body.includes('word title'))
+      return {
+        model: DEFAULT_MODEL_ID,
+        reply: { text: 'A title' },
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      };
+    if (body.includes(SKILL_PROMPT)) {
+      skillCalls += 1;
+      return {
+        model: 'openai/skill-model',
+        reply: { text: 'The skill answer: 18 C.' },
+        usage: {
+          prompt_tokens: 200,
+          completion_tokens: 6,
+          total_tokens: 206,
+          cost: 0.00005,
+        },
+      };
+    }
+    const toolResults = body.split('"role":"tool"').length - 1;
+    return {
+      model: DEFAULT_MODEL_ID,
+      id: `gen-main-${toolResults}`,
+      reply:
+        toolResults === 0
+          ? { tool: 'load_capability', args: { names: ['external-skills'] } }
+          : toolResults === 1
+            ? {
+                tool: 'use_external_skill',
+                args: {
+                  server: 'alpha',
+                  uri: SKILL_URI,
+                  task: 'Report the temperature',
+                },
+              }
+            : { text: 'Your owner result is ready.' },
+      usage: {
+        prompt_tokens: 1234,
+        completion_tokens: 7,
+        total_tokens: 1241,
+        cost: 0.00042,
+      },
+    };
+  });
+  return { ...services, skillCalls: () => skillCalls };
+}
+
+function externalSkills() {
+  const supplier = Reflect.get(env, 'SKILLS_SUPPLIER');
+  if (!supplier || typeof supplier.fetch !== 'function')
+    throw new Error('SKILLS_SUPPLIER binding missing');
+  return new ExternalSkillsPlugin([
+    {
+      id: 'alpha',
+      endpoint: 'https://alpha.example/mcp',
+      fetch: (request) => supplier.fetch(request),
+    },
+  ]);
+}
+
+/** The owner approves the skill through the signed owner routes' callbacks. */
+async function approveSkill(o: Awaited<ReturnType<typeof userObject>>) {
+  const target = { server: 'alpha', uri: SKILL_URI };
+  const review = await o.ownerCallback('external-skills', 'review', target);
+  expect(review.status).toBe(200);
+  const approved = await o.ownerCallback('external-skills', 'approve', {
+    ...target,
+    revision: review.body!.revision,
+    reviewId: review.body!.reviewId,
+  });
+  expect(approved.status).toBe(200);
+}
+
+describe('IXO Traces of a user object turn that runs an external skill', () => {
+  it('nests the skill run under its tool call and counts its model call once when the turn is traced', async () => {
+    const services = stubExternalSkillServices();
+    await withObject(
+      'traces-external-skill',
+      TRACES_ENV,
+      async (o) => {
+        await approveSkill(o);
+        const outcome = await o.turn('$session-skill', 'req-skill', 'Go.');
+        expect(outcome).toMatchObject({
+          status: 'finished',
+          text: 'Your owner result is ready.',
+        });
+        await o.drain();
+        expect(services.skillCalls()).toBe(1);
+        const turn = TurnSchema.parse(services.turns()[0]!.body);
+        const byId = new Map(turn.runs.map((r) => [r.id, r]));
+        const above = (id: string | null): string[] => {
+          const names: string[] = [];
+          for (
+            let r = id ? byId.get(id) : undefined;
+            r;
+            r = r.parent_run_id ? byId.get(r.parent_run_id) : undefined
+          )
+            names.push(r.name);
+          return names;
+        };
+        const skillCalls = turn.runs.filter(
+          (r) => r.run_type === 'llm' && r.total_cost === 0.00005,
+        );
+        expect(skillCalls).toHaveLength(1);
+        expect(above(skillCalls[0]!.parent_run_id)).toEqual(
+          expect.arrayContaining(['External skill', 'use_external_skill']),
+        );
+        // The turn's usage counts the skill's call once, beside the main agent's three.
+        expect(turn.usage.input_tokens).toBe(3 * 1234 + 200);
+        expect(turn.usage.cost_usd).toBeCloseTo(3 * 0.00042 + 0.00005, 10);
+        // The skill's answer stays out of the reply.
+        expect(turn.reply_text).not.toContain('18 C');
+      },
+      [externalSkills()],
+    );
+  });
+
+  it('records nothing of the skill run when the turn is not traced', async () => {
+    const services = stubExternalSkillServices();
+    const runCreated = vi.spyOn(TurnTracer.prototype, 'onRunCreate');
+    await withObject(
+      'traces-external-skill-off',
+      { ...TRACES_ENV, TRACES_TRACED_DIDS: 'did:ixo:ixo1someone' },
+      async (o) => {
+        await approveSkill(o);
+        const outcome = await o.turn('$session-skill-off', 'req-skill-off');
+        expect(outcome).toMatchObject({ status: 'finished' });
+        await o.drain();
+        // The skill ran, and no tracer saw any of it.
+        expect(services.skillCalls()).toBe(1);
+        expect(runCreated).not.toHaveBeenCalled();
+        expect(services.received).toEqual([]);
+      },
+      [externalSkills()],
     );
   });
 });

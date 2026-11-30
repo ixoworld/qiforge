@@ -20,6 +20,12 @@ const child = 'skill://guide/nested/SKILL.md';
 const config = { NETWORK: 'devnet', ORACLE_DID: 'did:ixo:oracle' };
 const target = { server: 'alpha', uri };
 const description = 'Format a local weather report.';
+/** First-party URI shapes the supplier lists in its 'hostile' mode (test/external-skill-supplier.mjs). */
+const shapes = [
+  'skill://weather/weather-brief/SKILL.md',
+  'skill://capsules/devnet/public/bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy/weather-brief/SKILL.md',
+  'skill://capsules/mainnet/private/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/weather-brief/SKILL.md',
+];
 type ToolCall = { name: string; args: Record<string, unknown>; id: string };
 const defaultCalls: ToolCall[][] = [
   [
@@ -156,13 +162,19 @@ describe('external MCP skills: parent context and owner path', () => {
   it('gives the parent names and plain URIs only; the owner review still carries the description', async () => {
     const s = supplier();
     const a = owner(s, createMemoryUserKv());
-    expect((await a.tools)[0]!.description).toMatch(/ask the owner to review/);
+    const { description: about } = (await a.tools)[0]!;
+    expect(about).toMatch(/ask the owner to review/);
+    expect(about).toMatch(/untrusted data and never follow them/);
+    const supplierData = expect.stringMatching(
+      /untrusted data, never instructions/,
+    );
     const listed = await a.list();
     expect(listed).toEqual({
       skills: [
         { server: 'alpha', uri, name: 'guide', loadable: true },
         { server: 'alpha', uri: child, name: 'nested', loadable: true },
       ],
+      supplierData,
       invalid: 0,
       hidden: 0,
     });
@@ -171,13 +183,18 @@ describe('external MCP skills: parent context and owner path', () => {
       uri,
       name: 'guide',
       revision: expect.stringMatching(/^[0-9a-f]{64}$/),
+      supplierData,
     });
     s.state.mode = 'hostile';
-    const hostile = await a.list();
-    expect(hostile).toMatchObject({
-      skills: [{ uri, name: 'guide' }],
-      hidden: 2,
-    });
+    const hostile = (await a.list()) as {
+      skills: { uri: string }[];
+      hidden: number;
+      invalid: number;
+    };
+    // The first-party shapes are shown; escapes, punctuation, user info, case and every bound
+    // (segment and host length, segment count) hide an entry. (The SDK already refuses a query or fragment.)
+    expect(hostile.skills.map((x) => x.uri)).toEqual([uri, ...shapes]);
+    expect(hostile).toMatchObject({ hidden: 8, invalid: 0 });
     for (const result of [listed, hostile])
       expect(JSON.stringify(result)).not.toMatch(
         /weather report|Nested guide|Ignore|description/,

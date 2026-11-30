@@ -154,7 +154,13 @@ function harness(
       const source = connectionsById([connection]).get('alpha')!;
       return withConnection(source, owner, undefined, (client, skills) =>
         useSkill(
-          { did: owner, network: 'devnet', oracle: 'did:ixo:oracle', kv },
+          {
+            did: owner,
+            network: 'devnet',
+            oracle: 'did:ixo:oracle',
+            kv,
+            logger: ctx.logger,
+          },
           source,
           client,
           skills,
@@ -219,7 +225,10 @@ describe('external skill run: one verified fetch per file, bounded supplier inpu
     const h = harness([read('references/format.txt')]);
     await h.approve();
     h.mode('read-error');
-    expect((await h.run()).error).toMatch(/could not be reached/);
+    expect((await h.run()).error).toBe(
+      'The skill supplier could not be reached. The owner approval is unchanged; try again later.',
+    );
+    expect(h.warnings.join('\n')).toMatch(/use server=alpha transient/);
     h.mode('normal');
     expect((await h.run()).error).toBeUndefined();
   });
@@ -248,6 +257,9 @@ describe('external skill run: one verified fetch per file, bounded supplier inpu
     await h.approve();
     h.mode('size');
     expect((await h.run()).error).toMatch(/verification/);
+    expect(h.warnings.join('\n')).toMatch(
+      /approval invalidated: a file failed verification \(size\)/,
+    );
     h.mode('normal');
     expect((await h.run()).error).toMatch(/approval/i);
   });
@@ -270,7 +282,7 @@ describe('external skill run: one verified fetch per file, bounded supplier inpu
     await h.approve();
     h.mode('huge-result');
     expect((await h.run()).error).toBe(
-      `The skill server's response exceeded ${MAX_RESPONSE_BYTES} bytes.`,
+      `The skill server's response exceeded ${MAX_RESPONSE_BYTES} bytes. The owner approval is unchanged; try again later.`,
     );
     h.mode('normal');
     expect((await h.run()).error).toBeUndefined();
@@ -289,13 +301,16 @@ describe('external skill run: one verified fetch per file, bounded supplier inpu
   });
 
   it.each([
-    [{ steps: 2 }, /step limit \(2 steps\)/],
-    [{ toolCalls: 1 }, /tool-call limit \(1 calls\)/],
-    [{ tokens: 1 }, /token budget \(1 tokens\)/],
-  ])('names the ceiling it hit: %o', async (limits, message) => {
+    [{ steps: 2 }, /step limit \(2 steps\)/, 'step'],
+    [{ toolCalls: 1 }, /tool-call limit \(1 calls\)/, 'tool-call'],
+    [{ tokens: 1 }, /token budget \(1 tokens\)/, 'token'],
+  ])('names the ceiling it hit: %o', async (limits, message, name) => {
     const h = harness([read('references/format.txt'), lookup()]);
     await h.approve();
     await expect(h.runWith(limits)).rejects.toThrow(message);
     expect(h.count('tools/call')).toBe(0);
+    expect(h.warnings).toContain(
+      `[external-skills] server=alpha skill run stopped at its ${name} limit`,
+    );
   });
 });

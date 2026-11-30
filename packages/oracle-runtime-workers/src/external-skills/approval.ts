@@ -11,14 +11,17 @@ import {
 } from '@modelcontextprotocol/client/ext/skills';
 import { z } from 'zod';
 import { operationKey } from '../core/middlewares/tool-execution';
-import type { UserKvSurface } from '../plugin-api/types';
-import type { ExternalSkillConnection } from './connection';
+import { errorSummary } from '../core/utils';
+import type { Logger, UserKvSurface } from '../plugin-api/types';
+import { supplierLimitOf, type ExternalSkillConnection } from './connection';
 
 export interface Owner {
   did: string;
   network: string;
   oracle: string;
   kv: UserKvSurface;
+  /** Never given the owner's DID, a task, an answer or a file's content. */
+  logger: Logger;
 }
 
 const namespace = 'external-mcp-skill-approvals';
@@ -38,11 +41,48 @@ const internalError: number = ProtocolErrorCode.InternalError;
  * (except an internal error, the in-band 5xx), or a result the SDK refused as invalid metadata. Anything
  * else (HTTP status, network, timeout, abort) says nothing about the skill.
  */
-function definiteAnswer(error: unknown) {
+export function definiteAnswer(error: unknown) {
   return (
     (error instanceof ProtocolError && error.code !== internalError) ||
     (error instanceof SdkError && error.code === SdkErrorCode.InvalidResult)
   );
+}
+
+/**
+ * The error a failed supplier request ends with. The host's own errors pass through. A definite answer is
+ * a refusal; anything else (network, HTTP status, timeout, a transport limit) leaves every approval as it
+ * was. The message is the host's, never the supplier's.
+ */
+export function supplierFailure(error: unknown): SkillPolicyError {
+  if (error instanceof SkillPolicyError) return error;
+  if (
+    error instanceof SdkError &&
+    error.code === SdkErrorCode.CapabilityNotSupported
+  )
+    return new SkillPolicyError(
+      'The configured server does not support MCP Skills and Resources.',
+      { cause: error },
+    );
+  if (definiteAnswer(error))
+    return new SkillPolicyError('The skill server refused the request.', {
+      cause: error,
+    });
+  return new SkillUnavailableError(
+    `${supplierLimitOf(error)?.message ?? 'The skill supplier could not be reached.'} The owner approval is unchanged; try again later.`,
+    { cause: error },
+  );
+}
+
+/** What a log line may say about the supplier's error: its class, code and first line. */
+export function causeOf(error: unknown) {
+  const cause = error instanceof SkillPolicyError ? error.cause : error;
+  if (cause === undefined) return '';
+  const code =
+    cause instanceof ProtocolError || cause instanceof SdkError
+      ? ` ${String(cause.code)}`
+      : '';
+  const name = cause instanceof Error ? cause.name : typeof cause;
+  return ` (cause: ${name}${code}: ${errorSummary(cause)})`;
 }
 
 export async function approvalKey(
@@ -126,12 +166,17 @@ export async function observe(
     ]);
   }
   const previous = approvalState(await owner.kv.get(namespace, key));
-  if (previous && previous.revision !== revision)
+  if (previous && previous.revision !== revision) {
     await updateState(owner, key, (current) =>
       approvalState(current)?.reviewId === previous.reviewId
         ? undefined
         : current,
     );
+    if (previous.grant)
+      owner.logger.warn(
+        `[external-skills] server=${source.id} approval invalidated: the manifest changed (${revision ? 'new revision' : 'no longer a bounded static manifest'}) uri=${skill.uri}`,
+      );
+  }
   return { key, revision };
 }
 
@@ -153,14 +198,15 @@ export async function resolveEntry(
   try {
     skill = (await client.get(uri)).skill;
   } catch (error) {
-    if (!definiteAnswer(error))
-      throw new SkillUnavailableError(
-        'The skill supplier could not be reached. The owner approval is unchanged; try again later.',
-      );
+    if (!definiteAnswer(error)) throw supplierFailure(error);
     // The provider withdrew the skill or access to it, or returned malformed metadata.
     await revoke(owner, source, uri);
+    owner.logger.warn(
+      `[external-skills] server=${source.id} the supplier refused skills/get, any approval is revoked: uri=${uri}${causeOf(error)}`,
+    );
     throw new SkillPolicyError(
       'The skill is unavailable. Review it again when access is restored.',
+      { cause: error },
     );
   }
   const { key, revision } = await observe(owner, source, skill);

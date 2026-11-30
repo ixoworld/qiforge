@@ -19,19 +19,24 @@ import { budgetedLlm } from '../core/budgeted-llm';
 import { harnessLimitOf, TurnBudget } from '../core/turn-budget';
 import { bytesToBase64 } from '../plugins/base64';
 import type { RuntimeContext } from '../plugin-api/types';
+import { errorSummary } from '../core/utils';
 import {
   authorized,
+  causeOf,
+  definiteAnswer,
   resolveEntry,
   SkillPolicyError,
+  SkillUnavailableError,
   invalidateGrant,
+  supplierFailure,
   type Owner,
 } from './approval';
-import { SupplierLimitError, type ExternalSkillConnection } from './connection';
+import type { ExternalSkillConnection } from './connection';
 
 /**
  * Ceilings of one skill run. Generous on purpose: a skill may legitimately
  * read many files and call its tools often. Each one, when hit, ends the run
- * with a `SkillPolicyError` naming it.
+ * with a `SkillPolicyError` naming it, and is logged.
  */
 export interface SkillRunLimits {
   /** LangGraph steps (`recursionLimit`). A round is three: token check, model, tools. */
@@ -96,15 +101,6 @@ function boundedResult(result: unknown) {
 /** A mistake the model can correct: returned to it as the tool's error. Anything else ends the run. */
 class SkillToolError extends Error {}
 
-function supplierLimitOf(error: unknown) {
-  let current = error;
-  for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
-    if (current instanceof SupplierLimitError) return current;
-    current = current.cause;
-  }
-  return undefined;
-}
-
 /**
  * A tool's `inputSchema` is typed as JSON values, the validator's input as a
  * JSON Schema. The top level is checked here; the validator rejects the rest
@@ -145,6 +141,7 @@ export async function useSkill(
   const held = await resolveEntry(owner, source, skills, uri);
   const token = await authorized(owner, held);
   const origin = { server: source.id, endpoint: source.endpoint, skill: uri };
+  const log = `[external-skills] server=${source.id}`;
   // The manifest is checked against the supplier at the start and the end;
   // every file is verified against the approved manifest's digests.
   const check = async () => {
@@ -164,40 +161,47 @@ export async function useSkill(
     stop.abort(fatal);
     throw fatal;
   };
+  /** A run ceiling was hit: logged by name, the run ends with `message`. */
+  const ceiling = (name: string, message: string, cause?: unknown) => {
+    owner.logger.warn(`${log} skill run stopped at its ${name} limit`);
+    return new SkillPolicyError(message, { cause });
+  };
   const limitFailure = (error: unknown): SkillPolicyError | undefined => {
     if (fatal) return fatal;
-    if (ctx.abortSignal.aborted)
+    if (ctx.abortSignal.aborted) {
+      if (harnessLimitOf(ctx.abortSignal.reason))
+        return ceiling(
+          'turn time',
+          'The turn reached its time limit. The skill run stopped.',
+          error,
+        );
+      owner.logger.log(`${log} skill run stopped: the turn was cancelled`);
       return new SkillPolicyError(
-        harnessLimitOf(ctx.abortSignal.reason)
-          ? 'The turn reached its time limit. The skill run stopped.'
-          : 'The turn was cancelled. The skill run stopped.',
+        'The turn was cancelled. The skill run stopped.',
         { cause: error },
       );
+    }
     if (error instanceof SkillPolicyError) return error;
     const limit = harnessLimitOf(error);
     if (limit)
-      return new SkillPolicyError(
-        limit.limit === 'tools'
-          ? `The skill run reached its tool-call limit (${limits.toolCalls} calls).`
-          : `The skill run reached its time limit (${limits.durationMs / 1000} s).`,
-        { cause: error },
-      );
+      return limit.limit === 'tools'
+        ? ceiling(
+            'tool-call',
+            `The skill run reached its tool-call limit (${limits.toolCalls} calls).`,
+            error,
+          )
+        : ceiling(
+            'time',
+            `The skill run reached its time limit (${limits.durationMs / 1000} s).`,
+            error,
+          );
     if (error instanceof GraphRecursionError)
-      return new SkillPolicyError(
+      return ceiling(
+        'step',
         `The skill run reached its step limit (${limits.steps} steps).`,
-        { cause: error },
+        error,
       );
     return undefined;
-  };
-  const supplierFailure = (error: unknown) => {
-    ctx.logger.warn(
-      `external skill ${source.id}: supplier call failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
-    );
-    return new SkillPolicyError(
-      supplierLimitOf(error)?.message ??
-        'The skill server could not be reached or returned an error. Try again later.',
-      { cause: error },
-    );
   };
 
   // The run's own budget, on the runtime's turn-budget mechanism: tool calls
@@ -239,31 +243,60 @@ export async function useSkill(
   const requested = new Map<string, Promise<HeldFile>>();
   const verified = new Map<string, HeldFile>();
   let heldBytes = 0;
-  const verificationFailed = async () => {
+  /**
+   * A listed file failed verification, or the supplier definitely refused it: the approved revision is
+   * not what it serves. The grant ends, and the manifest is checked again (a changed or withdrawn skill
+   * is recorded as such). A supplier that cannot be reached for that check changes nothing more.
+   */
+  const fileRejected = async (
+    reason: string,
+    message: string,
+    cause: unknown,
+  ) => {
     await invalidateGrant(owner, held, token);
-    await resolveEntry(owner, source, skills, uri);
-    return new SkillPolicyError(
-      'Skill file failed verification. Review the manifest again.',
+    owner.logger.warn(
+      `${log} approval invalidated: ${reason} uri=${uri}${causeOf(cause)}`,
     );
+    try {
+      await resolveEntry(owner, source, skills, uri);
+    } catch (error) {
+      if (!(error instanceof SkillUnavailableError)) throw error;
+    }
+    return new SkillPolicyError(message, { cause });
   };
+  const verificationFailed = (reason: string, cause?: unknown) =>
+    fileRejected(
+      `a file failed verification (${reason})`,
+      'Skill file failed verification. Review the manifest again.',
+      cause,
+    );
   const fetchFile = async (ref?: string): Promise<HeldFile> => {
     // `bypass`: the verified copy is kept here, not also in the client's response cache.
     const file = await skills
       .read(held.skill, ref, { cacheMode: 'bypass' })
       .catch(async (error: unknown) => {
-        if (!(error instanceof SkillVerificationError)) throw error;
-        if (error.reason === 'unlisted')
-          throw new SkillToolError(
-            `${ref ?? 'SKILL.md'} is not a file of this skill. Use list_skill_files.`,
+        if (error instanceof SkillVerificationError) {
+          if (error.reason === 'unlisted')
+            throw new SkillToolError(
+              `${ref ?? 'SKILL.md'} is not a file of this skill. Use list_skill_files.`,
+            );
+          throw await verificationFailed(error.reason, error);
+        }
+        if (definiteAnswer(error))
+          throw await fileRejected(
+            'the supplier refused a listed file',
+            'A file of the approved skill is unavailable. Review the manifest again.',
+            error,
           );
-        throw await verificationFailed();
+        throw supplierFailure(error);
       });
-    if (!file.verified) throw await verificationFailed();
+    if (!file.verified) throw await verificationFailed('unverified');
     const known = verified.get(file.uri);
     if (known) return known;
     heldBytes += file.bytes.length;
     if (heldBytes > SKILL_LIMITS.bytes)
-      throw new SkillPolicyError(
+      throw ceiling(
+        'file bytes',
         `The skill's files exceed ${SKILL_LIMITS.bytes} bytes.`,
       );
     const text = file.body ?? file.text;
@@ -350,7 +383,12 @@ export async function useSkill(
                     );
                   throw error;
                 });
-              return JSON.stringify({ origin, ...boundedResult(result) });
+              const bounded = boundedResult(result);
+              if ('truncated' in bounded)
+                owner.logger.log(
+                  `${log} tool result of ${name} cut to ${toolResultChars} of ${bounded.totalChars} characters`,
+                );
+              return JSON.stringify({ origin, ...bounded });
             }),
           {
             name: 'call_server_read_tool',
@@ -373,7 +411,8 @@ export async function useSkill(
     beforeModel: () => {
       if (budget.snapshot().tokens >= limits.tokens)
         end(
-          new SkillPolicyError(
+          ceiling(
+            'token',
             `The skill run reached its token budget (${limits.tokens} tokens).`,
           ),
         );
@@ -400,18 +439,23 @@ export async function useSkill(
       {
         signal,
         recursionLimit: limits.steps,
-        // The run's meter, and the turn's tracers and meter: a model whose
+        // The run's meter, and the turn's tracers and meter (`ctx.callbacks`, from
+        // `nestedRunCallbacks`): the run nests under this tool call in the turn's
+        // traces when, and only when, the turn is traced. A model whose
         // `bindTools` rebuilds it drops callbacks attached to the instance.
         callbacks: ctx.callbacks
           ? ctx.callbacks.copy([llm.callback])
           : [llm.callback],
+        // As a sub-agent's (`createSubagentAsTool`): a tool's work, not the reply.
+        runName: 'External skill',
+        tags: ['internal', 'subagent:external-skill'],
       },
     );
   } catch (error) {
     const limit = limitFailure(error);
     if (limit) throw limit;
-    ctx.logger.warn(
-      `external skill ${source.id}: model call failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
+    owner.logger.warn(
+      `${log} skill run's model call failed: ${errorSummary(error)}`,
     );
     throw new SkillPolicyError("The skill run's model call failed.", {
       cause: error,
