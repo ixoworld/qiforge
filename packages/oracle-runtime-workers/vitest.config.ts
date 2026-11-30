@@ -47,6 +47,17 @@ export default defineConfig({
       wrangler: { configPath: './test/wrangler.test.jsonc' },
       // Never open a remote Cloudflare session from tests.
       remoteBindings: false,
+      miniflare: {
+        serviceBindings: { SKILLS_SUPPLIER: 'external-skill-supplier' },
+        workers: [
+          {
+            name: 'external-skill-supplier',
+            modules: true,
+            scriptPath: resolve(here, 'test/external-skill-supplier.mjs'),
+            compatibilityDate: '2026-07-15',
+          },
+        ],
+      },
     }),
   ],
   test: {

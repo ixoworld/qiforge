@@ -25,6 +25,7 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./external-skills": "./src/external-skills/plugin.ts",
     "./weather-skills": "./src/core/plugins/weather/skills/bundle.ts",
     "./mcp": "./src/mcp/publish.ts",
     "./gateway": "./src/gateway-worker.ts",
@@ -63,6 +64,7 @@
     "@langchain/langgraph-checkpoint": "1.2.2",
     "@langchain/mcp-adapters": "2.0.2",
     "@langchain/openai": "1.8.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/server": "2.4.0",
     "@noble/hashes": "^1.8.0",
     "cron-parser": "^5.5.0",
@@ -91,7 +93,6 @@
     "@cloudflare/workers-types": "^5.20260825.1",
     "@ixo/action-protocol-041": "npm:@ixo/action-protocol@0.4.1",
     "@ixo/typescript-config": "workspace:*",
-    "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/sdk": "1.30.0",
     "happy-dom": "^19.0.0",
     "typescript": "^5.9.3",

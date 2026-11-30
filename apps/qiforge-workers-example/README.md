@@ -55,6 +55,8 @@ The channels acceptance run needs a deployed gateway, an approved test number an
 - [`testing.md`](../../packages/oracle-runtime-workers/docs/testing.md) — what each suite proves.
 - [`operations.md`](../../packages/oracle-runtime-workers/docs/operations.md) — the runbook.
 
+To connect this oracle to a separate MCP Skills provider, see [Using external MCP skills](../../packages/oracle-runtime-workers/docs/external-mcp-skills.md).
+
 ## Try the Weather skill over MCP
 
 Start the example with `pnpm dev` and its local `.dev.vars`. For this public
