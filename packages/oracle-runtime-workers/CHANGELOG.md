@@ -1,5 +1,16 @@
 # @ixo/oracle-runtime-workers
 
+## 0.69.2
+
+### Patch Changes
+
+- [#599](https://github.com/ixoworld/qiforge/pull/599) [`28b1a60`](https://github.com/ixoworld/qiforge/commit/28b1a6064439a56497ed9ec625f7c19fca4782e8) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Never share a running lookup between requests. On Cloudflare Workers a request cannot wait on a promise another request started: once that request ends, the waiting one fails with "This promise was created by a request that has since ended, so it can never settle" (workerd since v1.20261113.1), and the shared entry's cleanup never runs, so every later request on the isolate failed the same way. Each request now runs its own lookup when the cache misses, and only the finished answer is shared through the cache: the did:web / did:ixo resolution cache (`cacheTtlMs`) in `@ixo/ucan`, and in the runtime the shell's UCAN invocation and delegation verification (`x-ucan-delegation` and `x-ucan-billing-delegation`), the channel key lookups, the OpenRouter `/models` listing and the Auth Hub outcome-callback key read (its once-a-minute read limit now counts from a finished read). Since concurrent lookups of one DID can now finish out of order, the caches of keys (the `@ixo/ucan` resolution cache, the channel key cache and the Hub key cache) keep an answer only when no lookup that started later has already stored one, and age it from when its lookup started, so a key just rotated out never comes back for another cache period.
+
+- Updated dependencies [[`28b1a60`](https://github.com/ixoworld/qiforge/commit/28b1a6064439a56497ed9ec625f7c19fca4782e8)]:
+  - @ixo/ucan@2.5.1
+  - @ixo/common@1.8.5
+  - @ixo/ixo-transaction@0.3.0
+
 ## 0.69.1
 
 ### Patch Changes

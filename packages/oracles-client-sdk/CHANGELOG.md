@@ -1,5 +1,12 @@
 # @ixo/oracles-client-sdk
 
+## 1.11.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracles-chain-client@2.1.7
+
 ## 1.11.0
 
 ### Minor Changes

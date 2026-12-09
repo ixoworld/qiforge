@@ -1,5 +1,12 @@
 # @ixo/oracles-chain-client
 
+## 2.1.7
+
+### Patch Changes
+
+- Updated dependencies [[`28b1a60`](https://github.com/ixoworld/qiforge/commit/28b1a6064439a56497ed9ec625f7c19fca4782e8)]:
+  - @ixo/ucan@2.5.1
+
 ## 2.1.6
 
 ### Patch Changes
