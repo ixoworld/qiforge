@@ -276,7 +276,11 @@ import {
   RealtimeEndpoint,
   type RealtimeStatus,
 } from '../realtime/realtime-endpoint';
-import { authConfigFromEnv, authenticate } from '../shell/auth';
+import {
+  authConfigFromEnv,
+  authenticate,
+  BILLING_DELEGATION_INVALID,
+} from '../shell/auth';
 import {
   compactStep,
   finishCompaction,
@@ -494,6 +498,12 @@ import {
   type StoredRunRequest,
 } from './run-request';
 import {
+  billingUserFields,
+  forwardedBillingDelegation,
+  requestWithoutBillingDelegation,
+  TURN_BILLING_DELEGATION_HEADER,
+} from './billing-delegation';
+import {
   activeChatRuns,
   activeRunSummaryOf,
   listedChatRuns,
@@ -626,6 +636,7 @@ import {
   WorkersUcanService,
 } from './ucan-service';
 import type {
+  BillingDelegation,
   ChainTxMessageInput,
   HubActionStatusRead,
   UcanDelegation,
@@ -2411,6 +2422,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         runAttempt: (live, resumed) => this.runAttempt(live, resumed),
         checkpointIdOf: (sessionId) => this.checkpointIdOf(sessionId),
         onRunEnded: (record, outcome) => this.onRunEnded(record, outcome),
+        // A turn's billing delegation lives as long as its run.
+        requestAtClose: requestWithoutBillingDelegation,
         beforeCreate: () => this.markRunsMaybeActive(),
       });
 
@@ -7374,6 +7387,22 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         );
       }
       const body = parsed.body;
+      // This turn's billing delegation, validated by the shell. It rides on
+      // the turn request only: `ready` below stores `identity`'s delegation,
+      // never this one.
+      const billing = forwardedBillingDelegation(
+        request.headers.get(TURN_BILLING_DELEGATION_HEADER),
+        identity.userDid,
+      );
+      if (!billing.ok)
+        return Response.json(
+          {
+            statusCode: 400,
+            code: BILLING_DELEGATION_INVALID,
+            message: 'Invalid billing delegation',
+          },
+          { status: 400 },
+        );
       try {
         await this.ready(identity);
       } catch (err) {
@@ -7408,6 +7437,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         model: body.model,
         metadata: body.metadata ? JSON.stringify(body.metadata) : undefined,
         ...(attachments.length > 0 ? { attachments } : {}),
+        ...(billing.json ? { billingDelegation: billing.json } : {}),
       };
       // The plugins' pre-turn gate: a refusal is the HTTP answer, before the
       // message is mirrored, a run recorded or anything streamed. A
@@ -7711,6 +7741,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                   did: req.identity.userDid,
                   matrixUserId: req.identity.matrixUserId ?? '',
                   ucanDelegation: { raw: req.identity.ucanDelegation ?? '' },
+                  ...billingUserFields(req.billingDelegation),
                   timezone: req.identity.timezone,
                   currentTime: new Date().toISOString(),
                 },
@@ -8132,6 +8163,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         };
         model?: string;
         hasAttachments: boolean;
+        /** The turn's own billing delegation (Portal turns that sent one). */
+        billingDelegation?: BillingDelegation;
       },
       signal?: AbortSignal,
     ): Promise<TurnGateVerdict> {
@@ -8162,7 +8195,14 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         gated,
         {
           trigger: scope.trigger,
-          user: { did: userDid, matrixUserId, ucanDelegation },
+          user: {
+            did: userDid,
+            matrixUserId,
+            ucanDelegation,
+            ...(scope.billingDelegation
+              ? { billingDelegation: scope.billingDelegation }
+              : {}),
+          },
           session: {
             client: scope.client,
             requestId: scope.requestId,
@@ -8206,6 +8246,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         hasAttachments: Boolean(
           req.attachments?.length || req.channel?.attachments?.length,
         ),
+        ...billingUserFields(req.billingDelegation),
       };
     }
 
@@ -8228,6 +8269,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               did: req.identity.userDid,
               matrixUserId: req.identity.matrixUserId ?? '',
               ucanDelegation: await this.turnDelegation(req.identity),
+              ...billingUserFields(req.billingDelegation),
               timezone: req.identity.timezone,
               currentTime: new Date().toISOString(),
             },
@@ -10094,6 +10136,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               (await this.resolveMatrixUserId(req.identity.userDid)) ??
               '',
             ucanDelegation,
+            ...billingUserFields(req.billingDelegation),
             timezone: req.identity.timezone,
             currentTime: turnAt.toISOString(),
           },

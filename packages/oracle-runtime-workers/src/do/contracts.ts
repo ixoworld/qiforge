@@ -565,6 +565,16 @@ export interface TurnRequest {
    * queued or resumed attempt keeps it.
    */
   platformModels?: 'deny';
+  /**
+   * Portal turns: the billing delegation the request carried
+   * (`x-ucan-billing-delegation`, validated by the shell), as the JSON of a
+   * `BillingDelegation` (`do/billing-delegation.ts`). It belongs to this
+   * turn only: it is never written to the person's stored delegation, it is
+   * stored with the run (a resumed attempt keeps it) and removed from the
+   * run row when the run ends. Plugins read it as
+   * `ctx.user.billingDelegation`.
+   */
+  billingDelegation?: JsonString;
 }
 
 /** `GET /debug/context` — the context budget a model gets on this object. */

@@ -109,6 +109,12 @@ export interface RunCoordinatorHost {
   checkpointIdOf: (sessionId: string) => Promise<string | null>;
   /** After a run reached a terminal state and its row was closed. */
   onRunEnded?: (record: RunRecord, outcome: RunOutcome) => Promise<void>;
+  /**
+   * The request the closed row keeps, written with the terminal status in
+   * the same transaction: what only the run's attempts needed (a turn's
+   * billing delegation) is taken out. Null keeps the request as it is.
+   */
+  requestAtClose?: (request: string) => string | null;
   /** Before a run's row is created (the host marks that runs may be active). */
   beforeCreate?: () => Promise<void>;
   /** How long a superseded or aborted attempt gets to wind down (default 5 s). */
@@ -723,9 +729,12 @@ export class RunCoordinator {
             partialTextOf([
               ...framesOfSegments(await this.host.store.readSegments(runId)),
             ]);
+      const closedRequest =
+        this.host.requestAtClose?.(live.record.request) ?? null;
       // One transaction: the terminal row, and the cutover (the reply, or
       // the partial text, is in the row and the transcript now).
       const patch: RunPatch = {
+        ...(closedRequest !== null ? { request: closedRequest } : {}),
         status: outcome.status,
         lastSeq: live.buffer.lastSeq,
         messageId: outcome.messageId ?? null,

@@ -99,11 +99,18 @@ import {
 import {
   authConfigFromEnv,
   authenticate,
+  BILLING_DELEGATION_HEADER,
+  BILLING_DELEGATION_INVALID,
+  BILLING_DELEGATION_RETRY_AFTER_SECONDS,
+  BILLING_DELEGATION_UNAVAILABLE,
   isExcluded,
+  validateBillingDelegation,
   validateDelegation,
   type AuthResult,
   type RouteExclusion,
 } from './auth';
+import { TURN_BILLING_DELEGATION_HEADER } from '../do/billing-delegation';
+import type { BillingDelegation } from '../plugin-api/types';
 import { MAX_TURN_BODY_BYTES } from './turn-body-cap';
 import {
   artifactDataResponse,
@@ -453,6 +460,7 @@ export function createShell(
         'authorization',
         'x-auth-type',
         'x-ucan-delegation',
+        BILLING_DELEGATION_HEADER,
         'x-did',
         ...(opts.taskCardMcp && c.req.path === '/action-interactions/mcp'
           ? ['mcp-protocol-version', 'mcp-method', 'mcp-name']
@@ -1601,6 +1609,45 @@ export function createShell(
     limitBody(MAX_TURN_BODY_BYTES),
     async (c) => {
       const identity = identityOf(c.get('auth'), c.req.raw.headers);
+      // Who pays for this turn, when the client says so: checked here, and a
+      // bad one refuses the turn (never "no billing delegation"). It goes to
+      // the user object beside the identity, never inside it, so it can only
+      // reach this turn and is never stored as the person's delegation.
+      const billingHeader = c.req.raw.headers.get(BILLING_DELEGATION_HEADER);
+      let billing: BillingDelegation | undefined;
+      if (billingHeader !== null) {
+        const checked = await validateBillingDelegation(
+          billingHeader,
+          c.get('auth'),
+          authConfigFromEnv(c.env),
+        );
+        // Our resolver could not check it: a retryable 503, never the
+        // token's fault and never "absent".
+        if (!checked.ok && checked.unavailable)
+          return c.json(
+            {
+              statusCode: 503,
+              code: BILLING_DELEGATION_UNAVAILABLE,
+              message: `The billing delegation could not be checked right now; try again shortly (${checked.error})`,
+              retryable: true,
+              details: {
+                retryAfterSeconds: BILLING_DELEGATION_RETRY_AFTER_SECONDS,
+              },
+            },
+            503,
+            { 'Retry-After': String(BILLING_DELEGATION_RETRY_AFTER_SECONDS) },
+          );
+        if (!checked.ok)
+          return c.json(
+            {
+              statusCode: 400,
+              code: BILLING_DELEGATION_INVALID,
+              message: `Invalid billing delegation: ${checked.error}`,
+            },
+            400,
+          );
+        billing = checked.delegation;
+      }
       const sessionId = c.req.param('sessionId');
       const body = await c.req.text();
       // Node accepts a client-supplied `requestId` (correlates the SSE events
@@ -1616,6 +1663,9 @@ export function createShell(
             'content-type': 'application/json',
             'x-request-id': requestId,
             'x-identity': JSON.stringify(identity),
+            ...(billing
+              ? { [TURN_BILLING_DELEGATION_HEADER]: JSON.stringify(billing) }
+              : {}),
           },
           body,
         },

@@ -293,6 +293,9 @@ export async function createMainAgent(
         did: requestCtx.user.did,
         matrixUserId: requestCtx.user.matrixUserId,
         ucanDelegation: requestCtx.user.ucanDelegation,
+        ...(requestCtx.user.billingDelegation
+          ? { billingDelegation: requestCtx.user.billingDelegation }
+          : {}),
         timezone: requestCtx.user.timezone,
         currentTime: requestCtx.user.currentTime,
       },

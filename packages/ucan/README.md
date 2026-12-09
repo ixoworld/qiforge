@@ -257,7 +257,9 @@ Both methods return a `ValidateResult`:
 | `facts`          | `Record<string, unknown>[] \| undefined` | Facts attached to the invocation/delegation. Undefined if none.                                       |
 | `error`          | `object`                                 | Error with `code` and `message` (on failure)                                                          |
 
-Error codes: `INVALID_FORMAT`, `INVALID_SIGNATURE`, `UNAUTHORIZED`, `REPLAY`, `EXPIRED`, `CAVEAT_VIOLATION`, `REVOKED`, `REVOCATION_CHECK_FAILED`. `error.message` is at most `maxErrorMessageChars` long.
+Error codes: `INVALID_FORMAT`, `INVALID_SIGNATURE`, `UNAUTHORIZED`, `REPLAY`, `EXPIRED`, `CAVEAT_VIOLATION`, `REVOKED`, `REVOCATION_CHECK_FAILED`, `DID_RESOLUTION_UNAVAILABLE`. `error.message` is at most `maxErrorMessageChars` long.
+
+`DID_RESOLUTION_UNAVAILABLE` comes from `validateDelegation()` only. It means a DID in the chain could not be looked up right now: the resolver failed with `unavailable: true`, or it threw. The token was neither accepted nor found bad, so answer "try again later" rather than "bad token". `validate()` does not use this code.
 
 ### Revocation
 
@@ -364,6 +366,8 @@ createWebDIDResolver(config?: WebDIDResolverConfig): DIDKeyResolver
 createLocalDIDResolver(): LocalDIDResolver
 createCompositeDIDResolver(resolvers: DIDKeyResolver[]): DIDKeyResolver
 ```
+
+A failed resolution returns `{ error: DIDKeyResolutionFailure }`. `unavailable: true` on it means the DID could not be looked up right now, so it may resolve on a later try. The did:ixo resolver sets it when the lookup throws or times out, or the indexer answers an HTTP or GraphQL error. The did:web resolver sets it when the lookup throws or times out, or the host answers 5xx or 429. "Not found", "no usable key" and an unhandled DID method are definitive and carry no flag. A custom resolver can set the flag the same way.
 
 #### `createIxoDIDResolver`
 

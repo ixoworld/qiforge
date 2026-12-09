@@ -22,6 +22,7 @@ import type { capabilityGateState } from './middlewares/capability-gate';
 import { z } from 'zod';
 import { ChannelAttachment, ChannelEntryPoint } from '../channels/contract';
 import type {
+  BillingDelegation,
   ChatOpenAIFields,
   MergedConfig,
   ModelRole,
@@ -47,6 +48,7 @@ export const mainAgentRequestContextSchema = z.object({
     did: z.string(),
     matrixUserId: z.string(),
     ucanDelegation: z.any(),
+    billingDelegation: z.custom<BillingDelegation>().optional(),
     timezone: z.string().optional(),
     currentTime: z.string().optional(),
   }),

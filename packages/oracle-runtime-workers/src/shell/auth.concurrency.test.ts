@@ -6,15 +6,17 @@
  */
 import * as ucan from '@ixo/ucan';
 import {
+  createDelegation,
   createInvocation,
   defineCapability,
   generateKeypair,
+  serializeDelegation,
   serializeInvocation,
   type CreateValidatorOptions,
   type Signer,
 } from '@ixo/ucan';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { authenticate } from './auth';
+import { authenticate, validateBillingDelegation } from './auth';
 
 const validatorOptions: CreateValidatorOptions[] = [];
 
@@ -127,5 +129,52 @@ describe('authenticate: one invocation on concurrent requests', () => {
 
     for (const outcome of outcomes)
       expect(outcome).toMatchObject({ ok: false, status: 401 });
+  });
+});
+
+describe('validateBillingDelegation: one token on concurrent requests', () => {
+  async function billing(issuer: Signer, expiration: number) {
+    return serializeDelegation(
+      await createDelegation({
+        issuer,
+        audience: ORACLE_DID,
+        capabilities: [{ can: '*', with: 'ixo:oracle' }],
+        expiration,
+        facts: [{ billTo: 'did:ixo:entity:0123456789abcdef0123456789abcdef' }],
+      }),
+    );
+  }
+
+  it('verifies the chain once for concurrent cold-cache requests, and serves the verdict from the cache afterwards', async () => {
+    const user = await generateKeypair();
+    const token = await billing(user.signer, nowSeconds() + 7200);
+    const auth = { userDid: user.did, via: 'invocation' as const };
+
+    const outcomes = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        validateBillingDelegation(token, auth, CFG),
+      ),
+    );
+    for (const outcome of outcomes) expect(outcome.ok).toBe(true);
+    expect(validatorOptions).toHaveLength(1);
+
+    expect((await validateBillingDelegation(token, auth, CFG)).ok).toBe(true);
+    expect(validatorOptions).toHaveLength(1);
+  });
+
+  it('shares a failure only with the callers that were waiting, and verifies anew afterwards', async () => {
+    const user = await generateKeypair();
+    const token = await billing(user.signer, nowSeconds() - 60);
+    const auth = { userDid: user.did, via: 'invocation' as const };
+
+    const outcomes = await Promise.all([
+      validateBillingDelegation(token, auth, CFG),
+      validateBillingDelegation(token, auth, CFG),
+    ]);
+    for (const outcome of outcomes) expect(outcome.ok).toBe(false);
+    expect(validatorOptions).toHaveLength(1);
+
+    expect((await validateBillingDelegation(token, auth, CFG)).ok).toBe(false);
+    expect(validatorOptions).toHaveLength(2);
   });
 });

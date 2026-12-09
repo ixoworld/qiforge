@@ -109,6 +109,7 @@ export type {
   HostApp,
   HubActionStatusRead,
   AuthExcludedRoute,
+  BillingDelegation,
   BrowserToolCallEventPayload,
   ChatOpenAIFields,
   CommerceContext,

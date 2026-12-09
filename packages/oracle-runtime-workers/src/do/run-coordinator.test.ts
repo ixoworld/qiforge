@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { activeChatRuns } from './active-runs';
+import { requestWithoutBillingDelegation } from './billing-delegation';
 import { createSseSubscriberStream } from './sse-stream';
 import type { Logger } from '../plugin-api/types';
 import type { PackedSegment, RunFrame } from './run-buffer';
@@ -1587,5 +1588,255 @@ describe('a run ending, as the user-wide listing sees it', () => {
     expect(h.runs.records()).toEqual([]);
     expect((await h.store.get('orphan'))?.status).toBe('aborted');
     expect(h.attempts).toEqual([]);
+  });
+});
+
+describe('the request a closed run keeps', () => {
+  const BILLING = JSON.stringify({
+    raw: 'billing-car',
+    issuer: 'did:ixo:alice',
+    audience: 'did:ixo:oracle',
+    expiration: 2_000_000_000,
+    facts: [{ billTo: 'did:ixo:entity:0123456789abcdef0123456789abcdef' }],
+  });
+  const REQUEST = JSON.stringify({
+    turn: {
+      identity: { userDid: 'did:ixo:alice' },
+      sessionId: SESSION,
+      message: 'hi',
+      client: 'portal',
+      requestId: 'req-r1',
+      billingDelegation: BILLING,
+    },
+    stream: true,
+  });
+
+  it('a run resumed after a restart reads the billing delegation of its request; the closed row no longer holds it', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const restarted = new RunCoordinator(h.host);
+    h.store.seed({
+      runId: 'r1',
+      request: REQUEST,
+      checkpointId: 'cp0',
+      startCheckpointId: 'cp0',
+      startRecorded: true,
+    });
+    h.setCheckpoint('cp1');
+    await restarted.recoverOrphans();
+    await restarted.resumeDue(T0 + 5_000);
+    expect(h.attempts).toHaveLength(1);
+    expect(h.attempts[0]!.resumed).toBe(true);
+    const attemptRequest = JSON.parse(h.attempts[0]!.live.record.request) as {
+      turn: { billingDelegation?: string };
+    };
+    expect(attemptRequest.turn.billingDelegation).toBe(BILLING);
+
+    h.attempts[0]!.finish({ status: 'finished', text: 'ok' });
+    await h.attempts[0]!.live.done;
+    await settled();
+    const closed = await h.store.get('r1');
+    expect(closed?.status).toBe('finished');
+    expect(JSON.parse(closed!.request)).toEqual({
+      turn: {
+        identity: { userDid: 'did:ixo:alice' },
+        sessionId: SESSION,
+        message: 'hi',
+        client: 'portal',
+        requestId: 'req-r1',
+      },
+      stream: true,
+    });
+  });
+
+  it.each(['aborted', 'failed'] as const)(
+    'a run that ends %s drops it as well',
+    async (status) => {
+      const h = harness();
+      h.host.requestAtClose = requestWithoutBillingDelegation;
+      const runs = new RunCoordinator(h.host);
+      const { live } = await runs.begin({
+        runId: 'r2',
+        sessionId: SESSION,
+        requestId: 'req-r2',
+        client: 'portal',
+        request: REQUEST,
+        multitask: 'interrupt',
+      });
+      h.attempts[0]!.finish({ status, text: '' });
+      await live.done;
+      await settled();
+      const closed = await h.store.get('r2');
+      expect(closed?.status).toBe(status);
+      expect(closed?.request).not.toContain('billingDelegation');
+    },
+  );
+
+  /** The request of a turn of `requestId` billed to `team` (or personal). */
+  const requestFor = (requestId: string, team?: string) =>
+    JSON.stringify({
+      turn: {
+        identity: { userDid: 'did:ixo:alice' },
+        sessionId: SESSION,
+        message: 'hi',
+        client: 'portal',
+        requestId,
+        ...(team
+          ? {
+              billingDelegation: JSON.stringify({
+                raw: `billing-car-${team}`,
+                issuer: 'did:ixo:alice',
+                audience: 'did:ixo:oracle',
+                expiration: 2_000_000_000,
+                facts: [{ billTo: `did:ixo:entity:${team}` }],
+              }),
+            }
+          : {}),
+      },
+      stream: true,
+    });
+  const billingOfAttempt = (attempt: Attempt): string | undefined =>
+    (
+      JSON.parse(attempt.live.record.request) as {
+        turn: { billingDelegation?: string };
+      }
+    ).turn.billingDelegation;
+
+  it('a queued (enqueue) run starts with its own billing delegation, not the one of the run it waited for', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const runs = new RunCoordinator(h.host);
+    const teamA = 'a'.repeat(32);
+    const teamB = 'b'.repeat(32);
+    const a = await runs.begin({
+      runId: 'qa',
+      sessionId: SESSION,
+      requestId: 'req-qa',
+      client: 'portal',
+      request: requestFor('req-qa', teamA),
+      multitask: 'enqueue',
+    });
+    const b = await runs.begin({
+      runId: 'qb',
+      sessionId: SESSION,
+      requestId: 'req-qb',
+      client: 'portal',
+      request: requestFor('req-qb', teamB),
+      multitask: 'enqueue',
+    });
+    const c = await runs.begin({
+      runId: 'qc',
+      sessionId: SESSION,
+      requestId: 'req-qc',
+      client: 'portal',
+      request: requestFor('req-qc'),
+      multitask: 'enqueue',
+    });
+    expect(b.queued).toBe(true);
+    expect(c.queued).toBe(true);
+    // The queued rows hold their own token while they wait.
+    expect((await h.store.get('qb'))?.request).toContain(
+      `billing-car-${teamB}`,
+    );
+
+    // Each attempt's request is read while it runs (the close takes the
+    // token out of the record afterwards).
+    expect(billingOfAttempt(h.attempts[0]!)).toContain(teamA);
+    h.attempts[0]!.finish({ status: 'finished', text: 'A' });
+    await a.live.done;
+    await settled();
+    expect(h.attempts[1]!.live.runId).toBe('qb');
+    expect(billingOfAttempt(h.attempts[1]!)).toContain(teamB);
+    h.attempts[1]!.finish({ status: 'finished', text: 'B' });
+    await b.live.done;
+    await settled();
+    expect(h.attempts[2]!.live.runId).toBe('qc');
+    expect(billingOfAttempt(h.attempts[2]!)).toBeUndefined();
+    h.attempts[2]!.finish({ status: 'finished', text: 'C' });
+    await c.live.done;
+    await settled();
+
+    for (const runId of ['qa', 'qb', 'qc'])
+      expect((await h.store.get(runId))?.request).not.toContain(
+        'billingDelegation',
+      );
+  });
+
+  it('a run closed as interrupted after the recovery cap drops it too', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    h.store.seed({
+      runId: 'cap',
+      request: requestFor('req-cap', 'c'.repeat(32)),
+      attempts: 4,
+      generation: 4,
+      checkpointId: 'cp1',
+    });
+    await h.runs.recoverOrphans();
+    const closed = await h.store.get('cap');
+    expect(closed?.status).toBe('interrupted');
+    expect(closed?.request).not.toContain('billingDelegation');
+  });
+
+  it('a run whose close failed keeps it only until the restart that recovers it; that close drops it', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const team = 'd'.repeat(32);
+    const runs = new RunCoordinator(h.host);
+    const { live } = await runs.begin({
+      runId: 'cf',
+      sessionId: SESSION,
+      requestId: 'req-cf',
+      client: 'portal',
+      request: requestFor('req-cf', team),
+      multitask: 'interrupt',
+    });
+    // The terminal write fails (storage error): the row stays active and
+    // still holds the token.
+    const close = h.store.close.bind(h.store);
+    h.store.close = async () => {
+      throw new Error('SQLITE_IOERR');
+    };
+    h.attempts[0]!.finish({ status: 'finished', text: 'ok' });
+    await live.done;
+    await settled();
+    const stuck = await h.store.get('cf');
+    expect(stuck?.status).toBe('running');
+    expect(stuck?.request).toContain(`billing-car-${team}`);
+
+    // The next incarnation recovers the orphan; whichever way it ends, its
+    // close takes the token out.
+    h.store.close = close;
+    const restarted = new RunCoordinator(h.host);
+    await restarted.recoverOrphans();
+    await restarted.resumeDue(T0 + 60_000);
+    const resumed = h.attempts[h.attempts.length - 1]!;
+    expect(resumed.live.runId).toBe('cf');
+    expect(billingOfAttempt(resumed)).toContain(team);
+    resumed.finish({ status: 'finished', text: 'ok' });
+    await resumed.live.done;
+    await settled();
+    const closed = await h.store.get('cf');
+    expect(closed?.status).toBe('finished');
+    expect(closed?.request).not.toContain('billingDelegation');
+  });
+
+  it('a request without one is left exactly as it was', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const runs = new RunCoordinator(h.host);
+    const request = JSON.stringify({ turn: { requestId: 'x' }, stream: true });
+    const { live } = await runs.begin({
+      runId: 'r3',
+      sessionId: SESSION,
+      requestId: 'req-r3',
+      client: 'portal',
+      request,
+      multitask: 'interrupt',
+    });
+    h.attempts[0]!.finish({ status: 'finished', text: 'ok' });
+    await live.done;
+    await settled();
+    expect((await h.store.get('r3'))?.request).toBe(request);
   });
 });
