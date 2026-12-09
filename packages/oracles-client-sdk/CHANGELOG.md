@@ -1,5 +1,16 @@
 # @ixo/oracles-client-sdk
 
+## 1.11.0
+
+### Minor Changes
+
+- [#595](https://github.com/ixoworld/qiforge/pull/595) [`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - `sendMessage` takes an optional fourth argument, `{ billingDelegation }`: a UCAN delegation sent as `x-ucan-billing-delegation` on that message's POST only (never on re-joins or other messages), naming who pays for the turn. An oracle's `400 billing_delegation_invalid` rejects the send at once with that `RequestError`, without renewing credentials; its `503 billing_delegation_unavailable` (`retryable: true`, `details.retryAfterSeconds`) rejects it the same way, as any retryable 503, and the message can be sent again after the delay. Existing calls are unchanged.
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracles-chain-client@2.1.6
+
 ## 1.10.0
 
 ### Minor Changes

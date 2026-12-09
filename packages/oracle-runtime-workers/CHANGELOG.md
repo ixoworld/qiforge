@@ -1,5 +1,18 @@
 # @ixo/oracle-runtime-workers
 
+## 0.69.0
+
+### Minor Changes
+
+- [#595](https://github.com/ixoworld/qiforge/pull/595) [`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Accept an optional per-turn billing delegation on `POST /messages/:sessionId`: the `x-ucan-billing-delegation` header carries a UCAN delegation (the `x-ucan-delegation` encoding) from the person to this oracle whose facts name who pays for that turn. The shell validates it like `x-ucan-delegation` and more strictly (signed invocation required, issuer = its signer, audience = this oracle, an expiry on every UCAN of the chain with at least 30 minutes left (`MIN_BILLING_DELEGATION_LIFETIME_SECONDS`), signatures of the whole chain, at most 16 KiB; revocation is not checked) and refuses anything else with `400` and `code: 'billing_delegation_invalid'`; a chain whose DIDs cannot be resolved right now answers `503` with `code: 'billing_delegation_unavailable'`, `retryable: true`, `details.retryAfterSeconds` and `Retry-After` (needs `@ixo/ucan` with `DID_RESOLUTION_UNAVAILABLE`); the header is listed in the CORS allowed headers. A valid one rides on that turn only and plugins see it as the new optional `ctx.user.billingDelegation` (`BillingDelegation`: `raw`, `issuer`, `audience`, `expiration`, `facts`) on `TurnGateContext` and on the runtime context of the turn's request admission, agent, `onModelCall` and `onTurnUsage`. It is never stored as the person's delegation and never changes `ctx.user.ucanDelegation`, survives a queued or resumed attempt (stored with the run), is removed from the run row when the run ends, and is undefined on every other turn and outside turns.
+
+### Patch Changes
+
+- Updated dependencies [[`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39)]:
+  - @ixo/ucan@2.5.0
+  - @ixo/ixo-transaction@0.3.0
+  - @ixo/common@1.8.4
+
 ## 0.68.0
 
 ### Minor Changes
