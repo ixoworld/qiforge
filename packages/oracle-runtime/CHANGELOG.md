@@ -1,5 +1,14 @@
 # @ixo/oracle-runtime
 
+## 1.99.8
+
+### Patch Changes
+
+- Updated dependencies [[`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39)]:
+  - @ixo/ucan@2.5.0
+  - @ixo/oracles-chain-client@2.1.6
+  - @ixo/common@1.8.4
+
 ## 1.99.7
 
 ### Patch Changes
