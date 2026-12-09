@@ -14,6 +14,7 @@ import type {
   DecisionEvaluation,
 } from '@ixo/common/ai/decisions';
 import type { z } from 'zod';
+import type { CallbackManager } from '@langchain/core/callbacks/manager';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { UserPreferences } from '../core/state';
@@ -224,6 +225,39 @@ export interface UcanDelegation {
    * nothing from then on.
    */
   readonly expiration?: number;
+}
+
+/**
+ * The billing delegation of ONE Portal turn: the `x-ucan-billing-delegation`
+ * header of the request that started it. The shell accepted it only when it
+ * was issued by the authenticated person (the request's invocation signer),
+ * addressed to this oracle, signed, with an expiry on every UCAN of its
+ * chain and at least 30 minutes of life left when the turn started; any
+ * other value refused the request (`400 billing_delegation_invalid`). Its
+ * revocation is not checked. The runtime does not read its facts or
+ * capabilities: it validates and forwards.
+ *
+ * It belongs to the turn only. It is never the person's stored delegation
+ * (`ucanDelegation` is unchanged by it), it survives a restart of the turn
+ * (it is stored with the run and dropped when the run ends), and hooks not
+ * fired for that turn (wakes, model calls outside a turn, Matrix, channel
+ * and task turns, other turns of the same person) never see it.
+ */
+export interface BillingDelegation {
+  /** The token exactly as received (base64 CAR, as `x-ucan-delegation`). */
+  raw: string;
+  /** The delegation's issuer: always the authenticated person's DID. */
+  issuer: string;
+  /** The delegation's audience: always this oracle's DID. */
+  audience: string;
+  /** Effective expiry (Unix seconds; the earliest across its proof chain). */
+  expiration?: number;
+  /**
+   * The top-level delegation's facts, as JSON values (empty when it has
+   * none). A fact value that is not JSON (bytes, a CID) arrives in its JSON
+   * form; `raw` is the authority.
+   */
+  facts: ReadonlyArray<Record<string, unknown>>;
 }
 
 /** Per-room secret index. */
@@ -704,6 +738,12 @@ export interface MatrixPostOpts {
   txnId?: string;
 }
 
+/**
+ * `ctx.session.hostApp`: the app whose own chat panel sent this message,
+ * from request `metadata.hostApp`. `asks`: Qi's panel inside asks.world.
+ */
+export type HostApp = 'asks';
+
 /** `ctx.session.surface`: the delivery surface of the turn. */
 export type SessionSurface =
   | { kind: 'stream' }
@@ -746,6 +786,13 @@ export interface RuntimeContext<TConfig = MergedConfig> {
     /** e.g. `@did-ixo-ixo1abc:ixo.world`. */
     matrixUserId: string;
     ucanDelegation: UcanDelegation;
+    /**
+     * The billing delegation the Portal sent with the request that started
+     * this turn (`x-ucan-billing-delegation`), on every hook fired for that
+     * turn; undefined on any other turn or outside a turn
+     * (`BillingDelegation`).
+     */
+    billingDelegation?: BillingDelegation;
     timezone?: string;
     currentTime?: string;
   };
@@ -826,6 +873,13 @@ export interface RuntimeContext<TConfig = MergedConfig> {
      * as short messages. Tools can keep their output compact on `chat`.
      */
     surface?: SessionSurface;
+    /**
+     * The app this message was sent from, when its own chat panel says so.
+     * It holds for this message only: the same conversation may go on in the
+     * Portal or in WhatsApp. The client sets it, so it may change what a
+     * reply says and never what it may do.
+     */
+    hostApp?: HostApp;
   };
 
   /** Read-only view over the graph state's history. */
@@ -1235,6 +1289,16 @@ export interface RuntimeContext<TConfig = MergedConfig> {
 
   /** Propagates from the HTTP request / graph invocation. */
   abortSignal: AbortSignal;
+
+  /**
+   * This tool call's tracing callbacks, for a model or agent the handler
+   * invokes itself: pass them on (`model.invoke(input, { signal:
+   * ctx.abortSignal, callbacks: ctx.callbacks })`) and its runs nest under
+   * this tool call in the turn's traces (IXO Traces, LangSmith). Only the
+   * runtime's tracers and meter, never the turn's event stream: the nested
+   * run's tokens never reach the person's reply. Absent outside a tool call.
+   */
+  callbacks?: CallbackManager;
 
   /**
    * Commerce routing outcome for this Matrix turn (support vs work persona,

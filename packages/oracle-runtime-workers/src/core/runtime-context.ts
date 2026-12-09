@@ -14,8 +14,10 @@ import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import type { BaseMessage } from '@langchain/core/messages';
 import type {
   ActionCallEventPayload,
+  BillingDelegation,
   BrowserToolCallEventPayload,
   ChatOpenAIFields,
+  HostApp,
   Logger,
   MatrixEvent,
   MatrixPostOpts,
@@ -335,6 +337,8 @@ export interface RuntimeUserContext {
   did: string;
   matrixUserId: string;
   ucanDelegation: UcanDelegation;
+  /** The turn's own billing delegation (`RuntimeContext.user.billingDelegation`). */
+  billingDelegation?: BillingDelegation;
   timezone?: string;
   currentTime?: string;
 }
@@ -357,6 +361,7 @@ export interface RuntimeSessionContext {
   };
   roomId?: string;
   surface?: SessionSurface;
+  hostApp?: HostApp;
 }
 
 /** What LangGraph hands us at invocation time on `runtime.context`. */

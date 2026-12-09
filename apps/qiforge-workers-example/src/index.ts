@@ -14,6 +14,11 @@ import {
   OraclePaymentsPlugin,
   BUNDLED_WORKERS_PLUGINS,
 } from '@ixo/oracle-runtime-workers';
+import {
+  publishPublicMcp,
+  publishTaskCardMcp,
+} from '@ixo/oracle-runtime-workers/mcp';
+import { weatherSkills } from '@ixo/oracle-runtime-workers/weather-skills';
 import { config } from './config';
 import { DrillPlugin } from './drill-plugin';
 
@@ -28,7 +33,7 @@ const oracle = createOracleWorker({
   // constructs it explicitly. DrillPlugin only exists with DRILL_TOOLS=true
   // (the durable-run tests).
   plugins: [
-    new WeatherPlugin(),
+    new WeatherPlugin(weatherSkills),
     new SkillsPlugin(),
     new FlowsPlugin(),
     // Sells AGENT_CARD_JSON's services over chat; inert without it.
@@ -36,6 +41,20 @@ const oracle = createOracleWorker({
     new DrillPlugin(),
     ...BUNDLED_WORKERS_PLUGINS,
   ],
+  // Local dev and the devnet deployment (wrangler.devnet.jsonc).
+  taskCardMcp: publishTaskCardMcp({
+    origins: [
+      'http://localhost:8787',
+      'http://127.0.0.1:8787',
+      'https://mike-devnet-oracle.ixo-api.workers.dev',
+    ],
+  }),
+  publicMcp: publishPublicMcp({
+    origins: ['http://localhost:8787', 'http://127.0.0.1:8787'],
+    plugins: {
+      weather: { skills: ['weather-brief'], tools: ['get_weather_forecast'] },
+    },
+  }),
   routes: [
     {
       method: 'GET',

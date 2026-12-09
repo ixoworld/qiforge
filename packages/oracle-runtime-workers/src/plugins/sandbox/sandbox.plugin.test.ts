@@ -182,6 +182,37 @@ describe('SandboxPlugin (Workers port)', () => {
     expect(capturedConfigs.length).toBe(2);
   });
 
+  it('forwards the selected capsule CID and restores a previous artifact through the native sandbox', async () => {
+    const calls: [string, unknown][] = [];
+    for (const name of ['load_skill', 'sandbox_run', 'load_artifact']) {
+      upstream = upstream.filter((t) => t.name !== name);
+      upstream.push({
+        name,
+        description: name,
+        schema: z.object({}).passthrough(),
+        invoke: async (args) => {
+          calls.push([name, args]);
+          return JSON.stringify({ success: true });
+        },
+      });
+    }
+    const ctx = makeCtx();
+    const plugin = new SandboxPlugin({ mcpClientFactory: factory });
+    const tools = await plugin.getRequestTools(ctx);
+    const cid = 'Qm' + 'a'.repeat(44);
+    const sequence: [string, Record<string, string>][] = [
+      ['load_skill', { cid }],
+      ['sandbox_run', { cid, code: 'pwd' }],
+      ['load_artifact', { path: '/workspace/data/report.pdf' }],
+    ];
+    for (const [name, args] of sequence)
+      await tools.find((t) => t.name === name)!.handler(args, ctx);
+    expect(calls).toEqual(sequence);
+    expect(headersOf(capturedConfigs[0])['X-Skills-Invocation']).toBe(
+      'skills-token',
+    );
+  });
+
   it('sandbox_write_blob resolves the blob server-side and forwards to sandbox_write_file', async () => {
     const plugin = new SandboxPlugin({ mcpClientFactory: factory });
     const ctx = makeCtx();

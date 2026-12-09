@@ -39,14 +39,27 @@ export interface DIDKeyResolutionResult {
 }
 
 /**
+ * Why a DID could not be resolved. `unavailable: true` marks a failure to
+ * ASK (the network or the resolver's backend failed, timed out or answered
+ * with an error): the DID may well resolve on a later try. Without it the
+ * answer is definitive (no such document, no usable key, a DID method the
+ * resolver does not handle). The validator reports a resolution that was
+ * unavailable as `DID_RESOLUTION_UNAVAILABLE`, never as a bad signature.
+ */
+export interface DIDKeyResolutionFailure {
+  name: string;
+  did: string;
+  message: string;
+  unavailable?: boolean;
+}
+
+/**
  * DID key resolver function type
  * Takes a DID and returns the associated did:key identifiers
  */
 export type DIDKeyResolver = (
   did: DID,
-) => Promise<
-  { ok: KeyDID[] } | { error: { name: string; did: string; message: string } }
->;
+) => Promise<{ ok: KeyDID[] } | { error: DIDKeyResolutionFailure }>;
 
 // =============================================================================
 // Invocation Store (Replay Protection)

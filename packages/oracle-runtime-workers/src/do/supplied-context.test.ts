@@ -31,6 +31,7 @@ import { UNTITLED_SESSION } from '../sqlite/sessions-store';
 import type { TurnRequest } from './contracts';
 import { storedRunRequest } from './run-request';
 import { createUserOracleDO } from './user-oracle-do';
+import { TurnTracer } from '../traces';
 
 const TASK_SESSION = 'task:task_brief_0000001a';
 
@@ -217,7 +218,12 @@ describe('supplied-context turn preparation', () => {
     async (resumed) => {
       const o = restrictedObject({
         // Global tracing on: a restricted turn still gets no tracer.
-        env: { LANGSMITH_API_KEY: 'test-key', LANGSMITH_TRACING: 'true' },
+        env: {
+          LANGSMITH_API_KEY: 'test-key',
+          LANGSMITH_TRACING: 'true',
+          TRACES_API_KEY: 'ixt_w_test',
+          TRACES_ENDPOINT: 'https://traces.test',
+        },
       });
       const prepared = await o.call(
         'prepareTurn',
@@ -235,6 +241,11 @@ describe('supplied-context turn preparation', () => {
       expect(prepared).not.toMatchObject({
         config: {
           callbacks: expect.arrayContaining([expect.any(LangChainTracer)]),
+        },
+      });
+      expect(prepared).not.toMatchObject({
+        config: {
+          callbacks: expect.arrayContaining([expect.any(TurnTracer)]),
         },
       });
       expect(o.forbidden).not.toHaveBeenCalled();
@@ -421,6 +432,91 @@ describe('model-call reports of a run', () => {
       },
     ]);
   });
+
+  it.each([false, true])(
+    "hands the run's own billing delegation, read from its stored request, to onModelCall and onTurnUsage (resumed=%s)",
+    async (resumed) => {
+      const billing = {
+        raw: 'billing-car',
+        issuer: 'did:ixo:owner',
+        audience: 'did:ixo:oracle',
+        expiration: 2_000_000_000,
+        facts: [{ billTo: 'did:ixo:entity:0123456789abcdef0123456789abcdef' }],
+      };
+      const seen: Array<{ hook: string; billing: unknown; ucan: unknown }> = [];
+      const o = restrictedObject({
+        model: () => new RecordedModel({ responses: ['# Brief'] }),
+        plugins: [
+          makePlugin({
+            name: 'meter',
+            onModelCall: (_call, ctx) => {
+              seen.push({
+                hook: 'call',
+                billing: ctx.user.billingDelegation,
+                ucan: ctx.user.ucanDelegation,
+              });
+            },
+            onTurnUsage: (_usage, ctx) => {
+              seen.push({
+                hook: 'turn',
+                billing: ctx.user.billingDelegation,
+                ucan: ctx.user.ucanDelegation,
+              });
+            },
+          }),
+        ],
+      });
+      const runOf = (req: TurnRequest) => ({
+        runId: 'run',
+        sessionId: TASK_SESSION,
+        requestId: req.requestId,
+        // What a restarted object reads back from the run row.
+        record: { request: JSON.stringify(storedRunRequest(req)) },
+        buffer: { isClosed: false, push: vi.fn() },
+        abort: new AbortController(),
+        continuation: null,
+      });
+      await o.call(
+        'runAttempt',
+        runOf({ ...taskRequest, billingDelegation: JSON.stringify(billing) }),
+        resumed,
+      );
+      await o.settle();
+      // A resumed attempt continues from the checkpoint; this object's
+      // saver holds none, so it makes no call but still reports its usage.
+      const hooks = resumed ? ['turn'] : ['call', 'turn'];
+      expect(seen.map((s) => s.hook)).toEqual(hooks);
+      for (const s of seen) {
+        expect(s.billing).toEqual(billing);
+        // The person's own delegation is not the billing one.
+        expect(s.ucan).not.toMatchObject({ raw: 'billing-car' });
+      }
+
+      // The next run of the same person, billed to another team (a queued
+      // run started after this one): its hooks see its own delegation.
+      seen.length = 0;
+      const other = {
+        ...billing,
+        raw: 'billing-car-other',
+        facts: [{ billTo: 'did:ixo:entity:ffffffffffffffffffffffffffffffff' }],
+      };
+      await o.call(
+        'runAttempt',
+        runOf({ ...taskRequest, billingDelegation: JSON.stringify(other) }),
+        resumed,
+      );
+      await o.settle();
+      expect(seen.map((s) => s.hook)).toEqual(hooks);
+      for (const s of seen) expect(s.billing).toEqual(other);
+
+      // The next run of the same person, without one: neither hook sees it.
+      seen.length = 0;
+      await o.call('runAttempt', runOf(taskRequest), resumed);
+      await o.settle();
+      expect(seen.map((s) => s.hook)).toEqual(hooks);
+      for (const s of seen) expect(s.billing).toBeUndefined();
+    },
+  );
 });
 
 describe('LangChain tracing switches in process.env', () => {

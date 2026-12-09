@@ -5,6 +5,7 @@
  * module; the only Node-specific hook (`getNestModules`) is replaced by
  * `getRoutes`.
  */
+export type { BundledSkills, PublicMcpReadTool } from '../mcp/types';
 export { OraclePlugin } from './oracle-plugin';
 export type {
   RequestAdmissionContext,
@@ -105,8 +106,10 @@ export type { UserKvLimitKind } from '../core/user-kv';
 export type {
   ActionCallEventPayload,
   AgentMiddleware,
+  HostApp,
   HubActionStatusRead,
   AuthExcludedRoute,
+  BillingDelegation,
   BrowserToolCallEventPayload,
   ChatOpenAIFields,
   CommerceContext,

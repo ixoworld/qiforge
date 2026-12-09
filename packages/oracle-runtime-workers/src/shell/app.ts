@@ -23,18 +23,41 @@ import {
 import { ActionProposalConflict } from '../action-proposals/store';
 import {
   authenticateChannel,
+  authenticateChannelHistory,
+  authenticateChannelMedia,
+  assertActiveChannelBinding,
   assertActiveChannelBindingCached,
   channelAuthConfig,
   parseChannelServiceDids,
 } from '../channels/auth';
 import {
+  CHANNEL_HISTORY_BODY_MAX_BYTES,
+  CHANNEL_HISTORY_LIMIT_DEFAULT,
   ChannelError,
   channelErrorBody,
+  ChannelHistoryBody,
   ChannelTurnBody,
   ChannelControlBody,
   channelRequestHash,
   readChannelBody,
 } from '../channels/contract';
+import { assertChannelControlAllowed } from '../channels/turns';
+import {
+  CHANNEL_MEDIA_BODY_MAX_BYTES,
+  CHANNEL_MEDIA_RATE_LIMIT_RETRY_AFTER_SECONDS,
+  ChannelMediaBody,
+  channelMediaErrorResponse,
+  channelMediaResponse,
+} from '../channels/media';
+import {
+  channelRouteName,
+  finishChannelOp,
+  noteChannelOp,
+  startChannelOp,
+  thrownClass,
+  timedObjectCall,
+  type ChannelRequestOp,
+} from '../channels/ops-analytics';
 /* eslint-disable no-console -- console IS the logger on Workers (Logs/observability). */
 /**
  * The HTTP shell — a Hono app that speaks the same wire protocol as the Node
@@ -53,11 +76,16 @@ import {
   type TopicDeliverableCommand,
 } from '../tasks/topic-deliverables';
 import { parseTranscriptPageQuery } from '../do/transcript';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import type { TaskCardMcpHandler } from '../mcp/types';
 import { routePath } from 'hono/route';
 import { cors } from 'hono/cors';
 import type { OracleWorkerEnv, TurnIdentity } from '../do/contracts';
-import { parseOwnerCopyFailure } from '../owner-store/owner-copy-errors';
+import {
+  parseOwnerCopyFailure,
+  type OwnerCopyErrorCode,
+  type OwnerCopyFailure,
+} from '../owner-store/owner-copy-errors';
 import { userObjectName } from '../do/contracts';
 import { ROUTED_USER_HEADER } from '../realtime/realtime-endpoint';
 import {
@@ -71,11 +99,18 @@ import {
 import {
   authConfigFromEnv,
   authenticate,
+  BILLING_DELEGATION_HEADER,
+  BILLING_DELEGATION_INVALID,
+  BILLING_DELEGATION_RETRY_AFTER_SECONDS,
+  BILLING_DELEGATION_UNAVAILABLE,
   isExcluded,
+  validateBillingDelegation,
   validateDelegation,
   type AuthResult,
   type RouteExclusion,
 } from './auth';
+import { TURN_BILLING_DELEGATION_HEADER } from '../do/billing-delegation';
+import type { BillingDelegation } from '../plugin-api/types';
 import { MAX_TURN_BODY_BYTES } from './turn-body-cap';
 import {
   artifactDataResponse,
@@ -139,6 +174,7 @@ function executionWaitUntil(c: {
 }
 
 export interface ShellOptions {
+  taskCardMcp?: TaskCardMcpHandler;
   /** Routes contributed by plugins (`getRoutes`) and the host. */
   routes?: PluginRoute[];
   /** Auth exclusions contributed by plugins and the host. */
@@ -161,7 +197,7 @@ export interface ShellOptions {
   feedback?: FeedbackShellOptions | null;
 }
 
-type Variables = { auth: AuthResult };
+type Variables = { auth: AuthResult; channelOp?: ChannelRequestOp };
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -264,13 +300,16 @@ export function rateLimitKey(
     | 'poll'
     | 'channel'
     | 'channel-control'
+    | 'channel-history'
+    | 'channel-media'
     | 'action'
     | 'artifact'
     | 'socket'
     | 'status'
     | 'start'
     | 'credentials-response'
-    | 'credentials-check',
+    | 'credentials-check'
+    | 'mcp',
   subject: string,
 ): string {
   return `${env.ORACLE_DID}|${scope}|${subject}`;
@@ -284,7 +323,13 @@ export function rateLimitKey(
  */
 export async function ipOverLimit(
   env: OracleWorkerEnv,
-  scope: 'artifact' | 'socket' | 'status' | 'start' | 'credentials-response',
+  scope:
+    | 'artifact'
+    | 'socket'
+    | 'status'
+    | 'start'
+    | 'credentials-response'
+    | 'mcp',
   ip: string | undefined,
   limiter: RateLimit | undefined = env.RATE_LIMIT,
 ): Promise<boolean> {
@@ -415,7 +460,11 @@ export function createShell(
         'authorization',
         'x-auth-type',
         'x-ucan-delegation',
+        BILLING_DELEGATION_HEADER,
         'x-did',
+        ...(opts.taskCardMcp && c.req.path === '/action-interactions/mcp'
+          ? ['mcp-protocol-version', 'mcp-method', 'mcp-name']
+          : []),
         'x-timezone',
         'x-request-id',
         'x-matrix-access-token',
@@ -504,7 +553,21 @@ export function createShell(
     );
   });
 
+  // One Analytics Engine point per channel request (`OPS_ANALYTICS`, when
+  // bound) and one `[channel-request]` log line per refusal or failure; the
+  // routes add the provider, the refusal code and their timings
+  // (src/channels/ops-analytics.ts).
+  app.use('/channels/*', async (c, next) => {
+    const route = channelRouteName(c.req.method, c.req.path);
+    if (!route) return next();
+    const op = startChannelOp(route);
+    c.set('channelOp', op);
+    await next();
+    finishChannelOp(op, c.res.status, c.env.OPS_ANALYTICS);
+  });
+
   app.post('/channels/control', async (c) => {
+    const op = c.get('channelOp');
     try {
       if (parseChannelServiceDids(c.env.CHANNEL_SERVICE_DID).length === 0)
         throw new ChannelError(
@@ -526,6 +589,11 @@ export function createShell(
           'Invalid channel control',
           'invalid_request',
         );
+      noteChannelOp(op, { provider: parsed.data.provider });
+      // The web chat keeps one conversation, and its earlier messages are
+      // read only through `/channels/history` under a grant the person's
+      // own browser proved: no control reaches a web binding's sessions.
+      assertChannelControlAllowed(parsed.data.provider);
       const identity = await authenticateChannel(
         c.req.raw.headers,
         raw,
@@ -542,17 +610,24 @@ export function createShell(
       )
         throw new ChannelError(429, 'Too many requests', 'rate_limited');
       await assertActiveChannelBindingCached(identity, c.env);
-      const outcome = await userStub(c.env, identity.userDid).channelControl(
-        identity,
-        parsed.data,
-        await channelRequestHash(raw),
+      const requestHash = await channelRequestHash(raw);
+      const outcome = await timedObjectCall(op, async () =>
+        userStub(c.env, identity.userDid).channelControl(
+          identity,
+          parsed.data,
+          requestHash,
+        ),
       );
+      if (!outcome.ok) noteChannelOp(op, { code: outcome.code });
       return outcome.ok
         ? c.json(outcome.result)
         : c.json(channelErrorBody(outcome), outcome.status);
     } catch (error) {
-      if (error instanceof ChannelError)
+      if (error instanceof ChannelError) {
+        noteChannelOp(op, { code: error.code });
         return c.json(channelErrorBody(error), error.status);
+      }
+      noteChannelOp(op, { thrown: thrownClass(error) });
       console.error(
         `[channels] control failed: ${describeChannelFailure(error)}`,
       );
@@ -614,6 +689,7 @@ export function createShell(
   });
 
   app.post('/channels/turn', async (c) => {
+    const op = c.get('channelOp');
     try {
       if (parseChannelServiceDids(c.env.CHANNEL_SERVICE_DID).length === 0)
         throw new ChannelError(
@@ -631,6 +707,7 @@ export function createShell(
       const parsed = ChannelTurnBody.safeParse(json);
       if (!parsed.success)
         throw new ChannelError(400, 'Invalid channel turn', 'invalid_request');
+      noteChannelOp(op, { provider: parsed.data.provider });
       const identity = await authenticateChannel(
         c.req.raw.headers,
         raw,
@@ -656,12 +733,20 @@ export function createShell(
       // A poll of a run that exists is answered by the (warm) object with no
       // Auth Hub call; anything else is checked with the Auth Hub (an
       // "active" verdict is cached per isolate for 60 s) and admitted.
-      let outcome = await stub.channelPoll(identity, parsed.data, requestHash);
+      let outcome = await timedObjectCall(op, async () =>
+        stub.channelPoll(identity, parsed.data, requestHash),
+      );
+      noteChannelOp(op, { phase: outcome ? 'poll' : 'admit' });
       if (!outcome) {
         await assertActiveChannelBindingCached(identity, c.env);
-        outcome = await stub.channelTurn(identity, parsed.data, requestHash);
+        outcome = await timedObjectCall(op, async () =>
+          stub.channelTurn(identity, parsed.data, requestHash),
+        );
       }
-      if (!outcome.ok) return c.json(channelErrorBody(outcome), outcome.status);
+      if (!outcome.ok) {
+        noteChannelOp(op, { code: outcome.code });
+        return c.json(channelErrorBody(outcome), outcome.status);
+      }
       const result = outcome.result;
       if (result.actionOutcomes?.length || result.hubActionOutcomes?.length)
         await assertActiveChannelBindingCached(identity, c.env);
@@ -670,8 +755,11 @@ export function createShell(
         ['queued', 'running', 'recovering'].includes(result.status) ? 202 : 200,
       );
     } catch (error) {
-      if (error instanceof ChannelError)
+      if (error instanceof ChannelError) {
+        noteChannelOp(op, { code: error.code });
         return c.json(channelErrorBody(error), error.status);
+      }
+      noteChannelOp(op, { thrown: thrownClass(error) });
       // The cause only, never the request or its tokens: a 503 the gateway
       // retries must leave a trace of why it happened.
       console.error(
@@ -684,6 +772,163 @@ export function createShell(
         },
         503,
       );
+    }
+  });
+
+  // A web chat binding's conversations, page by page. Verified exactly like
+  // a turn, with its own capability and the exact query the person's device
+  // signed (`authenticateChannelHistory`); the binding is checked with the
+  // Auth Hub on every read (never cached: a read is rare, and a signed-out
+  // or disconnected browser must stop reading at once). No replay store:
+  // the invocation lives 60 s, names this exact body, and the Hub refuses a
+  // device signature's nonce twice. Limited per binding.
+  app.post('/channels/history', async (c) => {
+    const op = c.get('channelOp');
+    try {
+      if (parseChannelServiceDids(c.env.CHANNEL_SERVICE_DID).length === 0)
+        throw new ChannelError(
+          503,
+          'Channels are not configured',
+          'not_configured',
+        );
+      const raw = await readChannelBody(
+        c.req.raw,
+        CHANNEL_HISTORY_BODY_MAX_BYTES,
+      );
+      let json: unknown;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        throw new ChannelError(400, 'Invalid JSON request', 'invalid_request');
+      }
+      const parsed = ChannelHistoryBody.safeParse(json);
+      if (!parsed.success)
+        throw new ChannelError(
+          400,
+          'Invalid channel history request',
+          'invalid_request',
+        );
+      noteChannelOp(op, {
+        provider: parsed.data.provider,
+        limit: parsed.data.query.limit ?? CHANNEL_HISTORY_LIMIT_DEFAULT,
+        requestId: parsed.data.requestId,
+      });
+      const identity = await authenticateChannelHistory(
+        c.req.raw.headers,
+        raw,
+        parsed.data,
+        channelAuthConfig(c.env, executionWaitUntil(c)),
+      );
+      if (
+        c.env.RATE_LIMIT &&
+        !(
+          await c.env.RATE_LIMIT.limit({
+            key: rateLimitKey(c.env, 'channel-history', parsed.data.bindingId),
+          })
+        ).success
+      )
+        throw new ChannelError(429, 'Too many requests', 'rate_limited');
+      await assertActiveChannelBinding(identity, c.env);
+      const outcome = await timedObjectCall(op, async () =>
+        userStub(c.env, identity.userDid).channelHistory(identity, parsed.data),
+      );
+      if (!outcome.ok) {
+        noteChannelOp(op, { code: outcome.code });
+        return c.json(channelErrorBody(outcome), outcome.status);
+      }
+      noteChannelOp(op, { items: outcome.items, plans: outcome.plans });
+      return c.body(outcome.json, 200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+    } catch (error) {
+      if (error instanceof ChannelError) {
+        noteChannelOp(op, { code: error.code });
+        return c.json(channelErrorBody(error), error.status);
+      }
+      noteChannelOp(op, { thrown: thrownClass(error) });
+      console.error(
+        `[channels] history failed unexpectedly: ${describeChannelFailure(error)}`,
+      );
+      return c.json(
+        {
+          code: 'unavailable',
+          message: 'Channel history is temporarily unavailable',
+        },
+        503,
+      );
+    }
+  });
+
+  // A file the person sent or a document the oracle made, in a web chat
+  // binding's history (`channels/media.ts`). Authorized like a history
+  // read but under its own `ixo:channel/media` grant (a history grant never
+  // reads media), for this exact media query (`authenticateChannelMedia`,
+  // `canonicalMediaQuery`); the binding is checked with
+  // the Auth Hub on every read (never cached). Limited per binding, then one
+  // read at a time per person's object. Every refusal is `{ "error": code }`.
+  app.post('/channels/media', async (c) => {
+    const op = c.get('channelOp');
+    const refuse = (status: number, error: string, retryAfter?: number) => {
+      noteChannelOp(op, { code: error });
+      return channelMediaErrorResponse({
+        status,
+        error,
+        ...(retryAfter !== undefined ? { retryAfter } : {}),
+      });
+    };
+    try {
+      if (parseChannelServiceDids(c.env.CHANNEL_SERVICE_DID).length === 0)
+        return refuse(503, 'not_configured');
+      const raw = await readChannelBody(
+        c.req.raw,
+        CHANNEL_MEDIA_BODY_MAX_BYTES,
+      );
+      let json: unknown;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        return refuse(400, 'invalid_request');
+      }
+      const parsed = ChannelMediaBody.safeParse(json);
+      if (!parsed.success) return refuse(400, 'invalid_request');
+      noteChannelOp(op, {
+        provider: parsed.data.provider,
+        mediaKind: parsed.data.query.kind,
+      });
+      const identity = await authenticateChannelMedia(
+        c.req.raw.headers,
+        raw,
+        parsed.data,
+        channelAuthConfig(c.env, executionWaitUntil(c)),
+      );
+      if (
+        c.env.RATE_LIMIT &&
+        !(
+          await c.env.RATE_LIMIT.limit({
+            key: rateLimitKey(c.env, 'channel-media', parsed.data.bindingId),
+          })
+        ).success
+      )
+        return refuse(
+          429,
+          'rate_limited',
+          CHANNEL_MEDIA_RATE_LIMIT_RETRY_AFTER_SECONDS,
+        );
+      await assertActiveChannelBinding(identity, c.env);
+      const outcome = await timedObjectCall(op, async () =>
+        userStub(c.env, identity.userDid).channelMedia(identity, parsed.data),
+      );
+      if (!outcome.ok) noteChannelOp(op, { code: outcome.error });
+      return channelMediaResponse(outcome);
+    } catch (error) {
+      if (error instanceof ChannelError)
+        return refuse(error.status, error.code);
+      noteChannelOp(op, { thrown: thrownClass(error) });
+      console.error(
+        `[channels] media read failed unexpectedly: ${describeChannelFailure(error)}`,
+      );
+      return channelMediaErrorResponse({ status: 503, error: 'unavailable' });
     }
   });
 
@@ -735,7 +980,7 @@ export function createShell(
         ? 'poll'
         : path.startsWith('/action-proposals/')
           ? 'action'
-          : card && isGet
+          : card && (isGet || path === '/action-interactions/mcp')
             ? 'card-read'
             : path === '/action-interactions/dispatch' ||
                 path === '/action-interactions/claim-dispatch'
@@ -794,18 +1039,16 @@ export function createShell(
       ? preparedInteractionBody(c, next)
       : smallInteractionBody(c, next),
   );
-  app.get('/action-interactions/tasks/:taskId', async (c) => {
-    const sessionId = c.req.query('sessionId');
-    if (!sessionId)
-      return c.json(
-        { code: 'invalid_request', message: 'sessionId is required' },
-        400,
-      );
+  async function readOwnerTaskCard(
+    c: Context<{ Bindings: OracleWorkerEnv; Variables: Variables }>,
+    sessionId: string,
+    taskId: string,
+  ) {
     const identity = identityOf(c.get('auth'), c.req.raw.headers);
     const result = await userStub(
       c.env,
       identity.userDid,
-    ).readActionInteractionTask(identity, sessionId, c.req.param('taskId'));
+    ).readActionInteractionTask(identity, sessionId, taskId);
     if (result.ok)
       return new Response(result.value, {
         headers: {
@@ -814,7 +1057,72 @@ export function createShell(
         },
       });
     return c.json({ code: result.code, message: result.message }, 404);
+  }
+  app.get('/action-interactions/tasks/:taskId', async (c) => {
+    const sessionId = c.req.query('sessionId');
+    if (!sessionId)
+      return c.json(
+        { code: 'invalid_request', message: 'sessionId is required' },
+        400,
+      );
+    return readOwnerTaskCard(c, sessionId, c.req.param('taskId'));
   });
+  const taskCardMcp = opts.taskCardMcp;
+  if (taskCardMcp) {
+    app.post('/action-interactions/mcp', async (c) => {
+      // A supplied delegation must still belong to this owner and be current.
+      // The native owner read itself only needs the signed invocation.
+      if (c.req.header('x-ucan-delegation') && !c.get('auth').delegation)
+        return c.json(
+          { code: 'invalid_delegation', message: 'Invalid delegation' },
+          401,
+        );
+      // One id per HTTP request: every log line and tool error of this
+      // request (each call of a batch included) carries it.
+      const requestId = errorRequestId(c.req.header('x-request-id'));
+      const response = await taskCardMcp(
+        c.req.raw,
+        async (sessionId, taskId) => {
+          try {
+            // Parsing the MCP request may have outlasted its credentials.
+            const current = await authenticate(
+              c.req.raw.headers,
+              authConfigFromEnv(c.env),
+            );
+            if (
+              !current.ok ||
+              current.auth.via !== 'invocation' ||
+              current.auth.userDid !== c.get('auth').userDid ||
+              (c.get('auth').delegation && !current.auth.delegation)
+            )
+              return Response.json(
+                {
+                  code: 'unauthorized',
+                  message:
+                    'The signed invocation or delegation is no longer valid for this owner. Send fresh credentials and try again.',
+                },
+                { status: 401 },
+              );
+            return await readOwnerTaskCard(c, sessionId, taskId);
+          } catch (err) {
+            // Logged and classified like `app.onError` does for the native
+            // GET; the tool error carries a fixed message, never the
+            // exception text.
+            return taskCardReadFailure(
+              logShellFailure('POST /action-interactions/mcp', requestId, err),
+              requestId,
+            );
+          }
+        },
+        (error) =>
+          console.warn(
+            `[shell] POST /action-interactions/mcp: MCP request refused or failed (request ${requestId}): ${errorText(error)}`,
+          ),
+      );
+      c.header('Cache-Control', 'private, no-store');
+      return response;
+    });
+  }
   app.post('/action-interactions/dispatch', async (c) => {
     const parsed = CheckDispatchSchema.safeParse(
       await c.req.json().catch(() => null),
@@ -1301,6 +1609,45 @@ export function createShell(
     limitBody(MAX_TURN_BODY_BYTES),
     async (c) => {
       const identity = identityOf(c.get('auth'), c.req.raw.headers);
+      // Who pays for this turn, when the client says so: checked here, and a
+      // bad one refuses the turn (never "no billing delegation"). It goes to
+      // the user object beside the identity, never inside it, so it can only
+      // reach this turn and is never stored as the person's delegation.
+      const billingHeader = c.req.raw.headers.get(BILLING_DELEGATION_HEADER);
+      let billing: BillingDelegation | undefined;
+      if (billingHeader !== null) {
+        const checked = await validateBillingDelegation(
+          billingHeader,
+          c.get('auth'),
+          authConfigFromEnv(c.env),
+        );
+        // Our resolver could not check it: a retryable 503, never the
+        // token's fault and never "absent".
+        if (!checked.ok && checked.unavailable)
+          return c.json(
+            {
+              statusCode: 503,
+              code: BILLING_DELEGATION_UNAVAILABLE,
+              message: `The billing delegation could not be checked right now; try again shortly (${checked.error})`,
+              retryable: true,
+              details: {
+                retryAfterSeconds: BILLING_DELEGATION_RETRY_AFTER_SECONDS,
+              },
+            },
+            503,
+            { 'Retry-After': String(BILLING_DELEGATION_RETRY_AFTER_SECONDS) },
+          );
+        if (!checked.ok)
+          return c.json(
+            {
+              statusCode: 400,
+              code: BILLING_DELEGATION_INVALID,
+              message: `Invalid billing delegation: ${checked.error}`,
+            },
+            400,
+          );
+        billing = checked.delegation;
+      }
       const sessionId = c.req.param('sessionId');
       const body = await c.req.text();
       // Node accepts a client-supplied `requestId` (correlates the SSE events
@@ -1316,6 +1663,9 @@ export function createShell(
             'content-type': 'application/json',
             'x-request-id': requestId,
             'x-identity': JSON.stringify(identity),
+            ...(billing
+              ? { [TURN_BILLING_DELEGATION_HEADER]: JSON.stringify(billing) }
+              : {}),
           },
           body,
         },
@@ -1658,19 +2008,16 @@ export function createShell(
     if (err instanceof ChannelError)
       return c.json(channelErrorBody(err), err.status);
     const requestId = errorRequestId(c.req.header('x-request-id'));
-    console.error(
-      `[shell] ${c.req.method} ${loggedRoute(c)} failed (request ${requestId}):`,
-      err,
-    );
     // A cold boot that could not read the user's owner copy changed nothing.
     // Say precisely why: 503 + retryable for a transient store/VFS failure
     // (the object already retried with backoff), 403 for a missing
     // `ixo:filesystem` delegation or rejected credentials, where retrying
     // cannot help and the client must act.
-    // The user object throws these as an RPC envelope (a plain Error on
-    // this side); `parseOwnerCopyFailure` reads the class, the envelope or
-    // the raw store errors alike.
-    const failure = parseOwnerCopyFailure(err);
+    const failure = logShellFailure(
+      `${c.req.method} ${loggedRoute(c)}`,
+      requestId,
+      err,
+    );
     if (failure) {
       return c.json(
         {
@@ -1696,6 +2043,57 @@ export function createShell(
   });
 
   return app;
+}
+
+/**
+ * Logs an unexpected route failure (`route` is the method and route
+ * pattern, never the concrete path) with its request id and reads back an
+ * owner-copy failure, if that is what it was. The user object throws those
+ * as an RPC envelope (a plain Error on this side); `parseOwnerCopyFailure`
+ * reads the class, the envelope or the raw store errors alike.
+ */
+function logShellFailure(
+  route: string,
+  requestId: string,
+  err: unknown,
+): OwnerCopyFailure | null {
+  console.error(`[shell] ${route} failed (request ${requestId}):`, err);
+  return parseOwnerCopyFailure(err);
+}
+
+/** Fixed texts for an MCP tool error: the owner-copy messages carry store details. */
+const OWNER_COPY_TOOL_MESSAGES: Record<OwnerCopyErrorCode, string> = {
+  NO_VFS_DELEGATION:
+    'Your oracle data cannot be loaded because your authorization for this oracle does not include file storage. Authorize the oracle again, then try again. Nothing was changed.',
+  VFS_AUTH_FAILED:
+    "Your oracle data cannot be loaded because your file storage rejected the oracle's credentials. Nothing was changed.",
+  OWNER_COPY_UNAVAILABLE:
+    'Your oracle data could not be loaded from your file storage. Nothing was changed; please try again in a moment.',
+};
+
+/**
+ * The MCP task-card tool's answer to a read that threw: the same code,
+ * status and retryable distinction as the native route's `app.onError`
+ * answer, a fixed message and the request id that finds the log line.
+ */
+function taskCardReadFailure(
+  failure: OwnerCopyFailure | null,
+  requestId: string,
+): Response {
+  if (failure)
+    return Response.json(
+      {
+        code: failure.code,
+        message: OWNER_COPY_TOOL_MESSAGES[failure.code],
+        retryable: failure.retryable,
+        requestId,
+      },
+      { status: failure.httpStatus },
+    );
+  return Response.json(
+    { code: 'internal_error', message: 'Internal server error', requestId },
+    { status: 500 },
+  );
 }
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;

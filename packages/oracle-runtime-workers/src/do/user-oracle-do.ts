@@ -1,4 +1,4 @@
-import { taskCardSummary } from '../plugins/tasks/tasks-tools';
+import { readTaskCard } from '../plugins/tasks/tasks-tools';
 import {
   ActionInteractionError,
   type CheckClaimDispatch,
@@ -17,6 +17,7 @@ import {
   CHANNEL_CHOICE_NOTE_KWARG,
   CHANNEL_PROVIDER_SENT_AT_KWARG,
   CHANNEL_REPLY_NOTE_KWARG,
+  CHANNEL_REQUEST_ID_KWARG,
   isDeliveryNoticeMessage,
 } from '../channels/replies';
 import { channelRoutingConfig } from '../channels/routing';
@@ -47,8 +48,17 @@ import {
 import type {
   ChannelControlInput,
   ChannelControlOutcome,
+  ChannelHistoryInput,
+  ChannelHistoryOutcome,
   ChannelTurnResponse,
 } from '../channels/contract';
+import { readChannelHistory } from '../channels/history';
+import {
+  ChannelMediaSlot,
+  serveChannelMedia,
+  type ChannelMediaInput,
+  type ChannelMediaOutcome,
+} from '../channels/media';
 import { refreshActionProposal } from '../action-proposals/reconcile';
 import { assertActionProposalPolicy } from '../action-proposals/policy';
 import { TopicReadUnavailable } from '../action-proposals/topic-errors';
@@ -152,6 +162,7 @@ import {
   resizeForModel,
   sanitizeAttachmentFilename,
   ChannelAttachmentLinkStore,
+  roomCopyMediaInfo,
   type AttachmentViewSurface,
   type AttachmentInput,
   type MatrixMediaSource,
@@ -203,6 +214,12 @@ import {
   DEFAULT_MODEL_ID,
 } from '../core/llm';
 import { renderTurnTimeNote } from '../core/prompt-composer';
+import {
+  TurnTracer,
+  tracesConfigFromEnv,
+  turnTracesUsersFromEnv,
+} from '../traces';
+import { isTracedUser } from '../core/traced-users';
 import type { RegisteredManifest } from '../core/registries';
 import {
   TURN_GUIDE_NOTE_KWARG,
@@ -259,7 +276,11 @@ import {
   RealtimeEndpoint,
   type RealtimeStatus,
 } from '../realtime/realtime-endpoint';
-import { authConfigFromEnv, authenticate } from '../shell/auth';
+import {
+  authConfigFromEnv,
+  authenticate,
+  BILLING_DELEGATION_INVALID,
+} from '../shell/auth';
 import {
   compactStep,
   finishCompaction,
@@ -297,6 +318,11 @@ import { createAttachmentDecryptor } from '@ixo/matrix-bot-workers-sdk';
 import { MatrixMediaOwnerStore } from '../owner-store/matrix-media-store';
 import { measureForSave } from '../owner-store/measure';
 import { MigratingOwnerStore } from '../owner-store/migrating-store';
+import {
+  LEGACY_HISTORY_KV,
+  LegacyKeyMissingGuard,
+} from '../owner-store/legacy-key-missing';
+import { RUNTIME_VERSION } from '../traces/runtime-version';
 import type { OwnerCopy } from '../owner-store/types';
 import {
   isRetryableOwnerCopyError,
@@ -325,6 +351,7 @@ import {
 import {
   checkpointStorageKey,
   type BotCredentials,
+  type EventMediaInfo,
   type MatrixGatewayObject,
   type OracleWorkerEnv,
   type SessionSummary,
@@ -471,6 +498,12 @@ import {
   type StoredRunRequest,
 } from './run-request';
 import {
+  billingUserFields,
+  forwardedBillingDelegation,
+  requestWithoutBillingDelegation,
+  TURN_BILLING_DELEGATION_HEADER,
+} from './billing-delegation';
+import {
   activeChatRuns,
   activeRunSummaryOf,
   listedChatRuns,
@@ -557,7 +590,10 @@ import {
 } from '../artifacts/store';
 import { buildCreateArtifactTool } from '../artifacts/tool';
 import { buildRichMessageTools } from '../delivery/rich-tools';
-import { resolveDeliveryProfile } from '../delivery/profile';
+import {
+  channelSurfaceLabel,
+  resolveDeliveryProfile,
+} from '../delivery/profile';
 import {
   draftReplyPlan,
   failedRunFiles,
@@ -601,6 +637,7 @@ import {
 } from './ucan-service';
 import type {
   ChainSigningSurface,
+  BillingDelegation,
   ChainTxMessageInput,
   HubActionStatusRead,
   UcanDelegation,
@@ -1224,6 +1261,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private saver: SqliteSaver | null = null;
     private sessions: SessionsStore | null = null;
     private ownerStore: OwnerStore | null = null;
+    /** Decides and records "the legacy copy's key is provably gone" (VFS deployments only). */
+    private legacyKeyGuard: LegacyKeyMissingGuard | null = null;
     private ambient: AmbientServices | null = null;
     private ucan: WorkersUcanService | null = null;
     private secretsService: WorkersSecretsService | null = null;
@@ -1342,6 +1381,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private attachmentTextCache: AttachmentTextCacheStore | null = null;
     /** The links behind the `channel:` references of each session's files. */
     private channelAttachmentLinks: ChannelAttachmentLinkStore | null = null;
+    /** The one `POST /channels/media` read this object serves at a time. */
+    private readonly mediaReads = new ChannelMediaSlot();
     /** Large texts of document ingestion, in memory (a few, minutes). */
     private readonly ingestTextLru = new IngestTextLru();
     /**
@@ -2211,6 +2252,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               META_UPLOADED_GEN,
             ]);
             this.reloadedFromOwnerStore = true;
+            await this.legacyKeyGuard?.noteLegacyImported(legacy.etag);
             // Flush the adopted history over the empty file in the system of
             // record so the next cold boot imports it directly.
             this.markDirty();
@@ -2255,6 +2297,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         }
       }
       await this.reconcileDirtyOnBoot(liveDb, userDid);
+      await this.settleLegacyKeyRecord(liveDb);
       {
         // One line per boot so an operator can tell what a user's object
         // actually holds without a debug route: which store, how big, how
@@ -2381,6 +2424,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         runAttempt: (live, resumed) => this.runAttempt(live, resumed),
         checkpointIdOf: (sessionId) => this.checkpointIdOf(sessionId),
         onRunEnded: (record, outcome) => this.onRunEnded(record, outcome),
+        // A turn's billing delegation lives as long as its run.
+        requestAtClose: requestWithoutBillingDelegation,
         beforeCreate: () => this.markRunsMaybeActive(),
       });
 
@@ -2741,10 +2786,82 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         // before boot, replaced at once by `setDelegation` / `clearDelegation`.
         delegation: () => this.delegations.get(userDid)?.raw,
       });
+      this.legacyKeyGuard = new LegacyKeyMissingGuard({
+        storage: this.ctx.storage,
+        check: () => matrixStore.checkSnapshotKey(),
+        storageKey,
+        identity: {
+          // The configured network, not the VFS URL fallback above: the
+          // record and its alerts name no network rather than a guessed one.
+          network: env.NETWORK ?? null,
+          oracleDid: env.ORACLE_DID,
+          oracleName: this.core.identity.name,
+          userDid,
+          runtimeVersion: RUNTIME_VERSION,
+        },
+      });
       return new MigratingOwnerStore({
         primary: vfsStore,
         legacy: matrixStore,
+        keyMissing: this.legacyKeyGuard,
+        checkLegacyKey: () => matrixStore.checkSnapshotKey(),
       });
+    }
+
+    /**
+     * After a boot: if this user's legacy copy was found undecryptable for
+     * good (`LegacyKeyMissingGuard`), copy the recovery record into their
+     * database — it travels to their file storage with the next save — and
+     * send the Slack alert the record still owes. Neither can fail the boot:
+     * the record in Durable Object storage is the source of truth, and both
+     * are tried again on every boot until done.
+     */
+    private async settleLegacyKeyRecord(
+      liveDb: DoSqliteDatabase,
+    ): Promise<void> {
+      const guard = this.legacyKeyGuard;
+      if (!guard) return;
+      try {
+        const record = await guard.record();
+        if (!record) return;
+        if (!record.mirroredAt) {
+          await new SqliteUserKv(liveDb).set(
+            LEGACY_HISTORY_KV.namespace,
+            LEGACY_HISTORY_KV.key,
+            {
+              decision: record.decision,
+              network: record.network,
+              oracleDid: record.oracleDid,
+              current: record.current,
+              earlier: record.earlier,
+              importedAt: record.imported?.at ?? null,
+            },
+          );
+          await guard.markMirrored();
+        }
+        const owed =
+          !record.alert.deliveredAt ||
+          (record.imported !== null && !record.imported.alert.deliveredAt);
+        if (!owed) return;
+        const webhook = this.env.SLACK_ALERT_WEBHOOK_URL;
+        if (!webhook) {
+          console.error(
+            `[user-do] legacy history alert for ${record.userDid} NOT sent: SLACK_ALERT_WEBHOOK_URL is not set (the next boot tries again)`,
+          );
+          return;
+        }
+        void guard
+          .deliverAlerts((text) => postSlackAlert(webhook, text))
+          .catch((err: unknown) => {
+            console.error(
+              `[user-do] legacy history alert failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+      } catch (err) {
+        console.error(
+          `[user-do] legacy history record could not be settled (the next boot tries again): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
 
     /**
@@ -2883,6 +3000,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         ]);
         this.markDirty();
         this.pendingLegacyMigration = { bytes };
+        await this.legacyKeyGuard?.noteLegacyImported(copy.etag);
         return bytes;
       }
       await this.ctx.storage.put(META_LAST_CHECKSUM, await db.checksum());
@@ -3691,10 +3809,12 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         await this.interactionStore(identity, sessionId, {
           recordAccess: false,
         });
-        const task = await this.taskScheduler?.surface.get(taskId);
+        const task = this.taskScheduler
+          ? await readTaskCard(this.taskScheduler.surface, taskId)
+          : null;
         if (!task)
           throw new ActionInteractionError(404, 'not_found', 'Task not found');
-        return JSON.stringify({ task: taskCardSummary(task) });
+        return JSON.stringify({ task });
       });
     }
 
@@ -3987,6 +4107,115 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         if (refusal) return channelErrorOutcome(refusal);
         throw error;
       }
+    }
+
+    /**
+     * One page of a web binding's conversations (`POST /channels/history`),
+     * read from this object's SQLite only: the binding's own sessions, their
+     * messages and the Reply Plans of runs still kept. The shell verified
+     * the history grant and checked the binding with the Auth Hub. Answers
+     * the page as JSON text (a plain copy across RPC).
+     */
+    async channelHistory(
+      identity: TurnIdentity,
+      input: ChannelHistoryInput,
+    ): Promise<ChannelHistoryOutcome> {
+      try {
+        if (
+          identity.channel?.bindingId !== input.bindingId ||
+          identity.channel.bindingRevision !== input.bindingRevision ||
+          identity.channel.provider !== input.provider
+        )
+          throw new ChannelError(
+            403,
+            'Channel identity does not match this request',
+            'identity_mismatch',
+          );
+        await this.readyChannel(identity);
+        const turns = this.channelTurns!;
+        const page = await readChannelHistory(input, {
+          rows: this.saver!,
+          ownedSessions: () => turns.ownedSessions(input),
+          replies: (sessionId, messageIds) =>
+            turns.historyReplies(input.bindingId, sessionId, messageIds),
+          runs: (sessionId, requestIds) =>
+            turns.historyRuns(input.bindingId, sessionId, requestIds),
+        });
+        return {
+          ok: true,
+          json: JSON.stringify(page),
+          items: page.items.length,
+          plans: page.items.filter((item) => 'plan' in item && item.plan)
+            .length,
+        };
+      } catch (error) {
+        const refusal =
+          error instanceof ChannelError ? error : classifyChannelFailure(error);
+        if (refusal)
+          return {
+            ok: false,
+            status: refusal.status,
+            code: refusal.code,
+            message: refusal.message,
+          };
+        throw error;
+      }
+    }
+
+    /**
+     * One file the person sent, or one document the oracle made, in a web
+     * binding's history (`POST /channels/media`, `channels/media.ts`): the
+     * shell verified the grant and checked the binding with the Auth Hub.
+     * One read per object at a time: a second is `429 busy` at once, before
+     * any boot or SQL. The slot is held until the read has ended (for a
+     * file, the body's last byte, a failure, the deadline or a cancel).
+     */
+    async channelMedia(
+      identity: TurnIdentity,
+      input: ChannelMediaInput,
+    ): Promise<ChannelMediaOutcome> {
+      return serveChannelMedia(input.query, {
+        slot: this.mediaReads,
+        prepare: async () => {
+          if (
+            identity.channel?.bindingId !== input.bindingId ||
+            identity.channel.bindingRevision !== input.bindingRevision ||
+            identity.channel.provider !== input.provider
+          )
+            throw new ChannelError(
+              403,
+              'Channel identity does not match this request',
+              'identity_mismatch',
+            );
+          try {
+            await this.readyChannel(identity);
+          } catch (error) {
+            throw (
+              (error instanceof ChannelError
+                ? error
+                : classifyChannelFailure(error)) ?? error
+            );
+          }
+          const turns = this.channelTurns!;
+          const links = this.channelAttachmentLinks!;
+          const sessions = this.sessions!;
+          return {
+            ownsSession: (sessionId) =>
+              turns.bindingOwnsSession(input, sessionId),
+            fileRoomCopy: (sessionId, ref) =>
+              links.roomCopy(sessionId, ref, input.bindingId),
+            sessionRoom: async (sessionId) =>
+              (await sessions.getSession(sessionId))?.roomId ?? undefined,
+            // Only for a room copy recorded before its media info was kept:
+            // the one call on the shared gateway object, the event's JSON.
+            eventMediaInfo: (roomId, eventId, timeoutMs) =>
+              this.gateway.eventMediaInfo(roomId, eventId, { timeoutMs }),
+            openMedia: (mxc, signal) => this.openMatrixMedia(mxc, signal),
+            decryptor: (file) => createAttachmentDecryptor(file),
+            artifact: async (artifactId) => this.artifacts?.get(artifactId),
+          };
+        },
+      });
     }
 
     /**
@@ -6542,6 +6771,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         await postSlackAlert(
           webhook,
           storageAlertText({
+            network: this.env.NETWORK,
             oracleName: this.core.identity.name,
             oracleDid: this.env.ORACLE_DID,
             userDid,
@@ -7184,6 +7414,22 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         );
       }
       const body = parsed.body;
+      // This turn's billing delegation, validated by the shell. It rides on
+      // the turn request only: `ready` below stores `identity`'s delegation,
+      // never this one.
+      const billing = forwardedBillingDelegation(
+        request.headers.get(TURN_BILLING_DELEGATION_HEADER),
+        identity.userDid,
+      );
+      if (!billing.ok)
+        return Response.json(
+          {
+            statusCode: 400,
+            code: BILLING_DELEGATION_INVALID,
+            message: 'Invalid billing delegation',
+          },
+          { status: 400 },
+        );
       try {
         await this.ready(identity);
       } catch (err) {
@@ -7218,6 +7464,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         model: body.model,
         metadata: body.metadata ? JSON.stringify(body.metadata) : undefined,
         ...(attachments.length > 0 ? { attachments } : {}),
+        ...(billing.json ? { billingDelegation: billing.json } : {}),
       };
       // The plugins' pre-turn gate: a refusal is the HTTP answer, before the
       // message is mirrored, a run recorded or anything streamed. A
@@ -7521,6 +7768,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                   did: req.identity.userDid,
                   matrixUserId: req.identity.matrixUserId ?? '',
                   ucanDelegation: { raw: req.identity.ucanDelegation ?? '' },
+                  ...billingUserFields(req.billingDelegation),
                   timezone: req.identity.timezone,
                   currentTime: new Date().toISOString(),
                 },
@@ -7942,6 +8190,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         };
         model?: string;
         hasAttachments: boolean;
+        /** The turn's own billing delegation (Portal turns that sent one). */
+        billingDelegation?: BillingDelegation;
       },
       signal?: AbortSignal,
     ): Promise<TurnGateVerdict> {
@@ -7972,7 +8222,14 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         gated,
         {
           trigger: scope.trigger,
-          user: { did: userDid, matrixUserId, ucanDelegation },
+          user: {
+            did: userDid,
+            matrixUserId,
+            ucanDelegation,
+            ...(scope.billingDelegation
+              ? { billingDelegation: scope.billingDelegation }
+              : {}),
+          },
           session: {
             client: scope.client,
             requestId: scope.requestId,
@@ -8016,6 +8273,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         hasAttachments: Boolean(
           req.attachments?.length || req.channel?.attachments?.length,
         ),
+        ...billingUserFields(req.billingDelegation),
       };
     }
 
@@ -8038,6 +8296,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               did: req.identity.userDid,
               matrixUserId: req.identity.matrixUserId ?? '',
               ucanDelegation: await this.turnDelegation(req.identity),
+              ...billingUserFields(req.billingDelegation),
               timezone: req.identity.timezone,
               currentTime: new Date().toISOString(),
             },
@@ -8459,6 +8718,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               ...(req.channel.replyTo
                 ? { 'org.ixo.qi.reply': req.channel.replyTo }
                 : {}),
+              [CHANNEL_REQUEST_ID_KWARG]: req.requestId,
             }
           : {}),
         ...(req.client === 'matrix'
@@ -9491,16 +9751,53 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       // switch or per-DID allowlist — see `resolveLangsmithTracing`).
       // A supplied-context turn is never traced: its source and output stay
       // off third-party services whatever the tracing switches say.
+      const langsmithEnv = langsmithEnvFromWorkerEnv(this.env);
       const tracing: LangsmithTracingDecision = suppliedContextOnly
         ? { metadata: {} }
         : resolveLangsmithTracing({
             userDid: req.identity.userDid,
             client: req.client,
-            env: langsmithEnvFromWorkerEnv(this.env),
+            env: langsmithEnv,
             // This object's own tracing client: one shared across the
             // isolate's objects uploads with another object's I/O.
             owner: this,
           });
+      // IXO Traces: on when the Worker has a traces key and an endpoint or
+      // binding (`tracesConfigFromEnv`), for the users LangSmith's rule
+      // selects unless `TRACES_TRACED_DIDS` says otherwise
+      // (`turnTracesUsersFromEnv`). It sends the turn once, after the reply
+      // (`finish` in the turn's cleanups), and never a supplied-context
+      // turn. A user it does not trace gets no tracer at all: no marker, no
+      // payload, no request.
+      const tracesConfig = suppliedContextOnly
+        ? undefined
+        : tracesConfigFromEnv(this.env, console);
+      const turnTracer =
+        tracesConfig &&
+        isTracedUser(
+          turnTracesUsersFromEnv(this.env, langsmithEnv, console),
+          req.identity.userDid,
+        )
+          ? new TurnTracer({
+              config: tracesConfig,
+              waitUntil: (work) => this.ctx.waitUntil(work),
+              logger: console,
+              owner: this,
+              threadId: req.sessionId,
+              userId: req.identity.userDid,
+              userText: body.message,
+              oracleDid: this.env.ORACLE_DID,
+              // The env schema's default.
+              network: this.env.NETWORK ?? 'mainnet',
+              channel: req.channel?.provider ?? req.client,
+              requestId: req.requestId,
+              signal: abortController.signal,
+              // The calls it did not see as runs (the router's Decision,
+              // attachment extraction, middleware hooks' models) count too.
+              modelCalls: () => modelCalls.snapshot(),
+            })
+          : undefined;
+      if (turnTracer) turnDisposables.add(() => turnTracer.finish());
       // Capability router: from what is left to load this turn (the build
       // works that out from the turn's tools), the plugins this message needs.
       // `on` is awaited in the build, ahead of the first model call, and the
@@ -9715,7 +10012,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         // Buttons, lists, link buttons and cards: only on a turn whose
         // gateway said what it can show (`render`).
         ...(delivery.kind === 'chat' && delivery.render
-          ? buildRichMessageTools(delivery.render)
+          ? buildRichMessageTools(delivery.render, delivery.surface)
           : []),
       ];
 
@@ -9866,6 +10163,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               (await this.resolveMatrixUserId(req.identity.userDid)) ??
               '',
             ucanDelegation,
+            ...billingUserFields(req.billingDelegation),
             timezone: req.identity.timezone,
             currentTime: turnAt.toISOString(),
           },
@@ -9895,6 +10193,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                 }
               : {}),
             roomId: sessionRoomId,
+            // The app's own panel speaks HTTP: a room or channel message
+            // carries no client metadata.
+            ...(req.client === 'portal' && meta.hostApp
+              ? { hostApp: meta.hostApp }
+              : {}),
           },
           model: effectiveModel,
         },
@@ -9966,7 +10269,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       const tapped = choiceNote
         ? withTurnTimeNote(noticed, choiceNote)
         : noticed;
-      const replyNote = channelReplyNote(req.channel?.replyContext);
+      const replyNote = channelReplyNote(
+        req.channel?.replyContext,
+        channelSurfaceLabel(req.channel?.provider),
+      );
       const referenced = replyNote
         ? withTurnTimeNote(tapped, replyNote)
         : tapped;
@@ -9984,6 +10290,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           ...(req.channel?.providerSentAt !== undefined
             ? { [CHANNEL_PROVIDER_SENT_AT_KWARG]: req.channel.providerSentAt }
             : {}),
+          ...(req.channel ? { [CHANNEL_REQUEST_ID_KWARG]: req.requestId } : {}),
           ...(noticeNote
             ? { [CHANNEL_DELIVERY_NOTICE_KWARG]: noticeNote }
             : {}),
@@ -10032,7 +10339,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         signal: abortController.signal,
         recursionLimit: turnRecursionLimit(this.env),
         metadata: tracing.metadata,
-        callbacks: [meteredLlm.callback, ...(tracing.callbacks ?? [])],
+        callbacks: [
+          meteredLlm.callback,
+          ...(tracing.callbacks ?? []),
+          ...(turnTracer ? [turnTracer] : []),
+        ],
       };
       return {
         agent,
@@ -10286,7 +10597,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
      * - one event per file on the session's mirror chain, queued in message
      *   order right after the person's text (`afterChannelText`) at
      *   background priority, each within `CHANNEL_MEDIA_SEND_TIMEOUT_MS`;
-     *   their event ids then go to the link store (`setEventIds`), whose room
+     *   their event ids (with each event's media info) then go to the link
+     *   store (`setEventIds`), whose room
      *   copies serve the files once their links expire.
      *
      * A resumed attempt posts nothing: its first attempt did, or lost the
@@ -10394,6 +10706,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           );
         // Queued synchronously, one after the other: the chain keeps the
         // message order whichever upload ends first.
+        // What a later `/channels/media` read needs of each posted event
+        // (its mxc, `EncryptedFile` fields, type, name, size), kept with
+        // the link row so that read never asks the shared gateway object.
+        const postedMedia = new Map<string, EventMediaInfo>();
         const sent = await Promise.all(
           files.map(async (file): Promise<[string, string] | null> => {
             const bound = boundedSignal(
@@ -10411,6 +10727,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                   // A failed upload is logged by `startChannelFileUploads`.
                   const media = await upload?.uploaded.catch(() => null);
                   if (!media) return null;
+                  postedMedia.set(file.ref, roomCopyMediaInfo(media));
                   return {
                     roomId,
                     threadId: req.sessionId,
@@ -10441,7 +10758,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         const eventIds = new Map(
           sent.filter((entry): entry is [string, string] => entry !== null),
         );
-        await this.channelAttachmentLinks?.setEventIds(req.sessionId, eventIds);
+        await this.channelAttachmentLinks?.setEventIds(
+          req.sessionId,
+          eventIds,
+          postedMedia,
+        );
       });
       this.ctx.waitUntil(
         posted.catch((error: unknown) => {

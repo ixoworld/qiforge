@@ -18,9 +18,8 @@ import {
 } from './realtime-endpoint';
 
 export const TEST_GOOD_TOKEN = 'good-token';
-/** Authenticates like `TEST_GOOD_TOKEN`, after `TEST_SLOW_AUTH_MS` (a Blocksync round trip). */
-export const TEST_SLOW_TOKEN = 'slow-token';
-export const TEST_SLOW_AUTH_MS = 200;
+/** Holds this handshake open until the test releases authentication. */
+export const TEST_HELD_TOKEN = 'held-token';
 /** A CONNECT carrying only this delegation authenticates as the bare-delegation fallback does. */
 export const TEST_BARE_DELEGATION = 'bare-delegation';
 /** As long as a real `did:ixo:ixo1…` (51 characters): the attachment budget test depends on it. */
@@ -72,6 +71,10 @@ export class RealtimeTestDO extends DurableObject {
   private readonly dispatchReports: string[] = [];
 
   private authentications = 0;
+  private releaseAuthentication!: () => void;
+  private readonly heldAuthentication = new Promise<void>((resolve) => {
+    this.releaseAuthentication = resolve;
+  });
 
   /** The endpoint's park deadline (`configure`); the runtime default when unset. */
   private parkTimeoutMs: number | undefined;
@@ -90,8 +93,8 @@ export class RealtimeTestDO extends DurableObject {
       },
       authenticate: async (auth): Promise<AuthOutcome> => {
         this.authentications += 1;
-        if (auth.invocation === TEST_SLOW_TOKEN) {
-          await new Promise((r) => setTimeout(r, TEST_SLOW_AUTH_MS));
+        if (auth.invocation === TEST_HELD_TOKEN) {
+          await this.heldAuthentication;
           return {
             ok: true,
             auth: { userDid: TEST_USER_DID, via: 'invocation' },
@@ -311,6 +314,10 @@ export class RealtimeTestDO extends DurableObject {
   /** The alarm requests the endpoint made (next heartbeat deadlines). */
   async alarmRequests(): Promise<number[]> {
     return [...this.requestedAlarms];
+  }
+
+  async finishHeldAuthentication(): Promise<void> {
+    this.releaseAuthentication();
   }
 
   /** How many times the endpoint asked the authenticator to validate a CONNECT. */

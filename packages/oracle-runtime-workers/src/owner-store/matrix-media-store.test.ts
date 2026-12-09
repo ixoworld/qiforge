@@ -75,6 +75,7 @@ function fakeGateway(found: SnapshotStream | null): {
     [];
   const gateway: SnapshotGateway = {
     downloadUserSnapshotStream: async () => found,
+    checkUserSnapshotKey: async () => ({ status: 'no-snapshot' }),
     uploadUserSnapshotStream: async (
       _userDid,
       _storageKey,
@@ -207,5 +208,34 @@ describe('MatrixMediaOwnerStore.save — streamed', () => {
       }),
     ).rejects.toThrow(/is not a SQLite file/);
     expect(uploads).toHaveLength(0);
+  });
+});
+
+describe('MatrixMediaOwnerStore.checkSnapshotKey', () => {
+  it("passes the gateway's answer through, asked for this user and storage key", async () => {
+    const { gateway } = fakeGateway(null);
+    const asked: string[] = [];
+    gateway.checkUserSnapshotKey = async (userDid, storageKey) => {
+      asked.push(`${userDid}/${storageKey}`);
+      return { status: 'decryptable', roomId: '!room:ixo.test', eventId: '$e' };
+    };
+    expect(await storeOver(gateway).checkSnapshotKey()).toEqual({
+      status: 'decryptable',
+      roomId: '!room:ixo.test',
+      eventId: '$e',
+    });
+    expect(asked).toEqual(['did:ixo:user/user_oracle']);
+  });
+
+  it('reads a gateway that fails to answer as not confirmed, never as "the key is gone"', async () => {
+    const { gateway } = fakeGateway(null);
+    gateway.checkUserSnapshotKey = async () => {
+      throw new Error('The RPC receiver does not implement the method');
+    };
+    expect(await storeOver(gateway).checkSnapshotKey()).toEqual({
+      status: 'not-confirmed',
+      reason: 'gateway-unavailable',
+      detail: 'The RPC receiver does not implement the method',
+    });
   });
 });

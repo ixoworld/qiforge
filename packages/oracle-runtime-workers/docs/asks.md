@@ -19,10 +19,12 @@ entry on asks' side ([Turning it on](#turning-it-on)).
   be bound is left out and logged, so it never fails the turn: `propertyNames`
   is stripped first, and LangChain's `toJsonSchema` makes the final check.
 - `asks_connect`, `asks_status` and `asks_disconnect` for the sign-in.
-- `asks_skill`: the asks skills, read live from `ixoworld/ixo-plugins`
-  (`plugins/asks/skills` on mainnet, `plugins/asks-testnet/skills` on testnet
-  and devnet). They are cached for an hour and fall back to a bundled copy. At
-  most 30 skills are read, each cut at 16,000 characters.
+- `asks_skill`: the asks skills and their supporting files (`path`), from the
+  reviewed release bundled in `skills.bundled.json` (`asks` on mainnet,
+  `asks-testnet` on testnet and devnet). A read never waits on the network.
+  In the background, the bundle is compared once with what the hosted
+  connector serves, and a difference is logged
+  ([external MCP skills](external-mcp-skills.md#asks-and-ixo-capsules)).
 - A skill pick: once the plugin is loaded for a thread, a bounded Decision
   (`asks.pick-skill`, 2 s timeout) chooses the skill the message needs and
   puts it into the prompt before the first model call. Any error, a timeout
@@ -32,6 +34,31 @@ entry on asks' side ([Turning it on](#turning-it-on)).
   (photos, PDFs) with a `submit_work` draft.
 
 The manifest is `on-demand`, with a `brief` for the capability catalogue.
+
+## Inside asks.world
+
+A chat panel that runs inside asks.world sends `metadata.hostApp: "asks"` with
+each message, and plugins read it as `ctx.session.hostApp` for that message
+only: the same conversation may go on in the Portal or in WhatsApp, where a
+link is right. A room or channel message has none.
+
+The panel reads the links from these tools' answers (never from the reply,
+where a model can mistype one), opens each as a button of its own over the
+page, signs with the sign-in the person has there, and writes "Connected." or
+"Done." for them. So inside asks.world:
+
+- `asks_connect` still answers with its start link, for the panel, and tells
+  the model to say in one sentence what it needs Asks for: no link, no Google,
+  no sign-in.
+- an answer of a tool that acts, with a `/pay/ad_…` or `/do/ad_…` link on the
+  connector's own site, gets one line (`OPENS_IN_ASKS`): the app opens it, say
+  what it is, check it with `link_status` after "Done.". A report's link
+  (`/report/ad_…`) opens a form, so it stays a link; what a read shows of the
+  board is left as it came.
+- the sign-in-ended answer, `asks_status` and the skills' note say the same.
+
+The client says which app it is, so `hostApp` only changes the words. What a
+tool may do, and whose asks account it acts for, do not depend on it.
 
 ## Safety behaviour
 

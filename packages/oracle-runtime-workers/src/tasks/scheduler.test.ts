@@ -211,6 +211,24 @@ describe('scheduled runs on the alarm', () => {
     expect(runs[0]?.ok).toBe(true);
   });
 
+  it('a task run carries no billing delegation: it bills the person, even when the task was made in a team turn', async () => {
+    // A task stores no turn context: whichever turn created it (a team turn
+    // included), its runs are the person's own (docs/usage-metering.md).
+    const s = stub('task-run-personal-billing');
+    await s.init();
+    const at = inOneMinute();
+    await s.create({
+      title: 'Team Follow-up',
+      intent: 'Follow up on the team plan.',
+      schedule: { kind: 'once', at },
+    });
+    await s.tick(Date.parse(at) + 1);
+    const turns = await s.turnRequests();
+    expect(turns).toHaveLength(1);
+    expect(turns[0]).not.toHaveProperty('billingDelegation');
+    expect(turns[0]!.identity).not.toHaveProperty('billingDelegation');
+  });
+
   it('a once task completes after firing', async () => {
     const s = stub('once-completes');
     await s.init();

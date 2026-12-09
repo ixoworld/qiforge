@@ -31,9 +31,15 @@ import { MatrixGatewayDO } from './matrix/gateway-do';
 import {
   createShell,
   gateway,
+  ipOverLimit,
   type ListModelsOptions,
   type PluginRoute,
 } from './shell/app';
+import type {
+  PublicMcpHandler,
+  PublicMcpPublisher,
+  TaskCardMcpHandler,
+} from './mcp/types';
 import type { RouteExclusion } from './shell/auth';
 import { artifactSweepIntervalMs } from './artifacts/config';
 import { sweepExpiredArtifacts } from './artifacts/sweep';
@@ -169,6 +175,26 @@ export {
   type ResolveLangsmithTracingArgs,
 } from './core/llm';
 
+// --- IXO Traces (turn tracer) ----------------------------------------------
+export {
+  RUNTIME_VERSION,
+  TurnTracer,
+  traceSendStats,
+  tracesConfigFromEnv,
+  turnTracesUsersFromEnv,
+  type IngestTurn,
+  type IngestTurnStart,
+  type TracesConfig,
+  type TurnTracerOptions,
+} from './traces';
+// Which users LangSmith and IXO Traces trace: one shared rule.
+export {
+  isTracedUser,
+  langsmithTracedUsers,
+  turnTracesUsers,
+  type TracedUsers,
+} from './core/traced-users';
+
 // --- task adapters -----------------------------------------------------------
 export {
   agentWakeFromTaskRecord,
@@ -272,6 +298,14 @@ export interface CreateOracleWorkerOptions {
    * env-selected provider is the default unless this names another.
    */
   decisionProviderPolicy?: RuntimeCoreOptions['decisionProviderPolicy'];
+  /**
+   * A publisher from the optional /mcp package entry point. Serves exactly
+   * /mcp, limited per client IP by `RATE_LIMIT`. A bad selection throws here
+   * (module load) or when the env's core is built.
+   */
+  publicMcp?: PublicMcpPublisher;
+  /** Signed owner-only task reader, mounted under the native action-interaction gate. */
+  taskCardMcp?: TaskCardMcpHandler;
   /** Extra host routes mounted on the shell. */
   routes?: PluginRoute[];
   /** Host routes exempt from UCAN auth. */
@@ -323,11 +357,17 @@ export function createOracleWorker(
   // One core per isolate per env object. Isolates are reused across requests
   // (cheap), evicted under pressure (rebuilt on demand) — same lifetime the
   // Node runtime's boot caches had, minus the process.
-  const cores = new WeakMap<object, RuntimeCore>();
-  const coreFor = (env: OracleWorkerEnv): RuntimeCore => {
-    let core = cores.get(env);
-    if (!core) {
-      core = createRuntimeCore({
+  // The public /mcp selection is checked against the plugins at module load,
+  // so a bad one fails the deploy; what needs the env waits for its core.
+  opts.publicMcp?.check(opts.plugins ?? [], opts.manifestOverrides);
+  const cores = new WeakMap<
+    object,
+    { core: RuntimeCore; publicMcp?: PublicMcpHandler }
+  >();
+  const bootFor = (env: OracleWorkerEnv) => {
+    let boot = cores.get(env);
+    if (!boot) {
+      const core = createRuntimeCore({
         config: opts.config,
         plugins: opts.plugins ?? [],
         features: opts.features,
@@ -338,10 +378,16 @@ export function createOracleWorker(
         decisionProviderPolicy: opts.decisionProviderPolicy,
         logger: console,
       });
-      cores.set(env, core);
+      // Built with the core: a selected tool its plugin does not offer fails
+      // the boot like any other core error, not each /mcp request alone.
+      boot = opts.publicMcp
+        ? { core, publicMcp: opts.publicMcp.publish(core) }
+        : { core };
+      cores.set(env, boot);
     }
-    return core;
+    return boot;
   };
+  const coreFor = (env: OracleWorkerEnv): RuntimeCore => bootFor(env).core;
 
   const apps = new WeakMap<object, ReturnType<typeof createShell>>();
   const appFor = (env: OracleWorkerEnv) => {
@@ -350,7 +396,14 @@ export function createOracleWorker(
       const core = coreFor(env);
       // Validated with the core: half-configured feedback fails the boot.
       const feedback = feedbackConfigFromEnv(env);
+      // Not fatal (the rest of the oracle works), but every task-card MCP
+      // request would quietly get the action-interactions gate's 404.
+      if (opts.taskCardMcp && env.ACTION_INTERACTIONS_ENABLED !== 'true')
+        console.warn(
+          '[shell] taskCardMcp is set but ACTION_INTERACTIONS_ENABLED is not "true": POST /action-interactions/mcp answers 404 until it is enabled',
+        );
       app = createShell({
+        taskCardMcp: opts.taskCardMcp,
         routes: [...core.pluginRoutes, ...(opts.routes ?? [])],
         authExcludedRoutes: [
           ...core.authExcludedRoutes,
@@ -382,6 +435,23 @@ export function createOracleWorker(
     MatrixGatewayDO,
     core: coreFor,
     fetch: async (request, env, ctx) => {
+      const publicMcp =
+        opts.publicMcp && new URL(request.url).pathname === '/mcp'
+          ? bootFor(env).publicMcp
+          : undefined;
+      if (publicMcp) {
+        // Anonymous, so limited per client IP like the shell's other public
+        // routes (`<ORACLE_DID>|mcp|<ip>` in `RATE_LIMIT`).
+        if (
+          await ipOverLimit(
+            env,
+            'mcp',
+            request.headers.get('cf-connecting-ip') ?? undefined,
+          )
+        )
+          return new Response('Too many requests', { status: 429 });
+        return publicMcp(request);
+      }
       // Make sure the Matrix bot is running; the call is idempotent and cheap
       // once started. Done in the background so it never delays a request.
       ctx.waitUntil(

@@ -187,6 +187,11 @@ async function fetchDidWebKeys(
         name: 'DIDKeyResolutionError',
         did,
         message: `Failed to fetch DID document from ${fetchUrl}: HTTP ${response.status}`,
+        // A server error or a rate limit may pass; any other status (404,
+        // 410, 403, …) is the host's answer about this DID.
+        ...(response.status >= 500 || response.status === 429
+          ? { unavailable: true }
+          : {}),
       },
     };
   }

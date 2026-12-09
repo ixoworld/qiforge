@@ -39,7 +39,7 @@ MATRIX_ORACLE_ADMIN_PASSWORD=
 
 # --- llm --------------------------------------------------------------------
 OPEN_ROUTER_API_KEY=
-# DEFAULT_MODEL=openai/gpt-5.6-luna
+# DEFAULT_MODEL=openai/gpt-6-luna
 # LangGraph steps a single turn may take before GraphRecursionError (default
 # 600, three times the Node runtime's 200; a tool-call round trip costs ~6
 # steps with the bundled middlewares, so 600 is roughly 100 chained tool calls)
@@ -63,3 +63,30 @@ OPEN_ROUTER_API_KEY=
 # turn may make — a write (default 1) and a read or repeatable UI step (5).
 # TURN_MAX_IDENTICAL_WRITES=1
 # TURN_MAX_IDENTICAL_READS=5
+
+# --- tracing (optional, off by default) --------------------------------------
+# Trace turns to LangSmith, to IXO Traces, or to both at once (each turn is
+# then sent to both). Setup, cost and checks:
+# packages/oracle-runtime-workers/docs/tracing.md
+#
+# LangSmith: the key turns it on; TRACING=true traces every turn, or list the
+# DIDs to trace in LANGSMITH_TRACED_DIDS (`*` = everyone). EU accounts set
+# LANGSMITH_ENDPOINT=https://eu.api.smith.langchain.com.
+# LANGSMITH_API_KEY=lsv2_...
+# LANGSMITH_TRACING=true
+# LANGSMITH_PROJECT=my-oracle-devnet
+# LANGSMITH_TRACED_DIDS=did:ixo:ixo1...,did:ixo:ixo1...
+# LANGSMITH_ENDPOINT=https://eu.api.smith.langchain.com
+#
+# IXO Traces (runtime 0.63.0 or later recommended): one finished turn per
+# request, sent after the reply. On exactly when the write key and a
+# destination are set. On IXO's Cloudflare account prefer the `TRACES`
+# service binding (see wrangler.jsonc) over the endpoint; with both, the
+# binding is used. For your own instance, use its URL or Worker name.
+# It traces the same users as LangSmith (LANGSMITH_TRACING=true = everyone,
+# else the LANGSMITH_TRACED_DIDS list; neither set = everyone), unless
+# TRACES_TRACED_DIDS is set: `*` = everyone, or a comma-separated DID list
+# (runtime 0.64.0 or later).
+# TRACES_API_KEY=ixt_w_...
+# TRACES_ENDPOINT=https://traces.ixo.earth
+# TRACES_TRACED_DIDS=*

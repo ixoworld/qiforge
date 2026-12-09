@@ -1,5 +1,13 @@
 # @ixo/common
 
+## 1.8.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/ixo-transaction@0.3.0
+  - @ixo/oracles-chain-client@2.1.6
+
 ## 1.8.3
 
 ### Patch Changes

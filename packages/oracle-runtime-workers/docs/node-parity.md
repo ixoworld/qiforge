@@ -101,6 +101,9 @@ runtime since then exist only here; they are listed under
   agent's state declares none of them, so the checkpoint never holds one and
   a turn that omits a field has none. The same holds for the browser tools
   and AG-UI actions a request declares.
+- **Request metadata → the session**: `metadata.hostApp` (`asks`) names the app
+  whose chat panel sent the message. It is not state: plugins read it as
+  `ctx.session.hostApp` for that message only. Workers only.
 - **Auth**: UCAN invocation (`Authorization: Bearer` + `X-Auth-Type: ucan`);
   DID keys resolved through Blocksync. **A bare `x-ucan-delegation` does not
   authenticate** (Node accepts it as a fallback): a delegation travels on as
@@ -124,6 +127,10 @@ runtime since then exist only here; they are listed under
   `POST /delegation` also validates what it stores (this oracle's audience,
   issued by the caller, else 403) and stores the token's own expiry, never
   an `expiration` sent in the body.
+  `x-ucan-billing-delegation` on `POST /messages/:sessionId` (a per-turn
+  payer, `ctx.user.billingDelegation`; invalid = `400
+billing_delegation_invalid`) is Workers only; Node ignores the header
+  ([operations](operations.md#routes)).
 - **`GET /models`**: Node's `ModelListing` shape, priced from live OpenRouter
   list prices (cached an hour, catalog baselines on failure) times
   `MODEL_PRICE_MARKUP`. A host override, `createOracleWorker({ listModels })`,
@@ -480,6 +487,8 @@ the deprecated Node runtime:
   `LLM_BYO_STREAM_IDLE_TIMEOUT_MS`, `LLM_STREAM_RETRIES`) and the `[llm]`
   call trace; Node relied on the SDK's headers-only timeout and the turn
   deadline — [configuration](configuration.md#model-call-liveness).
+- **IXO Traces** (the turn tracer, `TRACES_API_KEY` with a `TRACES` binding
+  or `TRACES_ENDPOINT`); Node has LangSmith only — [tracing](tracing.md).
 
 The portable-work and AgentWake adapters exist on both runtimes, over each
 runtime's own task shape (`portableWorkFromTaskRecord` /

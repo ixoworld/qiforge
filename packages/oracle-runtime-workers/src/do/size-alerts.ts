@@ -30,7 +30,18 @@ export function crossedGbThreshold(
   return floorGb;
 }
 
+/**
+ * What every runtime Slack alert starts with: the oracle's network in
+ * brackets (`[testnet] `), so one channel can take the alerts of every
+ * network. Empty when the oracle names no `NETWORK`: never a guess.
+ */
+export function alertNetworkPrefix(network: string | null | undefined): string {
+  return network ? `[${network}] ` : '';
+}
+
 export function storageAlertText(args: {
+  /** The oracle's `NETWORK`; the alert names none when it is unset. */
+  network: string | null | undefined;
   oracleName: string;
   oracleDid: string;
   userDid: string;
@@ -39,7 +50,7 @@ export function storageAlertText(args: {
 }): string {
   const sizeGb = (args.fileBytes / GB).toFixed(2);
   return (
-    `:warning: *Oracle user storage crossed ${args.gb} GB*\n` +
+    `${alertNetworkPrefix(args.network)}:warning: *Oracle user storage crossed ${args.gb} GB*\n` +
     `• Oracle: ${args.oracleName} (\`${args.oracleDid}\`)\n` +
     `• User: \`${args.userDid}\`\n` +
     `• Working-copy SQLite file: ${sizeGb} GB of the 10 GB Durable Object cap\n` +
@@ -49,12 +60,13 @@ export function storageAlertText(args: {
 
 /**
  * Fire the webhook. Failures are logged and swallowed — an alert must never
- * take down the flush path it rides on.
+ * take down the path it rides on. Resolves true when Slack accepted the
+ * message, so a caller that must deliver exactly once can try again later.
  */
 export async function postSlackAlert(
   webhookUrl: string,
   text: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const res = await fetch(webhookUrl, {
       method: 'POST',
@@ -68,9 +80,11 @@ export async function postSlackAlert(
           .catch(() => '')}`,
       );
     }
+    return res.ok;
   } catch (err) {
     console.warn(
       `[size-alerts] Slack webhook failed: ${err instanceof Error ? err.message : String(err)}`,
     );
+    return false;
   }
 }

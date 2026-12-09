@@ -44,9 +44,11 @@ Both scripts need:
   as soon as its invocation proves the user, before the Auth Hub call. The
   unauthenticated routes that cost work are limited per client IP
   (`cf-connecting-ip`): the artefact data route, socket.io upgrades,
-  `GET /matrix/status` and `POST /matrix/start`. Every key is
+  `GET /matrix/status`, `POST /matrix/start` and, when the oracle publishes
+  it, the anonymous `/mcp` endpoint (every request, before the origin check;
+  over the limit it answers `429`). Every key is
   `<ORACLE_DID>|<scope>|<subject>` (`rateLimitKey`, scopes `user`,
-  `artifact`, `socket`, `status`, `start`), and the
+  `artifact`, `socket`, `status`, `start`, `mcp`), and the
   binding's `namespace_id` must be unique per oracle on the account:
   bindings that share a `namespace_id` share their counters, even across
   Workers. No binding = no limiting (local harness). Pair it with a WAF
@@ -252,7 +254,7 @@ services plugin moves money too: its keys (`AGENT_CARD_JSON`,
 
 ### Channels ingress
 
-`POST /channels/turn` lets IXO Channels (WhatsApp now) submit a turn to the
+`POST /channels/turn` lets IXO Channels (WhatsApp, Telegram) submit a turn to the
 user's oracle session; the authorization model, retries and replies are in
 [channels](channels.md). Set these on the script that serves HTTP (the
 oracle script in a gateway split).
@@ -264,6 +266,18 @@ oracle script in a gateway split).
 | `AUTH_HUB`                     | one of these two | **Binding**, not a var: a Cloudflare service binding to Auth Hub (`"services": [{ "binding": "AUTH_HUB", "service": "<auth hub worker>" }]`). Used in preference to `AUTH_HUB_URL` when both are set.                                                                                              |
 | `AUTH_HUB_URL`                 | one of these two | Auth Hub's origin when there is no service binding. Must be `https`.                                                                                                                                                                                                                               |
 | `HUB_ACTIONS_ENABLED`          | no               | Set to `true` on the oracle script to enable Auth Hub action preparation (any-token bank sends included), status recovery, and the signed outcome callback route. Needs `AUTH_HUB_URL` and `AUTH_HUB_CHANNEL_SERVICE_KEY` as well (the `AUTH_HUB` binding alone is not enough). Unset is disabled. |
+
+An oracle reached on two channels lists both gateway DIDs, for example
+WhatsApp and Telegram on devnet:
+
+```jsonc
+"vars": {
+  "CHANNEL_SERVICE_DID": "did:web:channels-test.dev.ixo.earth,did:web:channels-test-telegram.dev.ixo.earth"
+}
+```
+
+The one `AUTH_HUB_CHANNEL_SERVICE_KEY` secret (the oracle account's Hub key)
+serves every channel of the oracle; there is no key per channel.
 
 Auth Hub signs its outcome callbacks (`POST /api/internal/actions/outcomes`)
 with the `#key-0` Ed25519 key of its did:web document; there is no shared
@@ -327,7 +341,8 @@ wrangler r2 bucket lifecycle add <oracle>-artifacts artefact-expiry art/ --expir
 | `CONTEXT_SUMMARIZE_FRACTION`, `CONTEXT_SUMMARIZE_MAX_TOKENS`, `CONTEXT_PRUNE_FRACTION`, `CONTEXT_PRUNE_MAX_TOKENS`, `CONTEXT_RESULT_CAP_FRACTION`, `CONTEXT_RESULT_CAP_MAX_CHARS`, `CONTEXT_REQUEST_FRACTION`, `CONTEXT_OUTPUT_RESERVE_TOKENS`, `CONTEXT_KEEP_MESSAGES`, `CONTEXT_SUMMARIZE_MESSAGES` | Fractions of the model's window at which the history is summarized (0.6, at most 200,000 tokens), old tool results are pruned from the request (0.35, at most 100,000 tokens), one tool result is capped (0.12, ×4 chars, never above the ceiling of 64,000 chars — a million-token window does not make a half-megabyte tool result useful; the rest is reachable through `read_result`), and a request is refused (0.95, minus the reply reserve of 8000 tokens, at most a quarter of the window); the recent messages the summarizer keeps verbatim (10); and an optional message-count trigger on top of the token one (unset: tokens only). The ceilings in tokens are about cost, not fit: they keep a large window from re-sending a thread that long ago stopped being worth it, below the 272,000 prompt tokens where `gpt-5.6-luna` doubles its price. The summary is written by the turn's main model (the `summarizer` role), so only the main model's window counts: the summarizer reads at most the request cap less 4000 tokens for its prompt, and summarizing starts at the smallest of the summarize fraction of the window, its ceiling, the request cap and that summary input, so the earlier summary is never dropped unread (a 1,050,000-token window summarizes at 200,000; the summary-input bound only binds below a window of about 34.3k, e.g. 32k summarizes at 18,400).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `CONTEXT_CACHE_COLD_MS`, `CONTEXT_STALE_RESULT_TURNS`, `CONTEXT_PLUGIN_IDLE_TURNS`                                                                                                                                                                                                                    | What a cold turn may change. A turn is cold when it opens this long after the thread's last activity (default 2,100,000, 35 minutes: on `gpt-5.6-luna` a prefix left idle for 20 minutes still hit and one left for 35 missed); the provider's prompt cache is gone by then, so changing the request's prefix costs nothing, while the same change on a warm thread is a full miss. On a cold turn, tool results older than the last `CONTEXT_STALE_RESULT_TURNS` finished turns (2; 0 keeps them all) leave the request as one-line stubs `read_result` reads back, capabilities none of the last `CONTEXT_PLUGIN_IDLE_TURNS` turns touched (3; 0 keeps them all) are unloaded, and a channel thread adopts the room's newer user context. See [operations](operations.md#turns-context-budgets). `CONTEXT_CACHE_COLD_MS=0` makes every turn cold.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `TOOL_RESULT_TTL_HOURS`, `TOOL_RESULT_R2_MIN_BYTES`                                                                                                                                                                                                                                                   | Saved tool results (the whole text behind a capped result): lifetime (24) and the size from which they go to the R2 tier bucket instead of the object's SQLite (1000000; 65536 … 1500000).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT`, `LANGSMITH_TRACED_DIDS`                                                                                                                                                                                          | Global (`'true'`) or per-DID allowlist tracing (`*` = everyone). Read from the Worker `env` only. LangChain's own `process.env` switches (`LANGSMITH_TRACING`, `LANGCHAIN_TRACING`, `LANGSMITH_TRACING_V2`, `LANGCHAIN_TRACING_V2`) are removed from `process.env` when the isolate loads, so setting any of them never attaches LangChain's unredacted default tracer; set only these variables. A traced run uploads no `process.env` values and no runtime block (`omitTracedRuntimeInfo`), and its error text and metadata pass the signed-link redaction.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT`, `LANGSMITH_TRACED_DIDS`                                                                                                                                                                                          | Global (`'true'`) or per-DID allowlist tracing (`*` = everyone). Read from the Worker `env` only. LangChain's own `process.env` switches (`LANGSMITH_TRACING`, `LANGCHAIN_TRACING`, `LANGSMITH_TRACING_V2`, `LANGCHAIN_TRACING_V2`) are removed from `process.env` when the isolate loads, so setting any of them never attaches LangChain's unredacted default tracer; set only these variables. A traced run uploads no `process.env` values and no runtime block (`omitTracedRuntimeInfo`), and its error text and metadata pass the signed-link redaction. Setup, cost and the choice between LangSmith and IXO Traces: [tracing](tracing.md).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `TRACES_API_KEY` (secret), `TRACES_ENDPOINT`, service binding `TRACES`, `TRACES_TRACED_DIDS`                                                                                                                                                                                                          | IXO Traces, the turn tracer: one finished turn per request, sent after the reply. On exactly when `TRACES_API_KEY` and `TRACES` or `TRACES_ENDPOINT` are set; both tracers can run. Traces the users LangSmith's rule selects (`LANGSMITH_TRACING=true` = everyone, else the `LANGSMITH_TRACED_DIDS` list; neither set = everyone) unless `TRACES_TRACED_DIDS` is set: `*` = everyone, a comma-separated DID list = only those (matched like `LANGSMITH_TRACED_DIDS`). Setup: [tracing](tracing.md); internals: [IXO Traces](#ixo-traces-turn-tracer).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `BYO_LLM_ENABLED`                                                                                                                                                                                                                                                                                     | `'true'` enables the bring-your-own-credential lane (`/byo-llm/*`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `BYO_CHATGPT_BACKEND_URL`, `BYO_CHATGPT_PROXY_AUTH_TOKEN`, `BYO_CHATGPT_CLIENT_ID`                                                                                                                                                                                                                    | ChatGPT-subscription backend proxy (required on Cloudflare, see operations), its optional gate token, OAuth client id override.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
@@ -446,7 +461,7 @@ the class.
 The bundled credentials plugin
 ([credentials](../src/plugins/credentials/README.md)): credential checks
 as a verifier at the Credentials worker and the Auth Hub's two permission
-cards, WhatsApp only. Off unless `CREDENTIALS_ENABLED=true` and
+cards, in our WhatsApp and Telegram chats only. Off unless `CREDENTIALS_ENABLED=true` and
 `AUTH_HUB_CHANNEL_SERVICE_KEY` (secret, the oracle account's Hub key) are
 set. `AUTH_HUB_URL`, `CREDENTIALS_URL`, `SELF_API_URL` and `SELF_WEB_URL`
 default per `NETWORK`; `CREDENTIALS_TRUSTED_ISSUERS` (JSON, issuers per
@@ -516,16 +531,17 @@ per isolate. A refusal for size reports the file's size and the real limit.
 
 ### Ops and misc
 
-| Variable                      | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SLACK_ALERT_WEBHOOK_URL`     | Slack incoming webhook (secret): one alert per whole-GB watermark as a user's working copy grows toward the 10 GB cap.                                                                                                                                                                                                                                                                                                                                                       |
-| `ORACLE_DEBUG_ROUTES`         | `'true'` enables the `/debug/*` operator routes; every one needs a UCAN invocation, the gateway's stop and restart included. Leave off in production.                                                                                                                                                                                                                                                                                                                        |
-| `ORACLE_OPERATOR_DIDS`        | Optional, comma-separated DIDs allowed onto the gateway-wide operator routes `/debug/matrix/*` (stop, restart, abort, rotate-device, outbox, event). When set, every other authenticated caller gets 403 there. A list with an entry that is not a DID admits nobody and logs an error. Unset: any authenticated caller may use them while `ORACLE_DEBUG_ROUTES=true` — set it on any shared deployment that enables debug routes. The per-user debug routes are unaffected. |
-| `ACTION_INTERACTIONS_ENABLED` | `'true'` enables the private Companion action-card draft routes (`/action-interactions*`) and advertises `actionInteractions` on `/health` (see [action interactions](action-interactions.md)). Off by default: the routes answer `404`, except `POST /action-interactions/claim-dispatch`, which stays on so a draft written while the flag was on still protects its claim step.                                                                                           |
-| `TOPIC_DELIVERABLES_ENABLED`  | `'true'` enables the owner-only Topic deliverable routes (`/topic-deliverables/*`, see [architecture](architecture.md#topic-deliverable-api)). Off by default: the routes and the object's RPC answer `404`. Read the known limits there before turning it on.                                                                                                                                                                                                               |
-| `LOG_LEVEL`                   | `debug` / `info` / `warn` / `error` (default `info`); also the SDK's log level in the gateway.                                                                                                                                                                                                                                                                                                                                                                               |
-| `BOOT_LINT_VERBOSE`           | `'true'` logs every plugin-manifest soft warning (`[boot] [plugin] field: …`) and every example that names a tool not registered at boot, one line each. Unset: one `[boot] manifest lint: N soft warning(s) (plugin=count, …)` line and one `[boot] manifest examples: …` line per core build (once per isolate).                                                                                                                                                           |
-| `CORS_ORIGIN`                 | Default `*`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Variable                      | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SLACK_ALERT_WEBHOOK_URL`     | Slack incoming webhook (secret): one alert per whole-GB watermark as a user's working copy grows toward the 10 GB cap, and one alert when a user is started with an empty history because the key of their old Matrix checkpoint is provably gone ([operations](operations.md#old-history-whose-key-is-missing)). Every alert starts with the oracle's `NETWORK` in brackets (`[testnet] …`; nothing when `NETWORK` is unset), so a single Slack channel can be shared by all networks. |
+| `ORACLE_DEBUG_ROUTES`         | `'true'` enables the `/debug/*` operator routes; every one needs a UCAN invocation, the gateway's stop and restart included. Leave off in production.                                                                                                                                                                                                                                                                                                                                   |
+| `ORACLE_OPERATOR_DIDS`        | Optional, comma-separated DIDs allowed onto the gateway-wide operator routes `/debug/matrix/*` (stop, restart, abort, rotate-device, outbox, event). When set, every other authenticated caller gets 403 there. A list with an entry that is not a DID admits nobody and logs an error. Unset: any authenticated caller may use them while `ORACLE_DEBUG_ROUTES=true` — set it on any shared deployment that enables debug routes. The per-user debug routes are unaffected.            |
+| `ACTION_INTERACTIONS_ENABLED` | `'true'` enables the private Companion action-card draft routes (`/action-interactions*`) and advertises `actionInteractions` on `/health` (see [action interactions](action-interactions.md)). Off by default: the routes answer `404`, except `POST /action-interactions/claim-dispatch`, which stays on so a draft written while the flag was on still protects its claim step. Also gates `taskCardMcp`.                                                                            |
+| `TOPIC_DELIVERABLES_ENABLED`  | `'true'` enables the owner-only Topic deliverable routes (`/topic-deliverables/*`, see [architecture](architecture.md#topic-deliverable-api)). Off by default: the routes and the object's RPC answer `404`. Read the known limits there before turning it on.                                                                                                                                                                                                                          |
+| `LOG_LEVEL`                   | `debug` / `info` / `warn` / `error` (default `info`); also the SDK's log level in the gateway.                                                                                                                                                                                                                                                                                                                                                                                          |
+| `BOOT_LINT_VERBOSE`           | `'true'` logs every plugin-manifest soft warning (`[boot] [plugin] field: …`) and every example that names a tool not registered at boot, one line each. Unset: one `[boot] manifest lint: N soft warning(s) (plugin=count, …)` line and one `[boot] manifest examples: …` line per core build (once per isolate).                                                                                                                                                                      |
+| `OPS_ANALYTICS`               | Optional **binding**, a Workers Analytics Engine dataset (`"analytics_engine_datasets": [{ "binding": "OPS_ANALYTICS", "dataset": "…" }]`): one data point per channel request, index `oracle-runtime` ([operations](operations.md#channel-request-metrics)). Unbound: nothing is written.                                                                                                                                                                                              |
+| `CORS_ORIGIN`                 | Default `*`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ### Built-in limits
 
@@ -563,9 +579,170 @@ from. Behaviour is in [operations](operations.md).
 | `MAX_TONE_LENGTH`                                                                                  | 120 characters           | The stored `tone` preference.                                                                                                                                                                                                                                                                                                                                                   |
 | `DOC_WRITE_MAX_ATTEMPTS`, `DOC_WRITE_RETRY_BUDGET_MS`, `DOC_FLUSH_TIMEOUT_MS`                      | 4, 15 s, 20 s            | Sends of one editor or flow document write; the time to give up on it; a caller's wait for pending writes.                                                                                                                                                                                                                                                                      |
 | `MAX_DECLARED_TOOLS`                                                                               | 64                       | Browser tools and AG-UI actions kept per request (descriptions ≤ 2,048 characters, schemas ≤ 16,384).                                                                                                                                                                                                                                                                           |
+| `SKILL_RUN_LIMITS`                                                                                 | 300 steps, 600 s         | One run of the opt-in `ExternalSkillsPlugin`, which also stops at 200 tool calls and 2,000,000 tokens. Its response, discovery and answer caps and the review expiry are in [external MCP skills](external-mcp-skills.md).                                                                                                                                                      |
+| `SKILLS_DRIFT_RETRY_MS`, `SKILLS_DRIFT_TIMEOUT_MS`, `SKILLS_DRIFT_LOGGED_PATHS`                    | 1 h, 30 s, 20            | The asks plugin's background check of the bundled skills release against the hosted connector: the wait after a check that could not be completed (a completed one is not repeated in the isolate), the time one check may take, and the paths named in its drift warning ([external MCP skills](external-mcp-skills.md#asks-and-ixo-capsules)).                                |
 
 `VFS_REQUEST_TIMEOUT_MS` (vfs plugin config, default 20,000 ms) covers a
 VFS request until its response body has been read.
+
+## IXO Traces (turn tracer)
+
+IXO Traces is IXO's own trace store (repo `ixoworld/ixo-langsmith-traces`,
+replacing LangSmith). How to choose between LangSmith, IXO Traces hosted by
+IXO and your own instance, and how to set each up, check it and fix it:
+[tracing](tracing.md). This section describes the tracer itself. The runtime's `TurnTracer` (`src/traces/`) collects
+every run of a turn through LangChain's tracer hook (`BaseTracer`, the base
+of LangSmith's `LangChainTracer`) and sends the finished turn once, as gzip
+JSON, to `POST /v1/ingest/turns`. When the root run starts it also sends the
+small "turn started" marker (`POST /v1/ingest/turns/start`, same
+`start_time`), so a turn lost to a dying Durable Object still shows as
+interrupted.
+
+Configure an oracle (no code change):
+
+```jsonc
+// wrangler.jsonc: either a service binding to the traces Worker (preferred:
+// same request, no public hop) …
+"services": [{ "binding": "TRACES", "service": "ixo-langsmith-traces" }],
+// … or the public endpoint as a var:
+"vars": { "TRACES_ENDPOINT": "https://traces.ixo.earth" },
+```
+
+```bash
+# The project's write key (ixt_w_…), one per oracle and network:
+printf '%s' "$KEY" | wrangler secret put TRACES_API_KEY
+```
+
+With `TRACES` and `TRACES_ENDPOINT` both set, the binding is used.
+`TRACES_ENDPOINT` must be `https://` (`http://` only for `localhost`,
+`127.0.0.1` or `[::1]`); anything else turns the tracer off with one warning.
+Without a key nothing is sent. LangSmith (`LANGSMITH_*`) is untouched: an
+oracle can run both during the switch.
+
+Which users: one rule for both tracers (`src/core/traced-users.ts`).
+LangSmith traces `langsmithTracedUsers`: everyone with
+`LANGSMITH_TRACING=true`, else the `LANGSMITH_TRACED_DIDS` list (entries
+trimmed, empty ones dropped, `*` = everyone, a DID matches only exactly),
+else no one. IXO Traces (`turnTracesUsers`) follows that selection, except
+that with neither LangSmith variable set it traces everyone, and
+`TRACES_TRACED_DIDS` replaces it when set (`*` = everyone, else its DIDs,
+same parsing and matching). The user object decides before it makes the
+tracer: a user who is not traced gets no `TurnTracer`, so no marker, no
+payload, no request and no per-turn log line. The first turn of an isolate
+with the tracer configured logs the mode once (`[traces] turn traces: …`,
+the list size, never a DID). Details: [tracing](tracing.md#which-users).
+
+Which turns: every agent turn of a traced user's object (Portal, Matrix,
+channel and task turns), except supplied-context turns, which are never
+traced. A
+turn that also asks the model again after an empty reply has two root runs
+and sends two turns (same `request_id`).
+
+What a turn carries:
+
+- The runs in LangSmith's Run shape (`id`, `parent_run_id`, `dotted_order`,
+  `run_type`, `name`, times, `status`, `inputs`, `outputs`, `error`,
+  `extra.metadata`, `tags`, `events`), with what the LangSmith client sends
+  today: the same collapsed graph state (`collapseTracedState`), signed-link
+  signatures redacted over the whole body, no runtime block and no
+  `process.env` values. Not sent: streamed-token events (never collected;
+  `first_token_time` is) and `serialized`.
+- Model runs: `prompt_tokens`, `completion_tokens`, `total_tokens`,
+  `total_cost` and `extra.metadata.served_model` / `fallback`, all from the
+  call's `model_call` record, the one `[llm-call]` logs and `onModelCall`
+  gets.
+- Sub-agents: a sub-agent's runs (its graph, model calls and tools) nest
+  under the tool call that ran it, in IXO Traces and in LangSmith alike
+  (`nestedRunCallbacks`, `src/core/nested-run-callbacks.ts`: the tool run's
+  callback manager with only the turn's tracers and meter, never the
+  turn's event stream, so nothing of it reaches the reply stream). On
+  Workers nothing passes callbacks to a nested invocation by itself
+  (LangChain's web build sets up no AsyncLocalStorage), so a plugin that
+  invokes a model or an agent itself passes `ctx.callbacks` (the bundled
+  editor and VFS vision calls do).
+- Model calls outside the graph: the turn's other calls (the capability
+  router's Decision, attachment extraction, and the summarizer's and safety
+  guardrail's calls, made in middleware hooks that LangChain gives no
+  callbacks) are sent as `llm` runs under the root, tagged `outside_graph`
+  and `purpose:<purpose>`, named `<purpose> model call`, with their tokens,
+  cost and models. The session title (made after the reply) is not part of
+  the trace.
+- Turn header: `trace_id` (= the root run id), `thread_id` (the session),
+  `user_id` (the DID), `start_time`, `end_time`, `status` (`success`,
+  `error`, `interrupted`), `error`, `name`, `usage` (input, cached and
+  output tokens and USD cost of every model call of the turn once: the
+  same calls `onModelCall` gets, the title aside), `user_text` (the
+  message as sent) and `reply_text` (the last AI message), each at most
+  8,000 characters. Token counts are whole numbers in [0, 10⁹], costs in
+  [0, 10⁴] USD; ids are printable (`unknown` when empty); times always
+  valid.
+- Turn metadata: `oracle_did`, `network`, `channel` (the channel provider,
+  e.g. `whatsapp`, else the client: `portal`, `matrix`), `runtime_version`,
+  `request_id`, `served_model` (the main agent's model that answered the
+  latest reply call; when no reply call reported one because it failed
+  first, the model it asked for; never a routing, attachment, plugin,
+  summary, safety or sub-agent model; left out when no reply call is
+  known — the service then takes the first `llm` run's model), `fallback`
+  (`"true"` when any call fell back), then the root run's own metadata
+  (`user_did`, `user_id`, `client`, `thread_id`, …). A truncated turn adds
+  `truncated: "true"` and `truncated_payloads` / `omitted_runs`.
+
+How it stays off the turn:
+
+- Each callback keeps references and a counter (a few µs a run, measured in
+  `src/traces/overhead.test.ts`); nothing is serialized during the turn.
+- The turn is built and gzipped after the reply, in the turn's cleanups
+  (`finish()`), inside `ctx.waitUntil`; the reply never waits for it (a 1 MB
+  turn builds in about 10 ms).
+- Size, guaranteed to be accepted: at most 15 MiB of UTF-8 JSON once
+  inflated (the service's cap is 16 MiB, measured the same way) and
+  7.5 MiB gzipped (cap 8 MiB). A payload over 4 Mi characters is never
+  serialized; a turn too large drops payloads in a fixed order (model
+  invocation params, then prompts, graph state, events, model replies, tool
+  results, tool inputs, runs' metadata down to their model names and
+  fallback flag, the root last; largest first), then, if still too large,
+  the last runs (a parent always stays before its children); the root and
+  the turn's own fields always stay. Every value serializes
+  (`src/traces/json.ts`: BigInt as digits, binary data as its size only,
+  cycles as `"[Circular]"`, nesting past the service's 64 levels as a
+  marker, the reserved key `$blob` as `_$blob`, …), so no turn is refused
+  for its content. Only what is kept is serialized, so a turn's build holds
+  about one turn's worth of JSON.
+- Delivery (`src/traces/transport.ts`): one request per turn; per user
+  object one turn at a time and, in a separate lane, one marker at a time
+  (a slow or failed marker never holds its turn back; a marker whose turn
+  already went is not sent). 200, 201 and 202 (stored, indexed later) are
+  sent; a 429 makes the turn wait its `Retry-After` plus up to 1 s of
+  jitter and try once more, when that is at most 30 s (longer: dropped and
+  counted; a marker's 429 is dropped at once); a 5xx, 408, timeout or
+  network error gets one retry after 0.25–1 s (a turn's 503 waits its
+  `Retry-After`, at most 30 s); a 409 (another body under this trace id)
+  is counted as a conflict and never retried; a 410 `gone` (or 404
+  `not_found` while the project is being deleted) is dropped, counted and
+  pauses every send with that write key in the isolate for 10 minutes; any
+  other 4xx is never
+  retried and is logged with the service's error code and first issue path.
+  Retries send the same bytes. Nothing is queued for later.
+- Contract version: every body carries `v: 1` and every request
+  `x-ixt-contract: 1`. Within a version the service only adds optional
+  fields; a breaking change is a new version, which the service accepts
+  next to the old one while senders move. A service that answers that it
+  does not accept the version (400 on `v`, `unsupported_version`, or 426)
+  pauses every send of the isolate for 10 minutes, with one log line per
+  pause, instead of failing every turn.
+- A root still open when the turn ends (an abort) gets 5 s, then goes as
+  `interrupted` with its open runs `pending`. If the object dies mid-turn,
+  only the marker exists (by design).
+- Logs: `[traces] turn 0192ab34… : N runs, raw → gzip bytes, built in X ms`,
+  and on failure `[traces] turn 0192ab34… (N bytes) not stored: HTTP 503
+after 2 attempts (failed K so far)`, `… refused: HTTP 400
+validation_failed at runs.3.start_time`, `… conflict: HTTP 409`, `…
+dropped: HTTP 429 …`. Ids, statuses, error codes and sizes only: never
+  content, keys or DIDs. `traceSendStats` (exported) counts them per
+  isolate (`deferred` counts 202s, `gone` the 410s, `paused` the requests
+  not sent during a version or gone-key pause). A run or trace id that is
+  not a UUID (empty included) is never sent: the run and its subtree are
+  left out, and a root without one sends nothing.
 
 ## `createOracleWorker` options
 
@@ -583,6 +760,7 @@ name.
 | `manifestOverrides`                           | Shallow-merged over a loaded plugin's manifest at boot (e.g. `{ portal: { visibility: 'always' } }`); unknown names are logged and ignored; the merged manifest is validated.                                                                                                                             |
 | `decisionAdapter`                             | One host Decision adapter, registered as provider `host`; wins over `DECISION_PROVIDER`; cannot be combined with `decisionProviders` ([Decisions](#decisions)).                                                                                                                                           |
 | `decisionProviders`, `decisionProviderPolicy` | Further host Decision providers beside the env-selected one, and the default plus exact per-Decision routes over them ([Decisions](#decisions)).                                                                                                                                                          |
+| `taskCardMcp`                                 | `publishTaskCardMcp({ origins })` from `/mcp`: the read-only MCP tool `get_task_card` at `POST /action-interactions/mcp`, behind UCAN auth, the `card-read` limit and `ACTION_INTERACTIONS_ENABLED` (without it: a warning, 404). [Details](action-interactions.md#owner-task-cards-over-mcp).            |
 | `routes`, `authExcludedRoutes`                | Extra host routes on the shell (after the plugins' `getRoutes`), and host routes exempt from UCAN auth.                                                                                                                                                                                                   |
 | `listModels`                                  | Replaces the `GET /models` listing (default: the curated catalog with live OpenRouter prices).                                                                                                                                                                                                            |
 | `hooks`                                       | Per-turn build hooks: `getRoomTitle(roomId, ambient)` for the page-context middleware and `safetyModel(ambient)` for the safety-guardrail middleware (Node's `createOracleApp({ hooks })` pair).                                                                                                          |

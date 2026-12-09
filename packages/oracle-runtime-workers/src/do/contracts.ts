@@ -11,6 +11,8 @@ import type {
   ChannelControlInput,
   ChannelControlOutcome,
   ChannelEntryPoint,
+  ChannelHistoryInput,
+  ChannelHistoryOutcome,
   ChannelFileNotice,
   ChannelEvent,
   ChannelReplyContext,
@@ -21,6 +23,8 @@ import type {
   TopicReceiptReferences,
 } from '@ixo/ixo-transaction/topic-proposals';
 import type { ProposalCommand } from '../action-proposals/store';
+import type { ChannelMediaInput, ChannelMediaOutcome } from '../channels/media';
+import type { OpsAnalyticsDataset } from '../channels/ops-analytics';
 import type { ActionOutcomeV1 } from '@ixo/action-protocol';
 import type {
   TopicDeliverableCommand,
@@ -40,7 +44,11 @@ import type {
 import type { TranscriptPageOptions } from './transcript';
 import type { TurnUsage } from '../core/turn-budget';
 import type { ToolSchedulerSnapshot } from '../core/tool-scheduler';
-import type { BotStatus, EncryptedFileInfo } from '@ixo/matrix-bot-workers-sdk';
+import type {
+  BotStatus,
+  EncryptedFileInfo,
+  HistoricalKeyMissingEvidence,
+} from '@ixo/matrix-bot-workers-sdk';
 import type { AttachmentInput } from '../attachments/types';
 import type { RenderCapability } from '../delivery/types';
 import type { TappedChoice } from '../channels/choices';
@@ -246,6 +254,13 @@ export interface OracleWorkerEnv {
    * per-isolate budget and never uses the shared `RATE_LIMIT` per IP.
    */
   CREDENTIALS_RATE_LIMIT?: RateLimit;
+  /**
+   * Optional Workers Analytics Engine dataset (`analytics_engine_datasets`)
+   * for operations metrics: one data point per channel request (index
+   * `oracle-runtime`; docs/operations.md#channel-request-metrics). Absent =
+   * nothing is written.
+   */
+  OPS_ANALYTICS?: OpsAnalyticsDataset;
 
   // --- anonymous response feedback (docs/configuration.md) ------------------
   // Read by the shell only (`src/feedback/config.ts`); never part of the
@@ -400,6 +415,26 @@ export interface OracleWorkerEnv {
    */
   LANGSMITH_TRACED_DIDS?: string;
 
+  // --- IXO Traces ----------------------------------------------------------
+  /**
+   * The traces project's write key (`ixt_w_…`). With `TRACES` or
+   * `TRACES_ENDPOINT` it turns on the turn tracer (`src/traces/`): one
+   * finished turn per request, after the reply, for the same users as
+   * LangSmith unless `TRACES_TRACED_DIDS` is set.
+   */
+  TRACES_API_KEY?: string;
+  /** IXO Traces base URL (`https://…`; `http://` only for a local host). */
+  TRACES_ENDPOINT?: string;
+  /** Service binding to the IXO Traces Worker; preferred over `TRACES_ENDPOINT`. */
+  TRACES?: Fetcher;
+  /**
+   * Which users the turn tracer traces. Unset: the users LangSmith traces
+   * (`LANGSMITH_TRACING=true` = everyone, else `LANGSMITH_TRACED_DIDS`;
+   * neither set = everyone). `*` = everyone. Otherwise a comma-separated DID
+   * list, matched exactly like `LANGSMITH_TRACED_DIDS`.
+   */
+  TRACES_TRACED_DIDS?: string;
+
   // --- byo-llm -------------------------------------------------------------
   /** `'true'` enables bring-your-own-credential LLMs (`/byo-llm/*` surface). */
   BYO_LLM_ENABLED?: string;
@@ -547,6 +582,16 @@ export interface TurnRequest {
    * queued or resumed attempt keeps it.
    */
   platformModels?: 'deny';
+  /**
+   * Portal turns: the billing delegation the request carried
+   * (`x-ucan-billing-delegation`, validated by the shell), as the JSON of a
+   * `BillingDelegation` (`do/billing-delegation.ts`). It belongs to this
+   * turn only: it is never written to the person's stored delegation, it is
+   * stored with the run (a resumed attempt keeps it) and removed from the
+   * run row when the run ends. Plugins read it as
+   * `ctx.user.billingDelegation`.
+   */
+  billingDelegation?: JsonString;
 }
 
 /** `GET /debug/context` — the context budget a model gets on this object. */
@@ -949,6 +994,20 @@ export interface UserOracleObject extends Rpc.DurableObjectBranded {
     input: ChannelTurnInput,
     requestHash: string,
   ): Promise<ChannelTurnOutcome | null>;
+  /** One page of a web binding's conversations, as JSON text (`POST /channels/history`). */
+  channelHistory(
+    identity: TurnIdentity,
+    input: ChannelHistoryInput,
+  ): Promise<ChannelHistoryOutcome>;
+  /**
+   * One file or document of a web binding's history (`POST /channels/media`,
+   * `channels/media.ts`): a file as a plaintext byte stream, a document as
+   * JSON text. One read per object at a time (`429 busy` otherwise).
+   */
+  channelMedia(
+    identity: TurnIdentity,
+    input: ChannelMediaInput,
+  ): Promise<ChannelMediaOutcome>;
   /** Run a turn and return the final text (used by the Matrix gateway). */
   runTurn(req: TurnRequest): Promise<TurnResult>;
   /**
@@ -1279,6 +1338,17 @@ export interface MatrixGatewayObject extends Rpc.DurableObjectBranded {
     userDid: string,
     storageKey: string,
   ): Promise<SnapshotStream | null>;
+  /**
+   * Whether the room key of the user's latest snapshot for `storageKey` is
+   * PROVABLY gone from the oracle account's key backup. The gateway asks the
+   * homeserver afresh on every call and waits for nothing; every failure and
+   * every doubt is `not-confirmed`. Plain data, so the answer survives the
+   * RPC call (a thrown error would arrive as a bare `Error`).
+   */
+  checkUserSnapshotKey(
+    userDid: string,
+    storageKey: string,
+  ): Promise<LegacySnapshotKeyCheck>;
   /** Read a room state event's content, JSON-encoded (state is never E2EE). Null when absent. */
   getRoomStateEvent(
     roomId: string,
@@ -1395,6 +1465,25 @@ export interface EventMediaInfo {
   filename?: string;
   size?: number;
 }
+
+/**
+ * What the gateway found when asked whether a user's legacy snapshot can
+ * still be decrypted (`MatrixGatewayObject.checkUserSnapshotKey`). Only
+ * `key-missing-from-backup` means "no retry will ever read this copy with
+ * the keys the oracle account holds"; `not-confirmed` means nothing.
+ */
+export type LegacySnapshotKeyCheck =
+  /** The user has no room, or the room has no snapshot pointer. */
+  | { status: 'no-snapshot' }
+  /** The snapshot event is readable (plain, or the key is held). */
+  | { status: 'decryptable'; roomId: string; eventId: string }
+  | {
+      status: 'key-missing-from-backup';
+      /** The `m.ixo.media_state` content exactly as the room holds it (JSON). */
+      pointer: JsonString;
+      evidence: HistoricalKeyMissingEvidence;
+    }
+  | { status: 'not-confirmed'; reason: string; detail?: string };
 
 /** `MediaStream` of a user's snapshot, plus the media event that carries it. */
 export interface SnapshotStream extends MediaStream {

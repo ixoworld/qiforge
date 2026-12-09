@@ -17,9 +17,22 @@
  *   remove(): both (the user asked to be forgotten).
  *   removeLegacyCopy(etag): once the VFS copy is confirmed (its etag matches
  *            what the caller just uploaded or loaded), redact the legacy
- *            Matrix copy so no second copy of the user's history lingers.
+ *            Matrix copy so no second copy of the user's history lingers —
+ *            but never a copy that cannot be decrypted right now: such a
+ *            copy was not imported, so it is the only place that history
+ *            exists.
+ *
+ * A legacy copy whose room key is PROVABLY gone from the oracle's key backup
+ * (`LegacyKeyMissingGuard`) is the one failed legacy read that lets the user
+ * start: no retry can read it, the finding is recorded first, and the copy
+ * stays in the room untouched.
  */
 import { VfsNoDelegationError } from './ixo-vfs-store';
+import type { LegacySnapshotKeyCheck } from '../do/contracts';
+import {
+  LegacyKeyMissingError,
+  type LegacyKeyMissingGuard,
+} from './legacy-key-missing';
 import {
   NotSqliteFileError,
   type FileSnapshot,
@@ -34,6 +47,16 @@ export interface MigratingOwnerStoreOptions {
   primary: OwnerStore;
   /** Read-mostly legacy source (Matrix room media). */
   legacy: OwnerStore;
+  /**
+   * Decides, and records, when the legacy copy's key is provably gone.
+   * Without it every failed legacy read refuses the user, as before.
+   */
+  keyMissing?: LegacyKeyMissingGuard;
+  /**
+   * Whether the legacy copy can be decrypted right now (the legacy store's
+   * `checkSnapshotKey`). `removeLegacyCopy` redacts nothing without it.
+   */
+  checkLegacyKey?: () => Promise<LegacySnapshotKeyCheck>;
   log?: (level: 'log' | 'warn' | 'error', message: string) => void;
 }
 
@@ -41,6 +64,10 @@ export class MigratingOwnerStore implements OwnerStore {
   readonly kind = 'vfs' as const;
   private readonly primary: OwnerStore;
   private readonly legacy: OwnerStore;
+  private readonly keyMissing: LegacyKeyMissingGuard | undefined;
+  private readonly checkLegacyKey:
+    | (() => Promise<LegacySnapshotKeyCheck>)
+    | undefined;
   private readonly log: (
     level: 'log' | 'warn' | 'error',
     message: string,
@@ -49,6 +76,8 @@ export class MigratingOwnerStore implements OwnerStore {
   constructor(opts: MigratingOwnerStoreOptions) {
     this.primary = opts.primary;
     this.legacy = opts.legacy;
+    this.keyMissing = opts.keyMissing;
+    this.checkLegacyKey = opts.checkLegacyKey;
     this.log =
       opts.log ??
       ((level, message) => {
@@ -81,16 +110,20 @@ export class MigratingOwnerStore implements OwnerStore {
     // A legacy read that FAILS is not "no legacy copy": a new, empty working
     // copy would hide the user's history and, once a turn dirtied it, be
     // flushed to VFS as their system of record. So the failure propagates
-    // and the boot retries. The one exception is a copy proven unusable (its
-    // whole header arrived and is not SQLite): no retry can load it.
+    // and the boot retries. The exceptions are a copy proven unusable (its
+    // whole header arrived and is not SQLite) and a copy whose key is
+    // provably gone from the key backup: no retry can load either.
+    // "Start empty" is only ever on the table when VFS was READ and holds no
+    // file: without a delegation the user is refused below whatever the
+    // legacy copy looks like, so its key is not asked about at all.
     let fromLegacy: OwnerCopy | null;
     try {
-      fromLegacy = await this.legacy.load();
+      fromLegacy = await this.readLegacy(noDelegation === null);
     } catch (err) {
-      if (!(err instanceof NotSqliteFileError && err.proven)) throw err;
+      if (!(err instanceof LegacyKeyMissingError)) throw err;
       this.log(
         'error',
-        `[owner-store] legacy Matrix copy is unusable, treating it as absent: ${err.message}`,
+        `[owner-store] ${err.message} — the user starts with an empty history`,
       );
       fromLegacy = null;
     }
@@ -141,6 +174,35 @@ export class MigratingOwnerStore implements OwnerStore {
       );
       return false;
     }
+    // A copy that cannot be decrypted was never imported: the VFS file does
+    // not contain it, and redacting it would destroy the only place that
+    // history exists. So the copy must be readable NOW, by a fresh check —
+    // not by a marker a storage reset could lose. Provably undecryptable →
+    // kept for good; unknown → the caller looks again later.
+    if (!this.checkLegacyKey) {
+      this.log(
+        'warn',
+        `[owner-store] legacy Matrix copy ${legacyHead.etag} kept: this store cannot tell whether it is decryptable`,
+      );
+      return false;
+    }
+    const check = await this.checkLegacyKey();
+    if (check.status === 'key-missing-from-backup') {
+      this.log(
+        'warn',
+        `[owner-store] legacy Matrix copy ${legacyHead.etag} kept: its key is not in the key backup, so it was never imported`,
+      );
+      return false;
+    }
+    if (check.status !== 'decryptable' || check.eventId !== legacyHead.etag) {
+      throw new Error(
+        `legacy Matrix copy ${legacyHead.etag} kept: could not confirm it is decryptable (${
+          check.status === 'not-confirmed'
+            ? `${check.reason}${check.detail ? `: ${check.detail}` : ''}`
+            : check.status
+        })`,
+      );
+    }
     await this.legacy.remove('Migrated to IXO VFS');
     this.log(
       'log',
@@ -163,20 +225,53 @@ export class MigratingOwnerStore implements OwnerStore {
    * The legacy Matrix copy regardless of what VFS holds (see
    * `OwnerStore.loadLegacy`). Null means there is none, or one proven
    * unusable; a read that failed throws, so the caller can tell "absent"
-   * from "unknown" and look again later.
+   * from "unknown" and look again later. A copy whose key is provably gone
+   * throws `LegacyKeyMissingError`: the copy exists and is preserved, and a
+   * later look finds it again should the key come back.
    */
   async loadLegacy(): Promise<OwnerCopy | null> {
-    try {
-      const copy = await this.legacy.load();
-      return copy ? { ...copy, fromLegacy: true } : null;
-    } catch (err) {
-      if (!(err instanceof NotSqliteFileError && err.proven)) throw err;
-      this.log(
-        'error',
-        `[owner-store] legacy Matrix copy is unusable, treating it as absent: ${err.message}`,
-      );
-      return null;
+    const copy = await this.readLegacy(true);
+    return copy ? { ...copy, fromLegacy: true } : null;
+  }
+
+  /**
+   * One read of the legacy copy. Null: none, or proven not to be a database.
+   * Throws `LegacyKeyMissingError` when the key is confirmed gone and the
+   * finding is recorded; throws the original error for every other failure.
+   * With `mayConclude` false the key is never asked about: every failure is
+   * the original error.
+   *
+   * A user already recorded as "key missing" is asked about with the key
+   * check FIRST: it answers in a few requests, where the read itself waits
+   * for a key that is not coming. If that check no longer confirms the
+   * finding (the key may be back, or the check itself failed), the read
+   * runs as for anybody else.
+   */
+  private async readLegacy(mayConclude: boolean): Promise<OwnerCopy | null> {
+    const guard = mayConclude ? this.keyMissing : undefined;
+    if (guard && (await guard.record())) {
+      const still = await guard.confirmAndPreserve();
+      if (still) throw new LegacyKeyMissingError(still.current.eventId);
     }
+    let copy: OwnerCopy | null;
+    try {
+      copy = await this.legacy.load();
+    } catch (err) {
+      if (err instanceof NotSqliteFileError && err.proven) {
+        this.log(
+          'error',
+          `[owner-store] legacy Matrix copy is unusable, treating it as absent: ${err.message}`,
+        );
+        return null;
+      }
+      // The error itself decides nothing (across the gateway it is a bare
+      // message): only a fresh, positive "the key is gone" from the gateway
+      // does. Anything else, and the read failed as it always did.
+      const preserved = await guard?.confirmAndPreserve();
+      if (preserved) throw new LegacyKeyMissingError(preserved.current.eventId);
+      throw err;
+    }
+    return copy;
   }
 
   async remove(): Promise<void> {

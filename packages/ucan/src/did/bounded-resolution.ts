@@ -4,11 +4,11 @@
  */
 
 import type { DID } from '@ucanto/interface';
-import type { KeyDID } from '../types.js';
+import type { DIDKeyResolutionFailure, KeyDID } from '../types.js';
 
 export type ResolutionResult =
   | { ok: KeyDID[] }
-  | { error: { name: string; did: string; message: string } };
+  | { error: DIDKeyResolutionFailure };
 
 export interface ResolutionBounds {
   /** Upper bound for one resolution, in milliseconds. */
@@ -56,7 +56,8 @@ function assertBounds(bounds: ResolutionBounds): void {
  * With `cacheTtlMs > 0`, successful results are cached per DID for that long
  * (bounded by `cacheMaxEntries`, oldest dropped first) and concurrent
  * resolutions of one DID share one lookup. Failures are never cached. Every
- * caller gets its own copy of the key list.
+ * caller gets its own copy of the key list. A lookup that throws or times
+ * out fails with `unavailable: true` (see DIDKeyResolutionFailure).
  */
 export function boundedResolution(
   bounds: ResolutionBounds,
@@ -86,11 +87,13 @@ export function boundedResolution(
         }),
       ]);
     } catch (error) {
+      // The lookup threw or timed out: the answer is unknown, not "no".
       return {
         error: {
           name: 'DIDKeyResolutionError',
           did,
           message: `Failed to resolve ${did}: ${error instanceof Error ? error.message : 'Unknown error'}`,
+          unavailable: true,
         },
       };
     }

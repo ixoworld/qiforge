@@ -1,5 +1,108 @@
 # @ixo/oracle-runtime-workers
 
+## 0.69.1
+
+### Patch Changes
+
+- [#597](https://github.com/ixoworld/qiforge/pull/597) [`cbacd87`](https://github.com/ixoworld/qiforge/commit/cbacd87921d8e1d163176a006efb68f28b93ca6a) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Every runtime Slack alert (the storage watermark and both old-history alerts) now starts with the oracle's network in brackets, e.g. `[testnet] :warning: *Oracle user storage crossed 1 GB*`, so one Slack channel can take the alerts of every network. The old-history alerts drop their trailing `(network)`. With `NETWORK` unset an alert names no network, and the old-history recovery record stores `network: null` instead of the `devnet` VFS fallback.
+
+## 0.69.0
+
+### Minor Changes
+
+- [#595](https://github.com/ixoworld/qiforge/pull/595) [`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Accept an optional per-turn billing delegation on `POST /messages/:sessionId`: the `x-ucan-billing-delegation` header carries a UCAN delegation (the `x-ucan-delegation` encoding) from the person to this oracle whose facts name who pays for that turn. The shell validates it like `x-ucan-delegation` and more strictly (signed invocation required, issuer = its signer, audience = this oracle, an expiry on every UCAN of the chain with at least 30 minutes left (`MIN_BILLING_DELEGATION_LIFETIME_SECONDS`), signatures of the whole chain, at most 16 KiB; revocation is not checked) and refuses anything else with `400` and `code: 'billing_delegation_invalid'`; a chain whose DIDs cannot be resolved right now answers `503` with `code: 'billing_delegation_unavailable'`, `retryable: true`, `details.retryAfterSeconds` and `Retry-After` (needs `@ixo/ucan` with `DID_RESOLUTION_UNAVAILABLE`); the header is listed in the CORS allowed headers. A valid one rides on that turn only and plugins see it as the new optional `ctx.user.billingDelegation` (`BillingDelegation`: `raw`, `issuer`, `audience`, `expiration`, `facts`) on `TurnGateContext` and on the runtime context of the turn's request admission, agent, `onModelCall` and `onTurnUsage`. It is never stored as the person's delegation and never changes `ctx.user.ucanDelegation`, survives a queued or resumed attempt (stored with the run), is removed from the run row when the run ends, and is undefined on every other turn and outside turns.
+
+### Patch Changes
+
+- Updated dependencies [[`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39)]:
+  - @ixo/ucan@2.5.0
+  - @ixo/ixo-transaction@0.3.0
+  - @ixo/common@1.8.4
+
+## 0.68.0
+
+### Minor Changes
+
+- [#593](https://github.com/ixoworld/qiforge/pull/593) [`02b3161`](https://github.com/ixoworld/qiforge/commit/02b3161ec8f68a7c14d0362a862394546ec8d552) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - A user whose legacy (Node-era) Matrix checkpoint can no longer be decrypted because its room key is provably gone from the oracle account's key backup is started with an empty history instead of being refused for good. The only trigger is the gateway's new `checkUserSnapshotKey` answering `key-missing-from-backup` (a fresh 404 `M_NOT_FOUND` from the backup for the event's session, with the backup unchanged before and after); every other failure refuses as before with 503 `OWNER_COPY_UNAVAILABLE`. Before the user starts, a recovery record is written to the user object's storage (`meta:legacyKeyMissing`) and read back; nothing is written to Matrix, and a legacy copy that cannot be decrypted is no longer redacted after a save. One Slack alert per user and checkpoint goes to `SLACK_ALERT_WEBHOOK_URL`, retried on every boot until delivered. Needs `@ixo/matrix-bot-workers-sdk` with `checkHistoricalKey`; with an older gateway build the check answers `not-confirmed` and nothing changes.
+
+## 0.67.0
+
+### Minor Changes
+
+- [#589](https://github.com/ixoworld/qiforge/pull/589) [`266e49d`](https://github.com/ixoworld/qiforge/commit/266e49d627794a218bad31658a74b65ed013371b) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Expose an opt-in MCP tool for reading the signed caller's task card through the Workers oracle's native owner and session checks: `createOracleWorker({ taskCardMcp: publishTaskCardMcp({ origins }) })` with `ACTION_INTERACTIONS_ENABLED=true` serves `get_task_card` at `POST /action-interactions/mcp`. A read that fails comes back as a fixed tool error with its code and request id and is logged, as are the MCP SDK's own refusals; the option without the flag logs a warning.
+
+## 0.66.0
+
+### Minor Changes
+
+- [#588](https://github.com/ixoworld/qiforge/pull/588) [`18d0276`](https://github.com/ixoworld/qiforge/commit/18d0276954babeffdfb161d4824934ab945f85ed) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Serve the Asks skills and their reference files from one reviewed release per network (`asks` on mainnet, `asks-testnet` on testnet and devnet), bundled with the runtime; a read never waits on the network. In the background, once per isolate, the bundle is compared with the hosted Asks connector's manifest, and a difference or a check that could not be completed is logged as one `[asks]` warning. Registry capsule results carry a `skillUri` when the external skills plugin would show it, and `capsuleSkillConnection` is exported as an optional, not yet enabled building block for owner-authorized capsule manifests; native CID execution is unchanged.
+
+- [#587](https://github.com/ixoworld/qiforge/pull/587) [`bf5addb`](https://github.com/ixoworld/qiforge/commit/bf5addb0bbf534def17556fa3739bb5d6b3544da) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Add an opt-in plugin for discovering external MCP skills and running owner-approved revisions on Cloudflare Workers. A skill run has bounded steps, tool calls, tokens, time and supplier responses; a supplier outage leaves approvals as they are; the run is logged and traced with its turn.
+
+- [#586](https://github.com/ixoworld/qiforge/pull/586) [`c27e7aa`](https://github.com/ixoworld/qiforge/commit/c27e7aa6dbf759b4da7e74c27db70f2541a6b0a8) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Publish selected bundled skills and public read tools over MCP. The Weather example serves a forecast brief, its format reference and the forecast lookup. `/mcp` is rate limited per client IP through `RATE_LIMIT`, and a bad selection fails at boot.
+
+## 0.65.0
+
+### Minor Changes
+
+- [#583](https://github.com/ixoworld/qiforge/pull/583) [`b27c225`](https://github.com/ixoworld/qiforge/commit/b27c22543ed14e45819518e2d9d6ae24e8ae8281) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - GPT-6 Luna (`openai/gpt-6-luna`) is the platform default model: a fresh chat, the summarizer, and the `skills` and `subagent` roles run on it unless the deployment sets `DEFAULT_MODEL`. It is in the model catalog (images and files in, 1,050,000-token window, fallback list price $0.10 / $0.50 per million input / output tokens). GPT-5.6 Luna stays selectable; its fallback list price is corrected from $1.00 / $6.00 to OpenRouter's $0.20 / $1.20. Every call to a GPT-6 model (`openai/gpt-6-luna`, `-sol`, `-astra`) is pinned to OpenAI, then Azure, on every role, like the GPT-5.6 models, so repeated prompt prefixes stay cached (`OPENROUTER_GPT_5_6_IDS` is now `OPENROUTER_OPENAI_GPT_PINNED_IDS`, internal).
+
+## 0.64.1
+
+### Patch Changes
+
+- [#581](https://github.com/ixoworld/qiforge/pull/581) [`661cdc0`](https://github.com/ixoworld/qiforge/commit/661cdc0e6abff8e448a6c27200096a37568b820c) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - IXO Traces: the turn's model (`served_model` in the turn metadata) now comes from the main agent's own model calls only (purpose `reply`, not inside a sub-agent), never from a routing, attachment, plugin, summary, safety or sub-agent call. Before, a turn whose reply call failed before the provider named a model got the capability router's model, because the router's call was the only one that reported one. Now the turn carries the model that served the latest reply call that reported one; when none did (the reply call failed first), the model the latest reply call asked for (its call record, else the run's invocation params or `ls_model_name`); with no reply call at all, no `served_model`. The contract has no turn-level "requested" key, so a requested model is sent as `served_model`; the failed LLM run itself still shows `ls_model_name` without `served_model`.
+
+## 0.64.0
+
+### Minor Changes
+
+- [#579](https://github.com/ixoworld/qiforge/pull/579) [`38f7f9e`](https://github.com/ixoworld/qiforge/commit/38f7f9ec855d8a8c5e515aa69e5bf3f8457972d1) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - IXO Traces now traces the same users as LangSmith instead of every user: one shared rule (`src/core/traced-users.ts`, exported as `langsmithTracedUsers`, `turnTracesUsers`, `isTracedUser`) decides for both. LangSmith is unchanged: `LANGSMITH_TRACING=true` traces everyone, else the `LANGSMITH_TRACED_DIDS` list (entries trimmed, `*` = everyone, a DID matches only exactly), else no one. IXO Traces follows that selection, traces everyone when neither LangSmith variable is set, and takes its own users from the new `TRACES_TRACED_DIDS` when set (`*` = everyone, or a DID list with the same parsing and matching), so an oracle can trace everyone on IXO Traces while LangSmith keeps a short list. A user who is not traced gets no turn tracer at all: no start marker, no payload, no request, no per-turn log line. The first traced-config turn of an isolate logs the mode once (`[traces] turn traces: …`, the list size, never a DID). An oracle whose LangSmith list is set and that must keep tracing everyone on IXO Traces sets `TRACES_TRACED_DIDS=*`.
+
+## 0.63.1
+
+### Patch Changes
+
+- [#577](https://github.com/ixoworld/qiforge/pull/577) [`3b69224`](https://github.com/ixoworld/qiforge/commit/3b692247f7c6523f433d82032d3ed9dbb151b42c) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Docs: a tracing guide (`docs/tracing.md`) for LangSmith, IXO Traces hosted by IXO, your own IXO Traces instance, or both at once (setup, cost, what one turn sends, size and retry rules, privacy, checks, troubleshooting by status code), linked from the package README. The traces service binding is `ixo-langsmith-traces`. A user-object test proves IXO Traces and LangSmith on the same turn: same runs, usage counted once, no extra model call. No runtime code change.
+
+## 0.63.0
+
+### Minor Changes
+
+- [#575](https://github.com/ixoworld/qiforge/pull/575) [`9f165fb`](https://github.com/ixoworld/qiforge/commit/9f165fbad0d0e0ad77cf971239c4c96d4edcd452) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - IXO Traces: sub-agents nest under their tool call (in IXO Traces and LangSmith) and count in the turn's usage once; calls outside the graph (router, attachments, summarizer, safety) are sent as runs and counted once; the turn is always accepted (15 MiB inflated UTF-8 / 7.5 MiB gzip under the service's 16 / 8 MiB caps, every value serializable, nesting and the `$blob` key handled, numbers, times and ids clamped); delivery retries a 429 after Retry-After (at most 30 s), a 5xx/408/timeout once with jitter, takes 202 as sent, counts a 409 as a conflict, drops a 410 `gone` (and 404 `not_found`) and pauses that write key for 10 minutes, never retries other 4xx, never sends a run or trace id that is not a UUID, sends the contract version and pauses an isolate's sends for 10 minutes when the service refuses it; markers have their own lane. Plugin tools get `ctx.callbacks` for the models and agents they invoke.
+
+## 0.62.0
+
+### Minor Changes
+
+- [#573](https://github.com/ixoworld/qiforge/pull/573) [`da5d053`](https://github.com/ixoworld/qiforge/commit/da5d053f248b993e894f4251ad9a1a44f92896be) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Channels: web chat history names the files the person sent (`files: [{ ref, name, mime, size? }]` on a `role: "user"` item, from the message row alone), and `POST /channels/media` serves them after the gateway's 31 days, plus the documents the oracle made. Its own capability `ixo:channel/media` (an `ixo:channel/history` grant is refused, and the other way round), for the exact media query (`authenticateChannelMedia`, `canonicalMediaQuery`: alphabetical keys, no spaces; needs the Auth Hub that mints media grants), the Auth Hub binding check on every read, a per-binding budget (`<ORACLE_DID>|channel-media|<bindingId>`, `429 rate_limited` + `Retry-After: 60`), every refusal as `{ "error": code }` (503s with `Retry-After: 5`), and a channel request point (`blob9` = the kind). A person's file comes from its encrypted copy in the session thread, fetched and decrypted in the user's object and streamed on demand, size and SHA-256 checked, the last chunk held back until both match; the room copy's media info is now kept with its link row (`channel_attachment_links.media_json`, added at startup), so the read never calls the Matrix gateway object (one 15 s `eventMediaInfo` lookup only for rows written before). A document comes from the user's `artifacts` row as its share envelope (no share link read, made or extended). One read per object at a time (`429 busy`), 25 MiB cap, 35 s until the answer's headers (`504 timeout`, the slot freed at once) and 50 s for the whole read, the slot freed on every path, one log line per read. `openHomeserverMedia` now throws `HomeserverMediaError` (with `status`) for a refused download; its message is unchanged.
+
+## 0.61.0
+
+### Minor Changes
+
+- [#569](https://github.com/ixoworld/qiforge/pull/569) [`0e17d5c`](https://github.com/ixoworld/qiforge/commit/0e17d5c6172568663c529ae942845d766b59c524) Thanks [@peter-ixo](https://github.com/peter-ixo)! - A chat panel inside another app can say so: request `metadata.hostApp` (`asks` today; anything else is ignored) reaches plugins as `ctx.session.hostApp` (type `HostApp`), for that message only, never checkpointed and never on a room or channel message. The client sets it, so it may change what a reply says and never what it may do.
+
+  asks: inside asks.world the app opens what needs the person's tap and connects Qi itself, from the links in these tools' answers. There `asks_connect`, an answer that hands over a `/pay/` or `/do/` link, a sign-in that ended, `asks_status` and the skills' note tell the model to leave the link and the sign-in out of its message and not to ask the person to say when it is done. Everywhere else the answers are unchanged; the operating guide has one more line.
+
+## 0.60.0
+
+### Minor Changes
+
+- [#570](https://github.com/ixoworld/qiforge/pull/570) [`7f79c0b`](https://github.com/ixoworld/qiforge/commit/7f79c0bedd0565b6b99c987d705902671aaee7de) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - IXO Traces turn tracer: with `TRACES_API_KEY` and a `TRACES` service binding (or `TRACES_ENDPOINT`), every agent turn is collected through LangChain's `BaseTracer` and sent once, gzipped, to IXO Traces after the reply (`ctx.waitUntil`), with a start marker when it begins. Adds `oracle_did`, `network`, `channel`, `runtime_version`, `request_id`, the served model and a fallback flag; usage comes from the same call records as `onModelCall`. Never blocks or fails a turn; failures are counted and logged without content. Off when not configured; LangSmith tracing is unchanged and independent.
+
+## 0.59.0
+
+### Minor Changes
+
+- [#567](https://github.com/ixoworld/qiforge/pull/567) [`e0f2e7e`](https://github.com/ixoworld/qiforge/commit/e0f2e7e7a4448bfc18ec7fc18857e401ab436d5b) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Channels: the web chat. `POST /channels/history` returns a `web` binding's conversations page by page (every session it owns, oldest first, a divider before each later session, turns paged across sessions from person and agent rows only, the Reply Plan on the final message of each run still kept, and a reply that has no message of its own, such as the busy line, as a `run:` item), authorized like a turn with its own capability `ixo:channel/history` (the grant names the exact query the person's browser signed, `nb.queryHash`), checked with the Auth Hub on every read and limited per binding, with distinct refusal codes (`expired`, `provider_not_supported`, `revision_mismatch`). Only the person's own messages are listed as theirs: channel user messages now record their turn's request id (`channel_request_id`), and gateway-composed inputs are left out. A `web` binding keeps its sessions across consent revisions for history and its own turns; session controls are refused for `web` (`403 control_not_supported`), and a web turn may name only a session its binding holds. WhatsApp and Telegram are unchanged. `web` gets its own delivery profile ("a web chat"), the `[Web chat reply: …` quote note, and the credentials plugin's tools accept a `web` binding.
+
+  Channel request metrics: with the optional `OPS_ANALYTICS` Analytics Engine binding, every `POST /channels/turn`, `/channels/control` and `/channels/history` request writes one data point (index `oracle-runtime`, the IXO ops layout: route, outcome, status, refusal code or error class, channel `web`/`whatsapp`/`telegram`, turn phase, duration, time in the user object, and for history the page size, plans attached and limit), and every refused or failed channel request logs one `[channel-request]` line with fixed fields only. Unbound, nothing is written. The `send_cards as text` log line now cuts a quoted link label whole.
+
+### Patch Changes
+
+- [#567](https://github.com/ixoworld/qiforge/pull/567) [`e0f2e7e`](https://github.com/ixoworld/qiforge/commit/e0f2e7e7a4448bfc18ec7fc18857e401ab436d5b) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Channels: Telegram turns. The quoted-reply note names the turn's channel (`[Telegram reply: …` for `telegram`, `[Chat reply: …` for a provider without a name of its own; WhatsApp's note is unchanged, byte for byte), and the credentials plugin's tools accept a `telegram` binding as well as a `whatsapp` one (`channelBinding`, `CARD_CHANNEL_PROVIDERS`; `whatsAppBinding` stays exported as the same function). The docs show a `CHANNEL_SERVICE_DID` listing two gateways, served by the oracle's one `AUTH_HUB_CHANNEL_SERVICE_KEY`.
+
 ## 0.58.0
 
 ### Minor Changes

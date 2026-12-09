@@ -1,6 +1,6 @@
 {
   "name": "@ixo/oracle-runtime-workers",
-  "version": "0.58.0",
+  "version": "0.69.1",
   "description": "QiForge oracle runtime for Cloudflare Workers — Durable Object per user (SQLite in WASM over DO storage), Matrix E2EE gateway Durable Object, Hono HTTP/SSE shell.",
   "private": false,
   "publishConfig": {
@@ -25,6 +25,9 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./external-skills": "./src/external-skills/plugin.ts",
+    "./weather-skills": "./src/core/plugins/weather/skills/bundle.ts",
+    "./mcp": "./src/mcp/publish.ts",
     "./gateway": "./src/gateway-worker.ts",
     "./hub-actions/client": "./src/hub-actions/client.ts",
     "./hub-actions/request": "./src/hub-actions/request.ts",
@@ -40,7 +43,8 @@
     "!src/core/test-fixtures.ts",
     "!src/plugins/mcp-test-server.ts",
     "!src/plugins/pod-creator/test-fixtures.ts",
-    "!src/plugins/credentials/test-fixtures.ts"
+    "!src/plugins/credentials/test-fixtures.ts",
+    "!src/traces/test-helpers.ts"
   ],
   "dependencies": {
     "@ixo/action-protocol": "0.9.1",
@@ -55,7 +59,7 @@
     "@ixo/editor": "6.0.1",
     "@ixo/impactxclient-sdk": "3.0.0",
     "@ixo/ixo-transaction": "workspace:*",
-    "@ixo/matrix-bot-workers-sdk": "0.7.3",
+    "@ixo/matrix-bot-workers-sdk": "0.8.0",
     "@ixo/matrix-crdt": "^1.2.5",
     "@ixo/oracles-chain-client": "workspace:*",
     "@ixo/ucan": "workspace:*",
@@ -64,6 +68,8 @@
     "@langchain/langgraph-checkpoint": "1.2.2",
     "@langchain/mcp-adapters": "2.0.2",
     "@langchain/openai": "1.8.0",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "@noble/hashes": "^1.8.0",
     "cron-parser": "^5.5.0",
     "gray-matter": "^4.0.3",

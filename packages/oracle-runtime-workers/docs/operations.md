@@ -21,6 +21,7 @@ Public (UCAN-authenticated unless noted):
 | `GET /runs/active`                                                              | Every active run of the caller's chats, for a chat list's live status ([durable runs](#turns-durable-runs)).                        |
 | `POST /channels/turn`                                                           | IXO Channels ingress, own channel UCAN policy; refusals carry a `code` ([channels](channels.md#errors)).                            |
 | `PUT/GET /topic-deliverables/:operationId`, `POST …/:operationId/cancel`        | Owner-only Topic deliverables (`TOPIC_DELIVERABLES_ENABLED=true`, else 404; [architecture](architecture.md#topic-deliverable-api)). |
+| `POST /action-interactions/mcp`                                                 | MCP tool `get_task_card` ([`taskCardMcp`](action-interactions.md#owner-task-cards-over-mcp), `ACTION_INTERACTIONS_ENABLED`).        |
 | `POST/GET/DELETE /delegation`                                                   | The user's deposited UCAN delegation.                                                                                               |
 | `GET /socket.io/*`                                                              | The realtime channel (websocket transport only).                                                                                    |
 | `/byo-llm/*`                                                                    | Bring-your-own-credential lane (`BYO_LLM_ENABLED`).                                                                                 |
@@ -60,6 +61,52 @@ budget (see [configuration](configuration.md#wrangler-config)); the
   and the socket CONNECT; it does not renew for `VFS_AUTH_FAILED`. A new
   delegation seen in `x-ucan-delegation` replaces the user object's stored
   copy (`meta:delegation`), which header-less turns mint from.
+- **Billing delegation of a turn.** `POST /messages/:sessionId` accepts an
+  optional `x-ucan-billing-delegation`: a UCAN delegation (base64 CAR, the
+  `x-ucan-delegation` encoding) whose facts say who pays for that turn (the
+  Companion's billing plugin reads `billTo`; the runtime never reads facts
+  or capabilities). Absent, nothing changes. Present, the shell checks it
+  like `x-ucan-delegation` (signatures of the whole chain, this oracle as
+  audience, chain bounds, an effective expiry that is required and not
+  passed) and also requires that the request was authenticated by a signed
+  invocation whose signer issued it, an expiry on EVERY UCAN of the chain
+  (the billing engine refuses a source token without one), at least 30
+  minutes of life left when the turn starts
+  (`MIN_BILLING_DELEGATION_LIFETIME_SECONDS`; nothing re-checks it later and
+  the engine refuses an expired token, so a turn admitted on a nearly dead
+  one could never be billed; the Companion billing plugin enforces the same
+  30 minutes), and at most 16 KiB of token. Revocation is NOT checked: no
+  revocation checker is configured, as for `x-ucan-delegation`; the expiry
+  is what bounds the token. The Portal should mint it for days and renew it
+  when under an hour is left. A bad one refuses the turn before the user
+  object is asked:
+  `400 {"statusCode":400,"code":"billing_delegation_invalid","message":"Invalid billing delegation: <reason>"}`
+  — never "no billing delegation", and a 400 so clients do not renew their
+  credentials for it. A DID of its chain that cannot be resolved right now
+  (Blocksync down, timing out or answering an error: `@ixo/ucan`'s
+  `DID_RESOLUTION_UNAVAILABLE`) is our outage, not a bad token:
+  `503 {"statusCode":503,"code":"billing_delegation_unavailable","message":"The billing delegation could not be checked right now; try again shortly (<reason>)","retryable":true,"details":{"retryAfterSeconds":5}}`
+  with `Retry-After: 5`; the same message can be sent again. Concurrent
+  requests with one token on a cold cache share one chain verification. A
+  valid one rides on that turn's request only: it is
+  never written to `meta:delegation` and never changes
+  `ctx.user.ucanDelegation`; plugins see it as `ctx.user.billingDelegation`
+  (`{ raw, issuer, audience, expiration, facts }`) on the turn gate, request
+  admission, the agent's tools and middlewares, `onModelCall` and
+  `onTurnUsage` of that turn, and nowhere else (other turns of the person,
+  Matrix, channel and task turns, wakes and model calls outside a turn).
+  It is stored with the run, so a queued attempt or one resumed after the
+  object restarts keeps it, and it is taken out of the run row in the
+  transaction that closes the run (also for a run closed as interrupted;
+  a close whose write failed leaves the row active, and the recovery that
+  closes it on the next boot takes the token out then). While a run is
+  open its row (`turn_runs.request`) holds the raw token, and the user's
+  SQLite file is what the daily owner copy exports: the owner-copy export
+  has no per-table or per-column exclusion (it is the whole database file),
+  so an owner copy written while a team turn runs contains that token. It
+  is the person's own token, in their own encrypted copy, next to the
+  personal delegation the same rows already carry (`turn.identity`), and it
+  expires. Other routes ignore the header.
 - **Socket upgrades.** `GET /socket.io/*` is unauthenticated until the
   socket.io CONNECT packet. Before any user object is addressed, the shell
   requires `userDid` to be a W3C DID of at most 512 characters (else 400)
@@ -828,10 +875,12 @@ full history for the rest of this turn`); it never replaces the
   caching, and gets no `cache_control`. `CONTEXT_CACHE_COLD_MS` (35
   minutes) was measured on OpenAI: an Anthropic thread idle for 5 to 35
   minutes has lost its cache but still counts as warm.
-- **Provider routing.** Every call to a GPT-5.6 model on OpenRouter
-  (`openai/gpt-5.6-luna`, `-terra`, `-sol`; `OPENROUTER_GPT_5_6_IDS`), on
-  any role (`main`, and the summarizer, skills and sub-agent roles that run
-  luna by default, or any role given a GPT-5.6 id), carries
+- **Provider routing.** Every call to a GPT-6 or GPT-5.6 model on
+  OpenRouter (`openai/gpt-6-luna`, `-sol`, `-astra`,
+  `openai/gpt-5.6-luna`, `-terra`, `-sol`;
+  `OPENROUTER_OPENAI_GPT_PINNED_IDS`), on any role (`main`, and the
+  summarizer, skills and sub-agent roles that run `openai/gpt-6-luna` by
+  default, or any role given one of these ids), carries
   `provider: {"order": ["openai", "azure"], "allow_fallbacks": true}`
   (`openRouterProviderRouting`, `src/core/llm.ts`). Any other model's `main`
   call carries `provider: {"sort": "latency"}`; its calls on the other roles
@@ -842,7 +891,9 @@ full history for the rest of this turn`); it never replaces the
   Bedrock, where a repeat of an 8.3k-token prefix seconds later hit the
   cache on 0 of 5, 2 of 10, 6 of 12 and 5 of 5 calls in four runs, against
   every call on OpenAI and on Azure (Nov 9 2026); a miss costs about 11
-  times a hit ($0.0021 against $0.00019). OpenAI
+  times a hit ($0.0021 against $0.00019). GPT-6 Luna has the same
+  providers (OpenAI, Azure, Bedrock, plus Google Vertex) and the same
+  pin. OpenAI
   adds about 0.1 s to a non-streamed call and 0.4 s to the first streamed
   token against Bedrock; Azure adds 1.3 s, so it is second. `terra` and
   `sol` already went to OpenAI under latency sorting. With
@@ -854,8 +905,8 @@ full history for the rest of this turn`); it never replaces the
   uptime). The base slugs `openai` and `azure` leave out OpenAI's `flex`
   and `fast` tier endpoints and the regional Azure endpoints, which cost 10%
   more. Calls do not set OpenRouter's `provider.require_parameters`: it
-  would refuse every GPT-5.6 call with a 404, because no GPT-5.6 endpoint
-  accepts `temperature`.
+  would refuse every GPT-6 and GPT-5.6 call with a 404, because no
+  endpoint of these models accepts `temperature`.
 - **Stale results.** On a cold turn (one that opens at least
   `CONTEXT_CACHE_COLD_MS` after the turn before it) tool results older than
   the last `CONTEXT_STALE_RESULT_TURNS` finished turns become one-line stubs,
@@ -1730,7 +1781,84 @@ copy removed`; `legacyCleared` in `/debug/storage`).
   or failed media download) fails the boot like any owner-copy load, and the
   next request retries; it never starts an empty history. Only a legacy
   copy proven unusable (its whole header arrived and is not SQLite) counts
-  as absent, logged at error as `legacy Matrix copy is unusable`.
+  as absent, logged at error as `legacy Matrix copy is unusable`; and a
+  legacy copy whose room key is provably gone lets the user start empty
+  (next section). A legacy copy is redacted only when a fresh check says it
+  can be decrypted right now: a copy that cannot be read was never imported,
+  so it is kept (`legacy Matrix copy … kept`).
+
+### Old history whose key is missing
+
+A user who comes from the Node runtime has their history in one encrypted
+Matrix media event of their room (`m.ixo.media_state` points at it). If the
+oracle account's key backup no longer holds the room key of that event, no
+retry can ever read it. Such a user is started with an **empty** history
+instead of being refused for good, under one rule and no other:
+
+- **The only trigger** is the gateway answering `key-missing-from-backup`
+  (`MatrixGatewayObject.checkUserSnapshotKey`, on
+  `MatrixBotDO.checkHistoricalKey` of `@ixo/matrix-bot-workers-sdk`). It
+  answers that only when, in one call: the event exists and is megolm; this
+  device cannot decrypt it and the failure is exactly
+  `HISTORICAL_MESSAGE_WORKING_BACKUP`; the server's current backup version
+  is the one the device has active; `GET /room_keys/keys/{room}/{session}`
+  for that version returned 404 `M_NOT_FOUND`; the backup read again
+  afterwards has the same version, etag and key count; the pointer still
+  names the same event; and the event still does not decrypt.
+- **Everything else refuses as before** (503 `OWNER_COPY_UNAVAILABLE`,
+  retryable): a network error, a timeout, a 5xx, a 429, a backup that is not
+  active, is being replaced or changed during the check, a key that IS in
+  the backup, any other decryption failure, an unreachable gateway, a
+  gateway build without the check, and a VFS that could not be read (no
+  delegation). Nothing is concluded from an error message, from a count of
+  attempts or from elapsed time.
+- **Recorded first.** Before the user starts, a record is written to the
+  user object's storage (`meta:legacyKeyMissing`) and read back; if that
+  fails the user is refused (503, "…the record that keeps it recoverable
+  could not be saved…"). The record holds the room, the event id, the
+  pointer content as found, the megolm session id, the sending user and
+  device, the backup version, etag and key count that were checked, the
+  times and the runtime version. No key material and no message content.
+  It is copied into the user's database (`user_kv`, namespace
+  `runtime.legacy-history`, key `key-missing`), which goes to their VFS with
+  the next save.
+- **Nothing is deleted.** The event, its media and the pointer stay in the
+  room. The runtime writes nothing to Matrix on this path, and the cleanup
+  that redacts a migrated copy skips a copy it cannot decrypt.
+- **Slack.** One alert per user and checkpoint (`SLACK_ALERT_WEBHOOK_URL`),
+  sent after the boot and starting with the network, like every runtime
+  alert (`[testnet] …`). A failed or unconfigured send is logged at error and
+  tried again on every boot until Slack has accepted it once. Workers Logs
+  carry one line: `[legacy-key] {"event":"legacy_history_key_missing",…}`.
+
+**What happens later.**
+
+- _The user has not chatted since._ Every boot asks the key check again
+  (a few requests). The day it stops confirming the key missing, the legacy
+  copy is read as for anybody else, imported, saved to the VFS and then
+  redacted as an ordinary migrated copy. A second alert says so
+  (`Old chat history recovered and imported`).
+- _The user has chatted since._ Nothing is probed and nothing is imported:
+  two histories cannot be merged, and the new one is the user's. The old
+  copy stays in the room.
+
+**Restoring an old history by hand** (the user has chatted since and wants
+the old history instead of the new one):
+
+1. Put the room key back into the oracle account's backup. The alert names
+   the megolm session; the room bot's backup, or the user's own, may still
+   hold it. The gateway fetches a key from the backup the first time it
+   needs it; nothing has to be restarted.
+2. Keep the new history: download the user's
+   `/.oracles/<oracleDid>/state.db.gz` from their VFS and store it aside.
+3. Remove that file from the VFS, then `POST /debug/storage/reset` for the
+   user. The object boots cold, finds no VFS file, reads the legacy copy and
+   imports it.
+4. Confirm with `GET /debug/storage` (turns present) and the boot log
+   (`imported N bytes from legacy Matrix media`).
+
+There is no step that merges the two. Until step 3 nothing is lost: both
+copies exist.
 
 ## Realtime channel
 
@@ -2001,6 +2129,24 @@ ids, outside the runtime's control).
 
 The constants named here are listed in
 [configuration](configuration.md#built-in-limits).
+
+- **External MCP skills** (the opt-in `ExternalSkillsPlugin`): a supplier
+  that cannot be reached leaves every approval as it was (the tool says so,
+  the owner routes answer `503`); only a definite refusal, a changed manifest
+  or a failed verification ends one. A run stops at its first limit and
+  names it. Each refusal is logged under `[external-skills]` as `transient`
+  or `refused`, without the owner's DID, the task or the answer. Details and
+  values in [external MCP skills](external-mcp-skills.md).
+
+- **Asks skills**: the model reads only the bundled release; the hosted
+  connector is compared in the background, once per isolate and network
+  folder, and a failed check is retried after `SKILLS_DRIFT_RETRY_MS`. A
+  difference is one `[asks] skills drift: …` warning naming the folder and
+  each path as `missing`, `extra` or `different`. A check that could not be
+  completed is one `[asks] skills drift check for <folder> could not be
+completed …` warning with the error's class, code and first line. A match
+  logs nothing. Details and how to promote a release:
+  [external MCP skills](external-mcp-skills.md#asks-and-ixo-capsules).
 
 - **VFS file tools** act only on the file whose path equals the one given:
   `*` and `?` are not wildcards there (a real file whose name contains them
@@ -2647,6 +2793,22 @@ object created: `Cannot perform I/O on behalf of a different Durable Object
 turn on the Yo mainnet oracle, 13 Nov 2026 15:56Z; the reply was delivered,
 only that trace was incomplete).
 
+### Turn traces (IXO Traces) are per Durable Object too
+
+The turn tracer (`TRACES_API_KEY` + `TRACES` / `TRACES_ENDPOINT`, see
+[configuration](configuration.md#ixo-traces-turn-tracer)) is created per turn
+inside the user object, and its requests run in that object's own lane, one
+at a time, so no request is ever read by another object. A turn that does not
+arrive in the store shows in the logs as `[traces] turn <id>… not stored`,
+`refused` (with the service's error code and first issue path),
+`conflict: HTTP 409`, `dropped: HTTP 429` or `not sent`, with the count so
+far; a turn whose object died mid-turn has only its start marker, which the
+store shows as interrupted after 10 minutes. `[traces] the traces service
+does not accept contract version 1 …: turn traces of this isolate paused
+for 10 min` means the service was changed or rolled back to one that does
+not take this runtime's turns: nothing is sent from that isolate for 10
+minutes, then it tries again.
+
 ### A gateway reset can leave the old instance running: it stands down
 
 A Durable Object reset with unchanged code (a `wrangler tail` or dashboard
@@ -2677,6 +2839,139 @@ delivers the reply`).
 Do not keep `wrangler tail` running on a gateway: every attach, detach and
 reconnect is a reset about five minutes later (deferred code updates). Read
 the stored Workers Logs instead.
+
+## Channel request metrics
+
+Every request to `POST /channels/turn`, `/channels/control`,
+`/channels/history` and `/channels/media` writes one Workers Analytics Engine data point when the
+oracle binds the optional `OPS_ANALYTICS` dataset
+([configuration](configuration.md#ops-and-misc)), and every request the route
+refused or failed (status 400 or more) logs one line, bound or not
+(`src/channels/ops-analytics.ts`, the `/channels/*` middleware in
+`src/shell/app.ts`).
+
+- **Layout:** the IXO ops datasets' layout (`ixo_yo_ops`: Yo Rewards
+  `yo-rewards`, Yo Referrals `yo-referrals`, the Yo plugins `yo-agent`), under
+  the runtime's own index `oracle-runtime`. Bind it to the dataset the oracle
+  already writes, or to one of its own.
+- **Never in the way:** `writeDataPoint` is not awaited and is in a `try`;
+  the object calls are timed in a thunk (`timedObjectCall(op, async () =>
+stub.channelTurn(…))`), never through a Proxy around the stub.
+- **Nothing personal:** fixed names and codes only. Never a DID, binding id,
+  device id, session id, message text, cursor, URL or error message. A code
+  that does not look like one (`^[A-Za-z][A-Za-z0-9_.:-]{0,47}$`) is written
+  empty; a provider id other than `web`, `whatsapp` and `telegram` is
+  `other`. The log line carries a history read's request id only when it is
+  the gateway's `web-history:<uuid>`.
+- **Limits** ([Analytics Engine limits](https://developers.cloudflare.com/analytics/analytics-engine/limits/)):
+  one point per request (at most 250 per invocation), 9 short blobs, 6
+  doubles, one index; kept three months.
+
+| Column    | Meaning                                                                                                                                                                                                                     |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `index1`  | `oracle-runtime`                                                                                                                                                                                                            |
+| `blob1`   | Kind: `http`                                                                                                                                                                                                                |
+| `blob2`   | Route: `POST /channels/turn`, `POST /channels/control`, `POST /channels/history`, `POST /channels/media`                                                                                                                    |
+| `blob3`   | Outcome: `ok`, `client_error` (4xx), `server_error` (5xx), `exception` (an error the route did not expect; it answered 503 `unavailable`)                                                                                   |
+| `blob4`   | HTTP status                                                                                                                                                                                                                 |
+| `blob5`   | The refusal code (`ChannelErrorCode`: `session_conflict`, `control_not_supported`, `invalid_cursor`, `binding_inactive`, `rate_limited`, …) or, for `exception`, the error's class name                                     |
+| `blob6`   | Empty (campaign, Yo Rewards only)                                                                                                                                                                                           |
+| `blob7`   | Caller: `gateway`                                                                                                                                                                                                           |
+| `blob8`   | Channel: `web`, `whatsapp`, `telegram`, `other`; empty when the body did not parse                                                                                                                                          |
+| `blob9`   | Turn phase (`/channels/turn` only): `poll` (a warm object answered a poll of an existing run), `admit` (checked with the Auth Hub and admitted); for `/channels/media` what was asked for: `file` or `artifact`; else empty |
+| `double1` | Duration in milliseconds (the Workers clock moves on I/O only)                                                                                                                                                              |
+| `double2` | 1                                                                                                                                                                                                                           |
+| `double3` | History: items on the page (messages and dividers)                                                                                                                                                                          |
+| `double4` | History: items carrying a Reply Plan                                                                                                                                                                                        |
+| `double5` | History: turns asked for (`limit`, default 20)                                                                                                                                                                              |
+| `double6` | Milliseconds waiting on the person's object (its RPC calls); the rest of `double1` is the invocation check, the Auth Hub and the limiter                                                                                    |
+
+The log line, `warn` for 4xx and `error` for 5xx (an unexpected failure also
+keeps its `[channels] … failed unexpectedly: <cause>` line):
+
+```
+[channel-request] {"event":"channels.history","status":400,"outcome":"client_error","code":"invalid_cursor","provider":"web","ms":41,"objectMs":12,"limit":20,"requestId":"web-history:5b0c4f2e-…"}
+```
+
+Events: `channels.turn`, `channels.control`, `channels.history`. Search Workers
+Logs for `[channel-request]` and the event. A web control is always refused
+(`control_not_supported`, 403) and a turn naming a session its binding does
+not hold is `session_conflict` (409).
+
+Alerts: the runtime has no alert for these routes. The channel gateway alerts
+when the oracle is unreachable or answers 5xx, for turns and history reads;
+the runtime's Slack alerts (`SLACK_ALERT_WEBHOOK_URL`) are the storage
+watermark and the old history whose key is missing. Every one starts with
+the oracle's `NETWORK` in brackets, e.g. `[testnet] :warning: *Oracle user
+storage crossed 1 GB*` (no prefix when `NETWORK` is unset), so a single Slack
+channel can be shared by all networks.
+
+Queries ([SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/);
+counts are `SUM(_sample_interval)`, percentiles
+`quantileExactWeighted(q)(doubleN, _sample_interval)`; replace `ixo_yo_ops`
+with the dataset the oracle binds):
+
+History latency and page size, per day:
+
+```sql
+SELECT toStartOfDay(timestamp) AS day, SUM(_sample_interval) AS reads,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+  quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms,
+  quantileExactWeighted(0.95)(double6, _sample_interval) AS p95_object_ms,
+  round(SUM(double3 * _sample_interval) / SUM(_sample_interval), 1) AS mean_items,
+  round(SUM(double4 * _sample_interval) / SUM(_sample_interval), 1) AS mean_plans
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND blob2 = 'POST /channels/history' AND blob3 = 'ok'
+  AND timestamp > NOW() - INTERVAL '7' DAY
+GROUP BY day
+ORDER BY day DESC
+```
+
+History failures by code:
+
+```sql
+SELECT blob3 AS outcome, blob4 AS status, blob5 AS code,
+  SUM(_sample_interval) AS reads, toUnixTimestamp(max(timestamp)) AS last_seen
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND blob2 = 'POST /channels/history' AND blob3 != 'ok'
+  AND timestamp > NOW() - INTERVAL '7' DAY
+GROUP BY outcome, status, code
+ORDER BY reads DESC
+```
+
+Refusals by kind and channel (web controls, session conflicts, and every
+other code):
+
+```sql
+SELECT blob2 AS route, blob8 AS channel, blob5 AS code, blob4 AS status,
+  SUM(_sample_interval) AS requests
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND blob3 != 'ok' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY route, channel, code, status
+ORDER BY requests DESC
+```
+
+Requests, failures and latency per route and channel:
+
+```sql
+SELECT blob2 AS route, blob8 AS channel, blob9 AS phase,
+  SUM(_sample_interval) AS requests,
+  SUM(IF(blob3 = 'client_error', _sample_interval, 0)) AS refused,
+  SUM(IF(blob3 IN ('server_error', 'exception'), _sample_interval, 0)) AS failed,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+  quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY route, channel, phase
+ORDER BY requests DESC
+```
+
+The rich-message tools log, for each set that did not go out as asked, counts
+and the rule only: `[delivery] offer_choices as text: 4 options, longest title
+31, descriptions no` and `[delivery] send_cards as text (3 cards, whatsapp):
+card 2: title and text together must stay within 157 characters in a
+carousel`. A quoted link label is cut to `"…"`; never a title, a text or a
+link.
 
 ## Write claims and turn usage
 

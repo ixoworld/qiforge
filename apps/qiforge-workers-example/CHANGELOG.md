@@ -1,5 +1,103 @@
 # qiforge-workers-example
 
+## 0.0.91
+
+### Patch Changes
+
+- Updated dependencies [[`cbacd87`](https://github.com/ixoworld/qiforge/commit/cbacd87921d8e1d163176a006efb68f28b93ca6a)]:
+  - @ixo/oracle-runtime-workers@0.69.1
+
+## 0.0.90
+
+### Patch Changes
+
+- Updated dependencies [[`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39)]:
+  - @ixo/oracle-runtime-workers@0.69.0
+
+## 0.0.89
+
+### Patch Changes
+
+- Updated dependencies [[`02b3161`](https://github.com/ixoworld/qiforge/commit/02b3161ec8f68a7c14d0362a862394546ec8d552)]:
+  - @ixo/oracle-runtime-workers@0.68.0
+
+## 0.0.88
+
+### Patch Changes
+
+- Updated dependencies [[`266e49d`](https://github.com/ixoworld/qiforge/commit/266e49d627794a218bad31658a74b65ed013371b)]:
+  - @ixo/oracle-runtime-workers@0.67.0
+
+## 0.0.87
+
+### Patch Changes
+
+- Updated dependencies [[`18d0276`](https://github.com/ixoworld/qiforge/commit/18d0276954babeffdfb161d4824934ab945f85ed), [`bf5addb`](https://github.com/ixoworld/qiforge/commit/bf5addb0bbf534def17556fa3739bb5d6b3544da), [`c27e7aa`](https://github.com/ixoworld/qiforge/commit/c27e7aa6dbf759b4da7e74c27db70f2541a6b0a8)]:
+  - @ixo/oracle-runtime-workers@0.66.0
+
+## 0.0.86
+
+### Patch Changes
+
+- Updated dependencies [[`b27c225`](https://github.com/ixoworld/qiforge/commit/b27c22543ed14e45819518e2d9d6ae24e8ae8281)]:
+  - @ixo/oracle-runtime-workers@0.65.0
+
+## 0.0.85
+
+### Patch Changes
+
+- Updated dependencies [[`661cdc0`](https://github.com/ixoworld/qiforge/commit/661cdc0e6abff8e448a6c27200096a37568b820c)]:
+  - @ixo/oracle-runtime-workers@0.64.1
+
+## 0.0.84
+
+### Patch Changes
+
+- Updated dependencies [[`38f7f9e`](https://github.com/ixoworld/qiforge/commit/38f7f9ec855d8a8c5e515aa69e5bf3f8457972d1)]:
+  - @ixo/oracle-runtime-workers@0.64.0
+
+## 0.0.83
+
+### Patch Changes
+
+- Updated dependencies [[`3b69224`](https://github.com/ixoworld/qiforge/commit/3b692247f7c6523f433d82032d3ed9dbb151b42c)]:
+  - @ixo/oracle-runtime-workers@0.63.1
+
+## 0.0.82
+
+### Patch Changes
+
+- Updated dependencies [[`9f165fb`](https://github.com/ixoworld/qiforge/commit/9f165fbad0d0e0ad77cf971239c4c96d4edcd452)]:
+  - @ixo/oracle-runtime-workers@0.63.0
+
+## 0.0.81
+
+### Patch Changes
+
+- Updated dependencies [[`da5d053`](https://github.com/ixoworld/qiforge/commit/da5d053f248b993e894f4251ad9a1a44f92896be)]:
+  - @ixo/oracle-runtime-workers@0.62.0
+
+## 0.0.80
+
+### Patch Changes
+
+- Updated dependencies [[`0e17d5c`](https://github.com/ixoworld/qiforge/commit/0e17d5c6172568663c529ae942845d766b59c524)]:
+  - @ixo/oracle-runtime-workers@0.61.0
+
+## 0.0.79
+
+### Patch Changes
+
+- Updated dependencies [[`7f79c0b`](https://github.com/ixoworld/qiforge/commit/7f79c0bedd0565b6b99c987d705902671aaee7de)]:
+  - @ixo/oracle-runtime-workers@0.60.0
+
+## 0.0.78
+
+### Patch Changes
+
+- Updated dependencies [[`e0f2e7e`](https://github.com/ixoworld/qiforge/commit/e0f2e7e7a4448bfc18ec7fc18857e401ab436d5b), [`e0f2e7e`](https://github.com/ixoworld/qiforge/commit/e0f2e7e7a4448bfc18ec7fc18857e401ab436d5b)]:
+  - @ixo/oracle-runtime-workers@0.59.0
+
 ## 0.0.77
 
 ### Patch Changes

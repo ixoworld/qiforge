@@ -365,6 +365,121 @@ describe('useSendMessage', () => {
     expect(chat.status).toBe('error');
   });
 
+  it("sends a message's billing delegation on its POST only, never on a re-join or another message", async () => {
+    context = makeContext();
+    respond = (call) => {
+      if (call.method === 'POST') return openPost(call);
+      return new Response(frame('done', 3, { status: 'finished' }));
+    };
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let sending!: Promise<void>;
+    act(() => {
+      sending = result.current.sendMessage('hi', undefined, undefined, {
+        billingDelegation: 'billing-car',
+      });
+    });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    posts[0]!.close(); // the connection drops: the run is re-joined
+    await act(async () => {
+      await sending;
+    });
+    await act(async () => {
+      sending = result.current.sendMessage('again');
+    });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    posts[1]!.write(frame('done', 2, { status: 'finished' }));
+    posts[1]!.close();
+    await act(async () => {
+      await sending;
+    });
+
+    const billing = (c: Call) => c.headers['x-ucan-billing-delegation'];
+    const sent = calls.filter((c) => c.method === 'POST');
+    expect(sent.map(billing)).toEqual(['billing-car', undefined]);
+    const joins = calls.filter((c) => c.method === 'GET');
+    expect(joins.length).toBeGreaterThan(0);
+    expect(joins.map(billing)).toEqual(joins.map(() => undefined));
+    // The person's own delegation still travels as before.
+    expect(sent.map((c) => c.headers['x-ucan-delegation'])).toEqual([
+      'delegation',
+      'delegation',
+    ]);
+  });
+
+  it('a 400 billing_delegation_invalid fails the send at once with its code, no renewal', async () => {
+    const renewOracleAuth = vi.fn<RenewOracleAuth>(async () => true);
+    context = makeContext({ renewOracleAuth });
+    respond = () =>
+      Response.json(
+        {
+          statusCode: 400,
+          code: 'billing_delegation_invalid',
+          message: 'Invalid billing delegation: it has expired',
+        },
+        { status: 400 },
+      );
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let failure: unknown;
+    await act(async () => {
+      failure = await result.current
+        .sendMessage('hi', undefined, undefined, {
+          billingDelegation: 'expired-car',
+        })
+        .catch((e: unknown) => e);
+    });
+
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(renewOracleAuth).not.toHaveBeenCalled();
+    expect(failure).toMatchObject({
+      name: 'RequestError',
+      status: 400,
+      code: 'billing_delegation_invalid',
+    });
+  });
+
+  it('a 503 billing_delegation_unavailable fails the send like any retryable 503: code, retryable and retry delay exposed, no renewal', async () => {
+    const renewOracleAuth = vi.fn<RenewOracleAuth>(async () => true);
+    context = makeContext({ renewOracleAuth });
+    respond = () =>
+      Response.json(
+        {
+          statusCode: 503,
+          code: 'billing_delegation_unavailable',
+          message:
+            'The billing delegation could not be checked right now; try again shortly',
+          retryable: true,
+          details: { retryAfterSeconds: 5 },
+        },
+        { status: 503, headers: { 'retry-after': '5' } },
+      );
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let failure: unknown;
+    await act(async () => {
+      failure = await result.current
+        .sendMessage('hi', undefined, undefined, {
+          billingDelegation: 'team-car',
+        })
+        .catch((e: unknown) => e);
+    });
+
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(renewOracleAuth).not.toHaveBeenCalled();
+    expect(failure).toMatchObject({
+      name: 'RequestError',
+      status: 503,
+      code: 'billing_delegation_unavailable',
+      retryable: true,
+      details: { retryAfterSeconds: 5 },
+    });
+    expect(chat.status).toBe('error');
+  });
+
   it.each([
     {
       status: 402,

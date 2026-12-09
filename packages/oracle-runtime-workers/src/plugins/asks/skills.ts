@@ -1,200 +1,271 @@
 /**
- * The asks skills, read at runtime from the released ixo-plugins repo so a
- * newly published skill needs no oracle release: mainnet reads
- * `plugins/asks/skills/<name>/SKILL.md`, testnet and devnet
- * `plugins/asks-testnet/...` (practice money). The names come from
- * `plugins/<folder>/skills/index.json`.
+ * The asks skills: one reviewed release per network folder (`asks` on
+ * mainnet, `asks-testnet` on testnet and devnet), bundled in
+ * `skills.bundled.json`. The model only ever reads these bundled files, and
+ * reading one never waits on the network.
  *
- * Never on a turn's path: `skills()` answers from memory, then the Workers
- * cache (across isolate restarts), then the bundled copy, and refreshes in
- * the background once the copy is an hour old, with `If-None-Match` so an
- * unchanged file costs a 304. Everything is read from
- * raw.githubusercontent.com. Any failure keeps what is there.
- *
- * The bundled copy (`skills.bundled.json`) was taken from ixo-plugins `main`;
- * refresh it by re-reading the same two folders when the skills change a lot.
+ * The hosted Asks connector serves the same release over MCP Skills. Off the
+ * turn's path, at most once per isolate and folder, a drift check lists the
+ * connector's skills and compares every bundled file with the size and
+ * SHA-256 digest of its manifest entry, so a missing, extra or changed file
+ * is found without downloading any. A difference or a check that could not
+ * be completed is logged as one warning; a release that matches is not
+ * logged.
  */
-import bundled from './skills.bundled.json';
-
-export const SKILLS_TTL_MS = 60 * 60_000;
-/** After a failed refresh, wait this long before trying GitHub again. */
-export const SKILLS_RETRY_MS = 5 * 60_000;
-
-const REPO = 'ixoworld/ixo-plugins';
-const BRANCH = 'main';
-const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
-/** A skill can be preloaded into a turn's system prompt: keep it bounded. */
-export const MAX_SKILL_CHARS = 16_000;
-export const MAX_SKILLS = 30;
+import type { Skill as ServedSkill } from '@modelcontextprotocol/client/ext/skills';
+import {
+  withConnection,
+  type ExternalSkillConnection,
+} from '../../external-skills/connection';
+import { errorSummary } from '../../core/utils';
+import release from './skills.bundled.json';
 
 export type SkillFolder = 'asks' | 'asks-testnet';
-
 export const folderOf = (network: unknown): SkillFolder =>
   network === 'mainnet' ? 'asks' : 'asks-testnet';
 
+/** After a drift check that could not be completed, wait this long before the next. */
+export const SKILLS_DRIFT_RETRY_MS = 60 * 60_000;
+/** One whole drift check: the sign-in lookup, connecting and listing. */
+export const SKILLS_DRIFT_TIMEOUT_MS = 30_000;
+/** Paths named in one drift warning; the rest are counted. */
+export const SKILLS_DRIFT_LOGGED_PATHS = 20;
+
 export interface Skill {
   name: string;
-  /** The frontmatter's one-line `description`. */
   description: string;
-  /** The whole SKILL.md. */
   text: string;
+  paths?: string[];
+  read?: (path: string) => Promise<string>;
 }
 
-export interface SkillSnapshot {
-  fetchedAt: number;
-  listEtag?: string;
-  files: Record<string, { text: string; etag?: string }>;
-}
-
-/** Storage that outlives the isolate. */
-export interface SkillCache {
-  read(folder: SkillFolder): Promise<SkillSnapshot | undefined>;
-  write(folder: SkillFolder, snapshot: SkillSnapshot): Promise<void>;
-}
-
+/** The frontmatter's one-line `description`. Never throws: a value it cannot unquote comes back as written. */
 export function descriptionOf(text: string): string {
   const front = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? '';
-  const line = /^description:\s*(.+)$/m.exec(front)?.[1] ?? '';
-  return line.trim().replace(/^(["'])(.*)\1$/, '$2');
-}
-
-export function bundledSnapshot(folder: SkillFolder): SkillSnapshot {
-  const files = bundled[folder];
-  return {
-    fetchedAt: 0,
-    files: Object.fromEntries(
-      Object.entries(files).map(([name, text]) => [name, { text }]),
-    ),
-  };
-}
-
-/** The Workers cache (per data centre); absent outside Workers. */
-export function workersSkillCache(): SkillCache | undefined {
-  const storage = (globalThis as { caches?: { default?: Cache } }).caches;
-  const cache = storage?.default;
-  if (!cache) return undefined;
-  const key = (folder: SkillFolder) =>
-    new Request(`https://asks-skills.oracle.invalid/${folder}`);
-  return {
-    read: async (folder) => {
-      const hit = await cache.match(key(folder));
-      return hit ? await hit.json<SkillSnapshot>() : undefined;
-    },
-    write: (folder, snapshot) =>
-      cache.put(
-        key(folder),
-        new Response(JSON.stringify(snapshot), {
-          headers: {
-            'content-type': 'application/json',
-            'cache-control': 'max-age=604800',
-          },
-        }),
-      ),
-  };
-}
-
-export interface AsksSkillsDeps {
-  folder: SkillFolder;
-  fetch: typeof fetch;
-  now: () => number;
-  cache?: SkillCache;
-  warn?: (line: string) => void;
-}
-
-export class AsksSkills {
-  private snapshot: SkillSnapshot | null = null;
-
-  private cacheRead: Promise<void> | null = null;
-
-  private refreshing: Promise<void> | null = null;
-
-  private retryAt = 0;
-
-  constructor(private readonly deps: AsksSkillsDeps) {}
-
-  /** The skills as known now. Starts a background refresh when they are an hour old. */
-  async skills(
-    background?: (work: Promise<unknown>) => void,
-  ): Promise<Skill[]> {
-    this.cacheRead ??= (async () => {
-      const kept = await this.deps.cache
-        ?.read(this.deps.folder)
-        .catch(() => undefined);
-      if (kept && !this.snapshot) this.snapshot = kept;
-    })();
-    await this.cacheRead;
-    const now = this.deps.now();
-    const fresh =
-      this.snapshot && now - this.snapshot.fetchedAt < SKILLS_TTL_MS;
-    if (!fresh && now >= this.retryAt) {
-      const work = this.refresh();
-      if (background) background(work);
+  const value = (/^description:\s*(.+)$/m.exec(front)?.[1] ?? '').trim();
+  if (value.startsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      // Not a JSON-compatible double-quoted scalar: keep the raw value.
     }
-    const files = (this.snapshot ?? bundledSnapshot(this.deps.folder)).files;
-    return Object.entries(files)
-      .map(([name, { text }]) => ({
+    return value;
+  }
+  const single = /^'(.*)'$/.exec(value);
+  return single ? single[1]!.replaceAll("''", "'") : value;
+}
+
+/** What the background drift check needs from the plugin. */
+export interface DriftCheck {
+  /**
+   * The connector, signed in as the current person, or `null` when they are
+   * not connected to Asks (skipped quietly; a later connected turn checks).
+   * Throws when the sign-in cannot be read.
+   */
+  connect: () => Promise<ExternalSkillConnection | null>;
+  warn: (line: string) => void;
+  /** Keeps the check alive past the turn that started it (`RuntimeContext.background`). */
+  background?: (work: Promise<unknown>) => void;
+  now?: () => number;
+}
+
+type Difference = { kind: 'missing' | 'extra' | 'different'; path: string };
+
+interface DriftState {
+  /** A check finished (matching or not): no further check in this isolate. */
+  done: boolean;
+  /** When the last check that could not be completed ended. */
+  failedAt?: number;
+  /** The check in flight; after the timeout it no longer blocks a new one. */
+  running?: { since: number };
+}
+
+/** Per isolate, per folder. */
+const driftStates = new Map<SkillFolder, DriftState>();
+
+/** Forget every drift check of this isolate (tests). */
+export function resetSkillsDriftChecks(): void {
+  driftStates.clear();
+}
+
+async function sha256(bytes: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return (
+    'sha256:' +
+    Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
+  );
+}
+
+/** Each bundled file against the connector's manifest, by size and digest. */
+async function compareRelease(
+  folder: SkillFolder,
+  served: readonly ServedSkill[],
+): Promise<Difference[]> {
+  const files: Record<string, string> = release[folder];
+  const prefix = `skill://${folder}/`;
+  const listed = new Map<string, { size: number; digest: string }>();
+  for (const skill of served) {
+    if (!skill.uri.startsWith(prefix)) continue;
+    if (skill.resources === 'dynamic')
+      throw new Error(`${skill.uri} lists no files to compare`);
+    for (const file of skill.resources)
+      listed.set(
+        file.uri.startsWith(prefix) ? file.uri.slice(prefix.length) : file.uri,
+        file,
+      );
+  }
+  const differences: Difference[] = [];
+  for (const [path, text] of Object.entries(files)) {
+    const entry = listed.get(path);
+    listed.delete(path);
+    if (!entry) {
+      differences.push({ kind: 'missing', path });
+      continue;
+    }
+    const bytes = new TextEncoder().encode(text);
+    if (entry.size !== bytes.length || entry.digest !== (await sha256(bytes)))
+      differences.push({ kind: 'different', path });
+  }
+  for (const path of listed.keys()) differences.push({ kind: 'extra', path });
+  return differences;
+}
+
+/** The connector's release against the bundled one, or `disconnected`. Rejects after `SKILLS_DRIFT_TIMEOUT_MS`. */
+async function checkRelease(
+  folder: SkillFolder,
+  check: DriftCheck,
+): Promise<Difference[] | 'disconnected'> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(
+        `no answer within ${SKILLS_DRIFT_TIMEOUT_MS / 1000} s`,
+      );
+      error.name = 'TimeoutError';
+      controller.abort(error);
+      reject(error);
+    }, SKILLS_DRIFT_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([
+      (async () => {
+        const source = await check.connect();
+        if (!source) return 'disconnected' as const;
+        const listing = await withConnection(
+          source,
+          '',
+          controller.signal,
+          (_client, skills) => skills.list(),
+        );
+        return compareRelease(folder, listing.skills);
+      })(),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Printable and bounded: a path the connector lists is its data. */
+const shownPath = (path: string) =>
+  path.replace(/[^\x20-\x7e]/g, '?').slice(0, 200);
+
+function driftLine(folder: SkillFolder, differences: Difference[]): string {
+  const shown = differences
+    .slice(0, SKILLS_DRIFT_LOGGED_PATHS)
+    .map(({ kind, path }) => `${kind} ${shownPath(path)}`)
+    .join(', ');
+  const more =
+    differences.length > SKILLS_DRIFT_LOGGED_PATHS
+      ? ` and ${differences.length - SKILLS_DRIFT_LOGGED_PATHS} more`
+      : '';
+  return `[asks] skills drift: the ${folder} connector serves a release that differs from the bundled one in ${differences.length} file(s): ${shown}${more}. The model keeps reading the bundled release.`;
+}
+
+/** The error's class, its code when it has one, and the first line of its message. */
+function failureLine(folder: SkillFolder, error: unknown): string {
+  const name = error instanceof Error ? error.name : typeof error;
+  const code =
+    error instanceof Error &&
+    'code' in error &&
+    (typeof error.code === 'string' || typeof error.code === 'number')
+      ? ` (${error.code})`
+      : '';
+  return `[asks] skills drift check for ${folder} could not be completed, next try in ${SKILLS_DRIFT_RETRY_MS / 60_000} min: ${name}${code}: ${errorSummary(error)}`;
+}
+
+/** Start the folder's drift check unless one finished, one is running or one failed within the retry interval. Never throws. */
+function startDriftCheck(folder: SkillFolder, check: DriftCheck): void {
+  const now = check.now ?? Date.now;
+  let state = driftStates.get(folder);
+  if (!state) {
+    state = { done: false };
+    driftStates.set(folder, state);
+  }
+  const at = now();
+  if (
+    state.done ||
+    (state.running && at - state.running.since < SKILLS_DRIFT_TIMEOUT_MS) ||
+    (state.failedAt !== undefined &&
+      at - state.failedAt < SKILLS_DRIFT_RETRY_MS)
+  )
+    return;
+  const running = { since: at };
+  const settled = state;
+  settled.running = running;
+  const work = checkRelease(folder, check)
+    .then(
+      (outcome) => {
+        if (outcome === 'disconnected') return;
+        settled.done = true;
+        settled.failedAt = undefined;
+        if (outcome.length > 0) check.warn(driftLine(folder, outcome));
+      },
+      (error: unknown) => {
+        settled.failedAt = now();
+        check.warn(failureLine(folder, error));
+      },
+    )
+    .finally(() => {
+      if (settled.running === running) settled.running = undefined;
+    });
+  try {
+    check.background?.(work);
+  } catch {
+    // Without a keep-alive the check still runs, detached.
+  }
+}
+
+/**
+ * Only this reviewed release may enter the native, tool-capable picker
+ * context. With `check`, reading a file also starts the background drift
+ * check (see the module comment); the read itself never waits for it.
+ */
+export function releaseSkills(
+  folder: SkillFolder,
+  check?: DriftCheck,
+): Skill[] {
+  const files: Record<string, string> = release[folder];
+  return Object.keys(files)
+    .filter((path) => /^[^/]+\/SKILL\.md$/.test(path))
+    .map((root) => {
+      const name = root.split('/')[0]!;
+      const paths = Object.keys(files)
+        .filter((path) => path.startsWith(name + '/'))
+        .map((path) => path.slice(name.length + 1));
+      return {
         name,
-        description: descriptionOf(text),
-        text,
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }
-
-  /** Single-flight; never rejects. */
-  refresh(): Promise<void> {
-    this.refreshing ??= this.pull()
-      .catch((error: unknown) => {
-        this.retryAt = this.deps.now() + SKILLS_RETRY_MS;
-        this.deps.warn?.(
-          `[asks] skills refresh failed, keeping the current copy: ${String(error)}`,
-        );
-      })
-      .finally(() => {
-        this.refreshing = null;
-      });
-    return this.refreshing;
-  }
-
-  private async pull(): Promise<void> {
-    const { folder } = this.deps;
-    const before = this.snapshot ?? bundledSnapshot(folder);
-    // Not GitHub's API: unauthenticated, it answers 403 on Cloudflare's shared IPs.
-    const list = await this.deps.fetch(
-      `https://raw.githubusercontent.com/${REPO}/${BRANCH}/plugins/${folder}/skills/index.json`,
-      { headers: before.listEtag ? { 'if-none-match': before.listEtag } : {} },
-    );
-    let names: string[];
-    if (list.status === 304) names = Object.keys(before.files);
-    else if (list.ok) {
-      const index = await list.json<unknown>();
-      if (!Array.isArray(index)) throw new Error('index.json is not a list');
-      names = index.filter((name): name is string => typeof name === 'string');
-    } else throw new Error(`index.json answered ${list.status}`);
-    names = names.filter((name) => SKILL_NAME.test(name)).slice(0, MAX_SKILLS);
-
-    const files: SkillSnapshot['files'] = {};
-    await Promise.all(
-      names.map(async (name) => {
-        const kept = before.files[name];
-        const response = await this.deps.fetch(
-          `https://raw.githubusercontent.com/${REPO}/${BRANCH}/plugins/${folder}/skills/${name}/SKILL.md`,
-          { headers: kept?.etag ? { 'if-none-match': kept.etag } : {} },
-        );
-        if (response.status === 304 && kept) files[name] = kept;
-        else if (response.ok)
-          files[name] = {
-            text: (await response.text()).slice(0, MAX_SKILL_CHARS),
-            etag: response.headers.get('etag') ?? undefined,
-          };
-        else if (response.status !== 404 && kept) files[name] = kept;
-      }),
-    );
-    if (Object.keys(files).length === 0) throw new Error('no skills read');
-    this.snapshot = {
-      fetchedAt: this.deps.now(),
-      listEtag: list.headers.get('etag') ?? before.listEtag,
-      files,
-    };
-    await this.deps.cache?.write(folder, this.snapshot).catch(() => undefined);
-  }
+        paths,
+        text: files[root]!,
+        description: descriptionOf(files[root]!),
+        async read(path: string) {
+          if (!paths.includes(path))
+            throw new Error('File is outside the released skill.');
+          if (check) startDriftCheck(folder, check);
+          return files[name + '/' + path]!;
+        },
+      };
+    });
 }
