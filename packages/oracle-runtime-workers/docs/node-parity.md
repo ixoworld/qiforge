@@ -127,6 +127,10 @@ runtime since then exist only here; they are listed under
   `POST /delegation` also validates what it stores (this oracle's audience,
   issued by the caller, else 403) and stores the token's own expiry, never
   an `expiration` sent in the body.
+  `x-ucan-billing-delegation` on `POST /messages/:sessionId` (a per-turn
+  payer, `ctx.user.billingDelegation`; invalid = `400
+billing_delegation_invalid`) is Workers only; Node ignores the header
+  ([operations](operations.md#routes)).
 - **`GET /models`**: Node's `ModelListing` shape, priced from live OpenRouter
   list prices (cached an hour, catalog baselines on failure) times
   `MODEL_PRICE_MARKUP`. A host override, `createOracleWorker({ listModels })`,

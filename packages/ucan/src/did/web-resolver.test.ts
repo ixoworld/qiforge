@@ -214,6 +214,41 @@ describe('createWebDIDResolver', () => {
     });
   });
 
+  describe('unavailable vs definitive failures', () => {
+    const statusFetch =
+      (status: number): typeof globalThis.fetch =>
+      async () =>
+        new Response('', { status });
+
+    it.each([500, 502, 503, 429])(
+      'marks HTTP %i unavailable',
+      async (status) => {
+        const result = await createWebDIDResolver({
+          fetch: statusFetch(status),
+        })('did:web:example.com');
+        expect('error' in result && result.error.unavailable).toBe(true);
+      },
+    );
+
+    it('marks a failed fetch unavailable', async () => {
+      const result = await createWebDIDResolver({
+        fetch: () => Promise.reject(new Error('ENOTFOUND')),
+      })('did:web:example.com');
+      expect('error' in result && result.error.unavailable).toBe(true);
+    });
+
+    it.each([404, 410, 403])(
+      'does not mark HTTP %i (the host answered about the DID)',
+      async (status) => {
+        const result = await createWebDIDResolver({
+          fetch: statusFetch(status),
+        })('did:web:example.com');
+        expect('error' in result).toBe(true);
+        expect('error' in result && result.error.unavailable).toBeUndefined();
+      },
+    );
+  });
+
   it('uses the global fetch current at lookup time, not at creation', async () => {
     const resolver = createWebDIDResolver();
     const { fetch, urls } = await documentFetch();

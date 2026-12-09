@@ -16,6 +16,31 @@ The types are exported from `@ixo/oracle-runtime-workers`. Source:
 `src/core/turn-gate.ts`, `src/core/model-call-reporter.ts`,
 `src/llm/platform-models-policy.ts`.
 
+**Who pays for a turn.** A Portal turn may carry a billing delegation
+(`x-ucan-billing-delegation`, see [operations](operations.md#routes)): a
+UCAN delegation from the person to this oracle whose facts name a payer.
+The shell validated it (signatures, audience, issuer = the person, an
+expiry on every UCAN of the chain, at least 30 minutes of it left; no
+revocation check); the runtime does not read its facts. `gateTurn`,
+`onModelCall` and `onTurnUsage` of that turn (and its tools) see it as
+`ctx.user.billingDelegation` (`BillingDelegation`: `raw`, `issuer`,
+`audience`, `expiration`, `facts`); on every other turn, and on calls and
+wakes outside a turn, it is undefined. It is never the person's
+`ctx.user.ucanDelegation`, and a queued attempt or one resumed after a
+restart sees the same value.
+
+Work a team turn starts but that runs later as its own turn is billed to
+the person, never to the team: a task or reminder created during a team
+turn, its scheduled runs, a background (task) run and a wake carry no
+billing delegation (a task stores no turn context, and the scheduler's turn
+request has none), so `ctx.user.billingDelegation` is undefined there and a
+billing plugin charges the person. This is the rule, not a gap: the team is
+charged only for the turns the person signed a billing delegation for. A
+Matrix or channel turn that runs at the same moment as a team turn sees
+none either. Tests: `src/tasks/scheduler.test.ts` (a task run carries no
+billing delegation), `src/do/billing-turn.test.ts` (a Matrix turn beside a
+team turn).
+
 ## A minimal metering and gating plugin
 
 ```ts

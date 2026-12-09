@@ -1338,3 +1338,110 @@ describe('capability shapes the Workers runtime validates', () => {
     });
   });
 });
+
+describe('validateDelegation() when a DID cannot be resolved right now', () => {
+  const ownerDid = 'did:ixo:ixo1owner' as const;
+  const userDid = 'did:ixo:ixo1member' as const;
+
+  /** A did:ixo delegation chain: owner -> member -> server. */
+  async function chain() {
+    const server = await keygen();
+    const owner = await keygen();
+    const member = await keygen();
+    const grant = await Client.delegate({
+      issuer: owner.signer.withDID(ownerDid),
+      audience: member.signer.withDID(userDid),
+      capabilities: [{ can: '*' as const, with: 'ixo:oracle' as const }],
+      expiration: nowSeconds() + 3600,
+    });
+    const token = await serializeDelegation(
+      await Client.delegate({
+        issuer: member.signer.withDID(userDid),
+        audience: ed25519.Verifier.parse(server.did),
+        capabilities: [{ can: '*' as const, with: 'ixo:oracle' as const }],
+        expiration: nowSeconds() + 3600,
+        proofs: [grant],
+      }),
+    );
+    return { server, owner, member, token };
+  }
+
+  const unavailable = (did: string) => ({
+    error: {
+      name: 'DIDKeyResolutionError',
+      did,
+      message: 'indexer down',
+      unavailable: true,
+    },
+  });
+
+  it('reports DID_RESOLUTION_UNAVAILABLE, not INVALID_SIGNATURE, when the issuer lookup is unavailable', async () => {
+    const { server, token } = await chain();
+    const validator = await createUCANValidator({
+      serverDid: server.did,
+      rootIssuers: [],
+      didResolver: async (did) => unavailable(did),
+    });
+    const result = await validator.validateDelegation(token);
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('DID_RESOLUTION_UNAVAILABLE');
+  });
+
+  it('reports DID_RESOLUTION_UNAVAILABLE when the resolver throws', async () => {
+    const { server, token } = await chain();
+    const validator = await createUCANValidator({
+      serverDid: server.did,
+      rootIssuers: [],
+      didResolver: async () => {
+        throw new Error('socket hang up');
+      },
+    });
+    const result = await validator.validateDelegation(token);
+    expect(result.error?.code).toBe('DID_RESOLUTION_UNAVAILABLE');
+    expect(result.error?.message).toContain('socket hang up');
+  });
+
+  it('reports DID_RESOLUTION_UNAVAILABLE when only a proof issuer deeper in the chain is unavailable', async () => {
+    const { server, member, token } = await chain();
+    const validator = await createUCANValidator({
+      serverDid: server.did,
+      rootIssuers: [],
+      didResolver: async (did) =>
+        did === userDid ? { ok: [member.did] } : unavailable(did),
+    });
+    const result = await validator.validateDelegation(token);
+    expect(result.error?.code).toBe('DID_RESOLUTION_UNAVAILABLE');
+    expect(result.error?.message).toContain(ownerDid);
+  });
+
+  it('still reports INVALID_SIGNATURE for a definitive "no such DID"', async () => {
+    const { server, token } = await chain();
+    const validator = await createUCANValidator({
+      serverDid: server.did,
+      rootIssuers: [],
+      didResolver: tableResolver({}),
+    });
+    const result = await validator.validateDelegation(token);
+    expect(result.error?.code).toBe('INVALID_SIGNATURE');
+  });
+
+  it('accepts the same token once the resolver answers again', async () => {
+    const { server, owner, member, token } = await chain();
+    let down = true;
+    const validator = await createUCANValidator({
+      serverDid: server.did,
+      rootIssuers: [],
+      didResolver: async (did) =>
+        down
+          ? unavailable(did)
+          : did === userDid
+            ? { ok: [member.did] }
+            : { ok: [owner.did] },
+    });
+    expect((await validator.validateDelegation(token)).error?.code).toBe(
+      'DID_RESOLUTION_UNAVAILABLE',
+    );
+    down = false;
+    expect((await validator.validateDelegation(token)).ok).toBe(true);
+  });
+});

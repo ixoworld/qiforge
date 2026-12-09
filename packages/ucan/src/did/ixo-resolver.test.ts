@@ -296,6 +296,65 @@ describe('createIxoDIDResolver', () => {
     });
   });
 
+  describe('unavailable vs definitive failures', () => {
+    const resolveWith = (fetch: typeof globalThis.fetch) =>
+      createIxoDIDResolver({ indexerUrl: INDEXER, fetch, timeoutMs: 50 })(DID);
+
+    it.each([
+      ['the fetch rejects', () => Promise.reject(new Error('ECONNRESET'))],
+      [
+        'the fetch stalls past the timeout',
+        () => new Promise<Response>(() => {}),
+      ],
+      [
+        'the indexer answers HTTP 503',
+        async () => new Response('', { status: 503 }),
+      ],
+      [
+        'the indexer answers HTTP 400',
+        async () => new Response('', { status: 400 }),
+      ],
+      [
+        'the indexer answers a GraphQL error',
+        async () =>
+          new Response(JSON.stringify({ errors: [{ message: 'boom' }] }), {
+            status: 200,
+          }),
+      ],
+      [
+        'the indexer answers something that is not JSON',
+        async () => new Response('<html>', { status: 200 }),
+      ],
+    ])('marks the failure unavailable when %s', async (_name, fetch) => {
+      const result = await resolveWith(fetch as typeof globalThis.fetch);
+      expect('error' in result && result.error.unavailable).toBe(true);
+    });
+
+    it('does not mark a DID the indexer does not know', async () => {
+      const result = await resolveWith(
+        async () =>
+          new Response(JSON.stringify({ data: { iids: { nodes: [] } } }), {
+            status: 200,
+          }),
+      );
+      expect('error' in result).toBe(true);
+      expect('error' in result && result.error.unavailable).toBeUndefined();
+    });
+
+    it('does not mark a document without a usable key', async () => {
+      const { fetch } = countingFetch([]);
+      const result = await resolveWith(fetch);
+      expect('error' in result && result.error.unavailable).toBeUndefined();
+    });
+
+    it('does not mark a DID of another method', async () => {
+      const result = await createIxoDIDResolver({ indexerUrl: INDEXER })(
+        'did:web:example.com',
+      );
+      expect('error' in result && result.error.unavailable).toBeUndefined();
+    });
+  });
+
   it('uses the global fetch current at lookup time, not at creation', async () => {
     const resolver = createIxoDIDResolver({ indexerUrl: INDEXER });
     const good = await ed25519Key();

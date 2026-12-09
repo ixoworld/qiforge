@@ -18,6 +18,7 @@ import { claim } from '@ucanto/validator';
 import { type capability } from '@ucanto/validator';
 import type { Delegation as UcantoDelegation } from '@ucanto/interface';
 import type {
+  DIDKeyResolutionFailure,
   DIDKeyResolver,
   InvocationStore,
   RevocationChecker,
@@ -510,7 +511,11 @@ export interface CreateValidatorOptions {
    * DID resolver for non-did:key DIDs.
    * Required if serverDid or any issuer uses a non-did:key method.
    *
-   * The resolver should return the did:key(s) associated with the DID.
+   * The resolver should return the did:key(s) associated with the DID. It
+   * fails with `unavailable: true` when the DID could not be looked up right
+   * now (see DIDKeyResolutionFailure); a resolver that throws counts as
+   * unavailable too. validateDelegation() then reports
+   * 'DID_RESOLUTION_UNAVAILABLE' instead of 'INVALID_SIGNATURE'.
    */
   didResolver?: DIDKeyResolver;
 
@@ -645,7 +650,12 @@ export interface ValidateResult {
    */
   facts?: Record<string, unknown>[];
 
-  /** Error details (if invalid) */
+  /**
+   * Error details (if invalid). `DID_RESOLUTION_UNAVAILABLE` (validateDelegation()
+   * only): a DID of the chain could not be resolved right now (the resolver
+   * failed with `unavailable: true`, or threw), so the token was neither
+   * accepted nor found bad; the same token may validate on a later try.
+   */
   error?: {
     code:
       | 'INVALID_FORMAT'
@@ -655,7 +665,8 @@ export interface ValidateResult {
       | 'EXPIRED'
       | 'CAVEAT_VIOLATION'
       | 'REVOKED'
-      | 'REVOCATION_CHECK_FAILED';
+      | 'REVOCATION_CHECK_FAILED'
+      | 'DID_RESOLUTION_UNAVAILABLE';
     message: string;
   };
 }
@@ -827,7 +838,9 @@ export async function createUCANValidator(
   // Create DID resolver for use during validation (for issuers in delegation
   // chain). Each validation wraps it in a per-request memo (see
   // memoizeResolver); nothing is cached across validations here.
-  const resolveDIDKey = async (did: `did:${string}:${string}`) => {
+  const resolveDIDKey = async (
+    did: `did:${string}:${string}`,
+  ): Promise<{ ok: string[] } | { error: DIDKeyResolutionFailure }> => {
     // Defensive: ensure did is a string
     if (typeof did !== 'string') {
       console.error('[resolveDIDKey] ERROR: did is not a string!', did);
@@ -847,7 +860,20 @@ export async function createUCANValidator(
 
     // Try custom resolver for other DID methods (e.g., did:ixo)
     if (options.didResolver) {
-      const result = await options.didResolver(did);
+      let result: Awaited<ReturnType<DIDKeyResolver>>;
+      try {
+        result = await options.didResolver(did);
+      } catch (err) {
+        // A resolver that throws gave no answer about the DID.
+        return {
+          error: {
+            name: 'DIDKeyResolutionError' as const,
+            did,
+            message: `Resolver failed for ${did}: ${err instanceof Error ? err.message : String(err)}`,
+            unavailable: true,
+          },
+        };
+      }
       if ('ok' in result && result.ok.length > 0) {
         // Keep only keys ed25519.Verifier can parse. ucanto parses every
         // returned key outside a try, so one non-Ed25519 or malformed key
@@ -869,6 +895,7 @@ export async function createUCANValidator(
             name: 'DIDKeyResolutionError' as const,
             did,
             message: result.error.message,
+            ...(result.error.unavailable === true ? { unavailable: true } : {}),
           },
         };
       }
@@ -1044,6 +1071,17 @@ export async function createUCANValidator(
 
     // Resolve issuer DID to did:key
     const resolved = await resolve(issuerDid as `did:${string}:${string}`);
+    if ('error' in resolved && resolved.error.unavailable === true) {
+      // No answer about the issuer's keys: the signature was not checked,
+      // so it is not reported as a bad one.
+      return {
+        ok: false,
+        error: {
+          code: 'DID_RESOLUTION_UNAVAILABLE',
+          message: `Cannot resolve issuer DID ${issuerDid} right now: ${resolved.error.message}`,
+        },
+      };
+    }
     if ('error' in resolved) {
       return {
         ok: false,
@@ -1125,6 +1163,18 @@ export async function createUCANValidator(
           const proofAudResolved = await resolve(
             proofAudience as `did:${string}:${string}`,
           );
+          if (
+            'error' in proofAudResolved &&
+            proofAudResolved.error.unavailable === true
+          ) {
+            return {
+              ok: false,
+              error: {
+                code: 'DID_RESOLUTION_UNAVAILABLE',
+                message: `Cannot resolve proof audience DID ${proofAudience} right now: ${proofAudResolved.error.message}`,
+              },
+            };
+          }
           const proofAudKeys =
             'ok' in proofAudResolved && proofAudResolved.ok
               ? proofAudResolved.ok

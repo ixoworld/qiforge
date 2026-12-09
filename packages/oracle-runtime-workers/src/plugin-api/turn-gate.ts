@@ -1,4 +1,5 @@
 import type {
+  BillingDelegation,
   Logger,
   MergedConfig,
   RuntimeContext,
@@ -46,6 +47,12 @@ export interface TurnGateContext {
     readonly did: string;
     readonly matrixUserId: string;
     readonly ucanDelegation: UcanDelegation;
+    /**
+     * The billing delegation the Portal sent with this turn's request
+     * (`x-ucan-billing-delegation`, validated by the shell); undefined on
+     * every other turn (`BillingDelegation`).
+     */
+    readonly billingDelegation?: BillingDelegation;
   };
   readonly session: {
     /**

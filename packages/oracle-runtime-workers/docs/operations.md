@@ -61,6 +61,52 @@ budget (see [configuration](configuration.md#wrangler-config)); the
   and the socket CONNECT; it does not renew for `VFS_AUTH_FAILED`. A new
   delegation seen in `x-ucan-delegation` replaces the user object's stored
   copy (`meta:delegation`), which header-less turns mint from.
+- **Billing delegation of a turn.** `POST /messages/:sessionId` accepts an
+  optional `x-ucan-billing-delegation`: a UCAN delegation (base64 CAR, the
+  `x-ucan-delegation` encoding) whose facts say who pays for that turn (the
+  Companion's billing plugin reads `billTo`; the runtime never reads facts
+  or capabilities). Absent, nothing changes. Present, the shell checks it
+  like `x-ucan-delegation` (signatures of the whole chain, this oracle as
+  audience, chain bounds, an effective expiry that is required and not
+  passed) and also requires that the request was authenticated by a signed
+  invocation whose signer issued it, an expiry on EVERY UCAN of the chain
+  (the billing engine refuses a source token without one), at least 30
+  minutes of life left when the turn starts
+  (`MIN_BILLING_DELEGATION_LIFETIME_SECONDS`; nothing re-checks it later and
+  the engine refuses an expired token, so a turn admitted on a nearly dead
+  one could never be billed; the Companion billing plugin enforces the same
+  30 minutes), and at most 16 KiB of token. Revocation is NOT checked: no
+  revocation checker is configured, as for `x-ucan-delegation`; the expiry
+  is what bounds the token. The Portal should mint it for days and renew it
+  when under an hour is left. A bad one refuses the turn before the user
+  object is asked:
+  `400 {"statusCode":400,"code":"billing_delegation_invalid","message":"Invalid billing delegation: <reason>"}`
+  — never "no billing delegation", and a 400 so clients do not renew their
+  credentials for it. A DID of its chain that cannot be resolved right now
+  (Blocksync down, timing out or answering an error: `@ixo/ucan`'s
+  `DID_RESOLUTION_UNAVAILABLE`) is our outage, not a bad token:
+  `503 {"statusCode":503,"code":"billing_delegation_unavailable","message":"The billing delegation could not be checked right now; try again shortly (<reason>)","retryable":true,"details":{"retryAfterSeconds":5}}`
+  with `Retry-After: 5`; the same message can be sent again. Concurrent
+  requests with one token on a cold cache share one chain verification. A
+  valid one rides on that turn's request only: it is
+  never written to `meta:delegation` and never changes
+  `ctx.user.ucanDelegation`; plugins see it as `ctx.user.billingDelegation`
+  (`{ raw, issuer, audience, expiration, facts }`) on the turn gate, request
+  admission, the agent's tools and middlewares, `onModelCall` and
+  `onTurnUsage` of that turn, and nowhere else (other turns of the person,
+  Matrix, channel and task turns, wakes and model calls outside a turn).
+  It is stored with the run, so a queued attempt or one resumed after the
+  object restarts keeps it, and it is taken out of the run row in the
+  transaction that closes the run (also for a run closed as interrupted;
+  a close whose write failed leaves the row active, and the recovery that
+  closes it on the next boot takes the token out then). While a run is
+  open its row (`turn_runs.request`) holds the raw token, and the user's
+  SQLite file is what the daily owner copy exports: the owner-copy export
+  has no per-table or per-column exclusion (it is the whole database file),
+  so an owner copy written while a team turn runs contains that token. It
+  is the person's own token, in their own encrypted copy, next to the
+  personal delegation the same rows already carry (`turn.identity`), and it
+  expires. Other routes ignore the header.
 - **Socket upgrades.** `GET /socket.io/*` is unauthenticated until the
   socket.io CONNECT packet. Before any user object is addressed, the shell
   requires `userDid` to be a W3C DID of at most 512 characters (else 400)

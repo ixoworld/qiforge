@@ -35,6 +35,7 @@ import {
   type Attachment,
   type ChatRunState,
   type IMessage,
+  type ISendMessageCallOptions,
   type ISendMessageOptions,
 } from './types.js';
 
@@ -62,6 +63,7 @@ interface IUseSendMessageReturn {
     message: string,
     metadata?: Record<string, unknown>,
     attachments?: Attachment[],
+    options?: ISendMessageCallOptions,
   ) => Promise<void>;
   abortStream: () => Promise<void>;
   /**
@@ -397,10 +399,12 @@ export function useSendMessage({
       message,
       metadata,
       attachments,
+      billingDelegation,
     }: {
       message: string;
       metadata?: Record<string, unknown>;
       attachments?: Attachment[];
+      billingDelegation?: string;
     }) => {
       if (!apiUrl) {
         throw new Error('API URL is required');
@@ -502,6 +506,7 @@ export function useSendMessage({
           model,
           metadata,
           attachments,
+          billingDelegation,
           browserTools: browserTools
             ? Object.values(browserTools).map((tool) => ({
                 name: tool.toolName,
@@ -585,8 +590,14 @@ export function useSendMessage({
       message: string,
       metadata?: Record<string, unknown>,
       attachments?: Attachment[],
+      options?: ISendMessageCallOptions,
     ) => {
-      await mutateAsync({ message, metadata, attachments });
+      await mutateAsync({
+        message,
+        metadata,
+        attachments,
+        billingDelegation: options?.billingDelegation,
+      });
     },
     [mutateAsync],
   );
@@ -800,6 +811,8 @@ const askOracleStream = async (props: {
   model?: string;
   metadata?: Record<string, unknown>;
   attachments?: Attachment[];
+  /** Sent as `x-ucan-billing-delegation` on the POST that starts the turn. */
+  billingDelegation?: string;
   browserTools?: {
     name: string;
     description: string;
@@ -828,7 +841,14 @@ const askOracleStream = async (props: {
         const response = await fetch(
           `${props.apiURL}/messages/${props.sessionId}`,
           {
-            headers: { 'Content-Type': 'application/json', ...headers },
+            headers: {
+              'Content-Type': 'application/json',
+              ...headers,
+              // This turn's payer; a re-join of its run never sends it.
+              ...(props.billingDelegation !== undefined && {
+                'x-ucan-billing-delegation': props.billingDelegation,
+              }),
+            },
             body: JSON.stringify({
               message: props.message,
               stream: true,
