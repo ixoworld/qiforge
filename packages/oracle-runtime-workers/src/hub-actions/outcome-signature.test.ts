@@ -202,7 +202,7 @@ describe('Hub outcome callback verification', () => {
     expect(state.calls).toBe(2);
   });
 
-  it('shares one read between concurrent callbacks', async () => {
+  it('never shares a running read: concurrent callbacks on a cold isolate each read', async () => {
     const key = await hubKey();
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
@@ -218,7 +218,60 @@ describe('Hub outcome callback verification', () => {
     );
     release();
     expect(await Promise.all(pending)).toEqual([true, true, true, true, true]);
-    expect(state.calls).toBe(1);
+    // On Workers a request cannot wait on a promise another request started.
+    expect(state.calls).toBe(5);
+    // The finished key serves the next callback without a read.
+    expect(await verify(headers, fetcher, T0)).toBe(true);
+    expect(state.calls).toBe(5);
+  });
+
+  it('never lets a read that started earlier but finished later replace a newer key', async () => {
+    const oldKey = await hubKey();
+    const newKey = await hubKey();
+    let releaseA: () => void = () => undefined;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    // A reads first and is answered last, with the key since rotated out.
+    const a = verify(
+      await signed(oldKey.privateKey, T0),
+      hub(async () => {
+        await gateA;
+        return Response.json(oldKey.document());
+      }).fetcher,
+      T0,
+    );
+    // B reads later and is answered first, with the rotated key.
+    const b = hub(() => Response.json(newKey.document()));
+    expect(
+      await verify(
+        await signed(newKey.privateKey, T0 + 10),
+        b.fetcher,
+        T0 + 10,
+      ),
+    ).toBe(true);
+    releaseA();
+    expect(await a).toBe(true);
+    // The cached key is still B's: a callback signed with the old key is
+    // refused without a read, one signed with the new key verifies.
+    const none = hub(() => {
+      throw new Error('no read expected');
+    });
+    expect(
+      await verify(
+        await signed(oldKey.privateKey, T0 + 20),
+        none.fetcher,
+        T0 + 20,
+      ),
+    ).toBe(false);
+    expect(
+      await verify(
+        await signed(newKey.privateKey, T0 + 30),
+        none.fetcher,
+        T0 + 30,
+      ),
+    ).toBe(true);
+    expect(none.state.calls).toBe(0);
   });
 
   it('a forged signature against a cached key reads nothing within the minute', async () => {

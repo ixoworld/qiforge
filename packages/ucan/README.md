@@ -373,13 +373,13 @@ A failed resolution returns `{ error: DIDKeyResolutionFailure }`. `unavailable: 
 
 Resolves `did:ixo` identifiers by querying the IXO blockchain indexer for verification keys.
 
-| Option            | Type       | Description                                                                                                                               |
-| ----------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `indexerUrl`      | `string`   | Blocksync GraphQL endpoint for DID lookups                                                                                                |
-| `fetch`           | `function` | Custom fetch implementation (default: `globalThis.fetch`)                                                                                 |
-| `timeoutMs`       | `number`   | Upper bound for one resolution; the request is aborted and the resolution fails after it (default: `3000`)                                |
-| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent lookups of one DID share a request. Failures are never cached (default: `0`, no cache) |
-| `cacheMaxEntries` | `number`   | Maximum cached DIDs; the oldest is dropped first (default: `1000`)                                                                        |
+| Option            | Type       | Description                                                                                                                                                          |
+| ----------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `indexerUrl`      | `string`   | Blocksync GraphQL endpoint for DID lookups                                                                                                                           |
+| `fetch`           | `function` | Custom fetch implementation (default: `globalThis.fetch`)                                                                                                            |
+| `timeoutMs`       | `number`   | Upper bound for one resolution; the request is aborted and the resolution fails after it (default: `3000`)                                                           |
+| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent misses each run their own lookup (never shared while it runs). Failures are never cached (default: `0`, no cache) |
+| `cacheMaxEntries` | `number`   | Maximum cached DIDs; the oldest is dropped first (default: `1000`)                                                                                                   |
 
 A key rotated out of or removed from a DID document stays trusted for up to `cacheTtlMs`. Only
 `publicKeyMultibase` values that are Ed25519 multicodec keys (`0xed01` + 32 bytes) become `did:key`s;
@@ -394,7 +394,7 @@ Resolves `did:web` identifiers by fetching the DID document from `https://{domai
 | `fetch`           | `function` | Custom fetch implementation (default: `globalThis.fetch`)                                                                                                                                                                              |
 | `fallbackToHttp`  | `boolean`  | Retry with `http://` when `https://` fails (default: `false`). Loopback hosts — exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port — always use HTTP; every other host (including `localhost.example.com`) uses HTTPS. |
 | `timeoutMs`       | `number`   | Upper bound for one resolution; the requests are aborted and the resolution fails after it (default: `3000`)                                                                                                                           |
-| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent lookups of one DID share a request. Failures are never cached (default: `0`, no cache)                                                                                              |
+| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent misses each run their own lookup (never shared while it runs). Failures are never cached (default: `0`, no cache)                                                                   |
 | `cacheMaxEntries` | `number`   | Maximum cached DIDs; the oldest is dropped first (default: `1000`)                                                                                                                                                                     |
 
 #### `createLocalDIDResolver`
