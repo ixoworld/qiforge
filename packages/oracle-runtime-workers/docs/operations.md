@@ -1826,7 +1826,8 @@ instead of being refused for good, under one rule and no other:
   room. The runtime writes nothing to Matrix on this path, and the cleanup
   that redacts a migrated copy skips a copy it cannot decrypt.
 - **Slack.** One alert per user and checkpoint (`SLACK_ALERT_WEBHOOK_URL`),
-  sent after the boot. A failed or unconfigured send is logged at error and
+  sent after the boot and starting with the network, like every runtime
+  alert (`[testnet] …`). A failed or unconfigured send is logged at error and
   tried again on every boot until Slack has accepted it once. Workers Logs
   carry one line: `[legacy-key] {"event":"legacy_history_key_missing",…}`.
 
@@ -2900,7 +2901,10 @@ not hold is `session_conflict` (409).
 Alerts: the runtime has no alert for these routes. The channel gateway alerts
 when the oracle is unreachable or answers 5xx, for turns and history reads;
 the runtime's Slack alerts (`SLACK_ALERT_WEBHOOK_URL`) are the storage
-watermark and the old history whose key is missing.
+watermark and the old history whose key is missing. Every one starts with
+the oracle's `NETWORK` in brackets, e.g. `[testnet] :warning: *Oracle user
+storage crossed 1 GB*` (no prefix when `NETWORK` is unset), so a single Slack
+channel can be shared by all networks.
 
 Queries ([SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/);
 counts are `SUM(_sample_interval)`, percentiles

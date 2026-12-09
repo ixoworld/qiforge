@@ -30,7 +30,18 @@ export function crossedGbThreshold(
   return floorGb;
 }
 
+/**
+ * What every runtime Slack alert starts with: the oracle's network in
+ * brackets (`[testnet] `), so one channel can take the alerts of every
+ * network. Empty when the oracle names no `NETWORK`: never a guess.
+ */
+export function alertNetworkPrefix(network: string | null | undefined): string {
+  return network ? `[${network}] ` : '';
+}
+
 export function storageAlertText(args: {
+  /** The oracle's `NETWORK`; the alert names none when it is unset. */
+  network: string | null | undefined;
   oracleName: string;
   oracleDid: string;
   userDid: string;
@@ -39,7 +50,7 @@ export function storageAlertText(args: {
 }): string {
   const sizeGb = (args.fileBytes / GB).toFixed(2);
   return (
-    `:warning: *Oracle user storage crossed ${args.gb} GB*\n` +
+    `${alertNetworkPrefix(args.network)}:warning: *Oracle user storage crossed ${args.gb} GB*\n` +
     `• Oracle: ${args.oracleName} (\`${args.oracleDid}\`)\n` +
     `• User: \`${args.userDid}\`\n` +
     `• Working-copy SQLite file: ${sizeGb} GB of the 10 GB Durable Object cap\n` +
