@@ -225,6 +225,55 @@ describe('Hub outcome callback verification', () => {
     expect(state.calls).toBe(5);
   });
 
+  it('never lets a read that started earlier but finished later replace a newer key', async () => {
+    const oldKey = await hubKey();
+    const newKey = await hubKey();
+    let releaseA: () => void = () => undefined;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    // A reads first and is answered last, with the key since rotated out.
+    const a = verify(
+      await signed(oldKey.privateKey, T0),
+      hub(async () => {
+        await gateA;
+        return Response.json(oldKey.document());
+      }).fetcher,
+      T0,
+    );
+    // B reads later and is answered first, with the rotated key.
+    const b = hub(() => Response.json(newKey.document()));
+    expect(
+      await verify(
+        await signed(newKey.privateKey, T0 + 10),
+        b.fetcher,
+        T0 + 10,
+      ),
+    ).toBe(true);
+    releaseA();
+    expect(await a).toBe(true);
+    // The cached key is still B's: a callback signed with the old key is
+    // refused without a read, one signed with the new key verifies.
+    const none = hub(() => {
+      throw new Error('no read expected');
+    });
+    expect(
+      await verify(
+        await signed(oldKey.privateKey, T0 + 20),
+        none.fetcher,
+        T0 + 20,
+      ),
+    ).toBe(false);
+    expect(
+      await verify(
+        await signed(newKey.privateKey, T0 + 30),
+        none.fetcher,
+        T0 + 30,
+      ),
+    ).toBe(true);
+    expect(none.state.calls).toBe(0);
+  });
+
   it('a forged signature against a cached key reads nothing within the minute', async () => {
     const key = await hubKey();
     const forger = await hubKey();

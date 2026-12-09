@@ -206,6 +206,50 @@ describe('createIxoDIDResolver', () => {
       expect(counter.calls()).toBe(3);
     });
 
+    it('never lets a lookup that started earlier but finished later replace a newer answer', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      const oldKey = await ed25519Key();
+      const newKey = await ed25519Key();
+      const method = (key: { multibase: string }) => [
+        {
+          id: `${DID}#key-1`,
+          type: 'Ed25519VerificationKey2020',
+          publicKeyMultibase: key.multibase,
+        },
+      ];
+      let releaseA: () => void = () => undefined;
+      const gateA = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      let calls = 0;
+      const fetch: typeof globalThis.fetch = async () => {
+        calls += 1;
+        // A (the first lookup) is answered last, with the key since rotated out.
+        if (calls === 1) {
+          await gateA;
+          return documentResponse(method(oldKey));
+        }
+        return documentResponse(method(newKey));
+      };
+      const resolver = createIxoDIDResolver({
+        indexerUrl: INDEXER,
+        fetch,
+        cacheTtlMs: 60_000,
+      });
+
+      const a = resolver(DID);
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.010Z'));
+      expect(await resolver(DID)).toEqual({ ok: [newKey.did] });
+      releaseA();
+      expect(await a).toEqual({ ok: [oldKey.did] });
+
+      // The cache still holds the later lookup's answer.
+      vi.setSystemTime(new Date('2026-01-01T00:00:30Z'));
+      expect(await resolver(DID)).toEqual({ ok: [newKey.did] });
+      expect(calls).toBe(2);
+    });
+
     it('never caches a failure', async () => {
       const good = await ed25519Key();
       let calls = 0;

@@ -66,7 +66,11 @@ export function boundedResolution(
 ): (did: DID) => Promise<ResolutionResult> {
   assertBounds(bounds);
   const { timeoutMs, cacheTtlMs, cacheMaxEntries } = bounds;
-  const cache = new Map<string, { keys: KeyDID[]; expiresAt: number }>();
+  /** `startedAt`: when the lookup that produced `keys` started. */
+  const cache = new Map<
+    string,
+    { keys: KeyDID[]; startedAt: number; expiresAt: number }
+  >();
 
   const resolveOnce = async (did: DID): Promise<ResolutionResult> => {
     const signal = AbortSignal.timeout(timeoutMs);
@@ -112,8 +116,13 @@ export function boundedResolution(
     // request cannot wait on a promise another request started (it fails
     // once that request ends). Only the finished answer is shared, through
     // the cache.
+    const startedAt = Date.now();
     const result = await resolveOnce(did);
-    if ('ok' in result) {
+    const kept = cache.get(did);
+    // Lookups may finish out of order: an answer never replaces one from a
+    // lookup that started later (a key since rotated out would come back),
+    // and its lifetime counts from when it was asked for.
+    if ('ok' in result && !(kept && kept.startedAt > startedAt)) {
       cache.delete(did);
       // Map iteration follows insertion order: the first key is the
       // oldest entry.
@@ -123,7 +132,8 @@ export function boundedResolution(
       }
       cache.set(did, {
         keys: [...result.ok],
-        expiresAt: Date.now() + cacheTtlMs,
+        startedAt,
+        expiresAt: startedAt + cacheTtlMs,
       });
     }
     return 'ok' in result ? { ok: [...result.ok] } : result;

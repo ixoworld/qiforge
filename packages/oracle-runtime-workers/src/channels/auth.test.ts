@@ -6,6 +6,7 @@ import {
   generateKeypair,
   serializeInvocation,
   type Capability,
+  type KeyDID,
 } from '@ixo/ucan';
 import {
   authenticateChannel,
@@ -22,6 +23,7 @@ import {
 import {
   CHANNEL_KEY_FRESH_MS,
   CHANNEL_KEY_STALE_MAX_MS,
+  channelDidKeys,
   clearChannelKeyCache,
   shortDid,
 } from './key-lookup';
@@ -1059,6 +1061,45 @@ describe('channel key lookups', () => {
     // Once kept, the keys serve the next turn without a lookup.
     await f.turn();
     expect(f.lookups).toHaveLength(15);
+  });
+
+  it('never lets a lookup that started earlier but finished later replace newer keys', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    // Only compared, never verified with.
+    const oldKey: KeyDID = 'did:key:z6MkOldKeyRotatedOut';
+    const newKey: KeyDID = 'did:key:z6MkNewKeyAfterRotation';
+    const base = {
+      did: 'did:ixo:ixo1ordering',
+      role: 'person' as const,
+      source: 'blocksync' as const,
+      cacheKey: 'ordering did:ixo:ixo1ordering',
+    };
+    // A starts first and hangs until released with the old key.
+    let releaseA: () => void = () => undefined;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    const a = channelDidKeys({
+      ...base,
+      resolve: async () => {
+        await gateA;
+        return { ok: [oldKey] };
+      },
+    });
+    // B starts later and finishes first with the rotated key.
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.010Z'));
+    await expect(
+      channelDidKeys({ ...base, resolve: async () => ({ ok: [newKey] }) }),
+    ).resolves.toEqual({ ok: [newKey] });
+    releaseA();
+    await a;
+    // The kept keys are still B's: the next turn uses them without a lookup.
+    const unused = vi.fn(async () => ({ ok: [oldKey] }));
+    await expect(channelDidKeys({ ...base, resolve: unused })).resolves.toEqual(
+      { ok: [newKey] },
+    );
+    expect(unused).not.toHaveBeenCalled();
   });
 
   it('picks up a rotated key at the next successful refresh', async () => {

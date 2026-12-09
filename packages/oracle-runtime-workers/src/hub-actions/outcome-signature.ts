@@ -114,7 +114,12 @@ async function readHubKey(
     )
       throw new TypeError('Hub DID document is for another DID');
     const publicKey = publicKeyFromDidDocument(document, keyId);
-    hubKeys.set(url.href, { publicKey, at: nowMs });
+    // Reads may finish out of order: a read that started before the one the
+    // cached key came from never replaces it (a key since rotated out).
+    // `at` is when this read was asked for, never when it finished.
+    const cached = hubKeys.get(url.href);
+    if (!cached || cached.at <= nowMs)
+      hubKeys.set(url.href, { publicKey, at: nowMs });
     return publicKey;
   } catch (error) {
     console.warn(
