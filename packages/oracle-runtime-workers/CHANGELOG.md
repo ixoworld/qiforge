@@ -1,5 +1,11 @@
 # @ixo/oracle-runtime-workers
 
+## 0.69.1
+
+### Patch Changes
+
+- [#597](https://github.com/ixoworld/qiforge/pull/597) [`cbacd87`](https://github.com/ixoworld/qiforge/commit/cbacd87921d8e1d163176a006efb68f28b93ca6a) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Every runtime Slack alert (the storage watermark and both old-history alerts) now starts with the oracle's network in brackets, e.g. `[testnet] :warning: *Oracle user storage crossed 1 GB*`, so one Slack channel can take the alerts of every network. The old-history alerts drop their trailing `(network)`. With `NETWORK` unset an alert names no network, and the old-history recovery record stores `network: null` instead of the `devnet` VFS fallback.
+
 ## 0.69.0
 
 ### Minor Changes
