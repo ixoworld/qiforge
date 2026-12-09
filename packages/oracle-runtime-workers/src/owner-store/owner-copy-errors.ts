@@ -10,12 +10,20 @@
  *   - `VFS_AUTH_FAILED` (403, not retryable): the VFS rejected the oracle's
  *     credentials (401/403). Something is misconfigured; retrying cannot help.
  *   - `OWNER_COPY_UNAVAILABLE` (503, retryable): the VFS was unreachable or
- *     failing (network, 5xx, 429, timeout). The object already retried with
+ *     failing (network, 5xx, 429, timeout), or the user's earlier history in
+ *     their Matrix room could not be read. The object already retried with
  *     backoff; the next request tries again from scratch.
+ *
+ * A legacy copy whose key is provably gone from the key backup is NOT a
+ * failure: the user starts with an empty history and the copy is preserved
+ * (`LegacyKeyMissingGuard`). It only surfaces here, as
+ * `OWNER_COPY_UNAVAILABLE` with its own message, when the recovery record
+ * could not be stored — which a retry can fix.
  *
  * In every case nothing was written — the boot is not memoised on failure.
  */
 import { VfsNoDelegationError, VfsRequestError } from './ixo-vfs-store';
+import { LegacyPreservationError } from './legacy-key-missing';
 
 export type OwnerCopyErrorCode =
   | 'NO_VFS_DELEGATION'
@@ -39,7 +47,11 @@ export class OwnerCopyUnavailableError extends Error {
   constructor(userDid: string, cause: unknown, attempts: number) {
     const code = classifyOwnerCopyError(cause);
     const detail = cause instanceof Error ? cause.message : String(cause);
-    super(messageFor(code, detail, attempts));
+    super(
+      cause instanceof LegacyPreservationError
+        ? `${detail} Please try again in a moment.`
+        : messageFor(code, detail, attempts),
+    );
     this.name = 'OwnerCopyUnavailableError';
     this.code = code;
     this.httpStatus = code === 'OWNER_COPY_UNAVAILABLE' ? 503 : 403;

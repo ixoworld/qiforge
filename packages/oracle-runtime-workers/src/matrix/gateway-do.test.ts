@@ -12,6 +12,8 @@ import {
   shouldRecycle,
   withDefaults,
   type BotMessage,
+  type HistoricalKeyCheck,
+  type HistoricalKeyMissingEvidence,
   type MatrixBotOptions,
   type SendTextOpts,
 } from '@ixo/matrix-bot-workers-sdk';
@@ -1146,4 +1148,199 @@ describe('room state in a room the oracle is only invited to', () => {
       ).rejects.toBeInstanceOf(MatrixError);
     });
   }, 15_000);
+});
+
+describe('whether a legacy snapshot key is provably gone', () => {
+  const USER_DID = 'did:ixo:ixo1legacy';
+  const STORAGE_KEY = 'user_oracle';
+  const LEGACY_ROOM = '!legacy:ixo.test';
+  const LEGACY_EVENT = '$checkpoint';
+  const POINTER = JSON.stringify({ eventId: LEGACY_EVENT, extra: 'kept' });
+
+  const evidence: HistoricalKeyMissingEvidence = {
+    roomId: LEGACY_ROOM,
+    eventId: LEGACY_EVENT,
+    sessionId: 'megolm-session',
+    algorithm: 'm.megolm.v1.aes-sha2',
+    senderUserId: BOT,
+    senderDeviceId: 'NODEDEVICE',
+    senderKey: null,
+    originServerTs: 1_757_077_800_000,
+    backupVersion: '2',
+    backupAlgorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+    backupKeyCount: 209,
+    backupEtag: '17',
+    decryptionFailureCode: 'HISTORICAL_MESSAGE_WORKING_BACKUP',
+    checkedAt: 1_764_780_000_000,
+  };
+
+  /** A gateway whose room, pointer and SDK key check are scripted; every write is counted. */
+  class KeyCheckGateway extends TestGateway {
+    room: { roomId: string; alias: string } | null = {
+      roomId: LEGACY_ROOM,
+      alias: '#legacy:ixo.test',
+    };
+    /** Successive answers to the pointer read (the last one repeats). */
+    pointers: (string | null | Error)[] = [POINTER];
+    sdkCheck: () => Promise<HistoricalKeyCheck> = async () => ({
+      status: 'key-missing-from-backup',
+      evidence,
+    });
+    readonly asked: string[] = [];
+    writes = 0;
+
+    override async resolveUserRoom(): Promise<{
+      roomId: string;
+      alias: string;
+    } | null> {
+      return this.room;
+    }
+
+    override async getRoomStateEvent(
+      roomId: string,
+      type: string,
+      stateKey?: string,
+    ): Promise<JsonString | null> {
+      this.asked.push(`state:${roomId}:${type}:${stateKey ?? ''}`);
+      const next =
+        this.pointers.length > 1 ? this.pointers.shift() : this.pointers[0];
+      if (next instanceof Error) throw next;
+      return next ?? null;
+    }
+
+    override async checkHistoricalKey(
+      roomId: string,
+      eventId: string,
+    ): Promise<HistoricalKeyCheck> {
+      this.asked.push(`key:${roomId}:${eventId}`);
+      return this.sdkCheck();
+    }
+
+    override async sendEvent(): Promise<string> {
+      this.writes += 1;
+      return '$never';
+    }
+
+    override async sendStateEvent(): Promise<string> {
+      this.writes += 1;
+      return '$never';
+    }
+  }
+
+  async function withKeyCheck(
+    name: string,
+    fn: (gw: KeyCheckGateway) => Promise<void>,
+  ): Promise<void> {
+    const stub = env.SQLITE_TEST.get(env.SQLITE_TEST.idFromName(name));
+    await runInDurableObject(stub, async (_i: SqliteTestDO, state) => {
+      const gw = new KeyCheckGateway(state, gatewayEnv());
+      try {
+        await fn(gw);
+        expect(gw.writes).toBe(0);
+      } finally {
+        await gw.stop().catch(() => undefined);
+      }
+    });
+  }
+
+  it('confirms only what the SDK confirmed, with the pointer exactly as the room holds it', async () => {
+    await withKeyCheck('gw-key-missing', async (gw) => {
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'key-missing-from-backup',
+        pointer: POINTER,
+        evidence,
+      });
+      // The pointer is read before and after the key check.
+      expect(gw.asked).toEqual([
+        `state:${LEGACY_ROOM}:m.ixo.media_state:${STORAGE_KEY}`,
+        `key:${LEGACY_ROOM}:${LEGACY_EVENT}`,
+        `state:${LEGACY_ROOM}:m.ixo.media_state:${STORAGE_KEY}`,
+      ]);
+    });
+  });
+
+  it('reports no snapshot when the user has no room or the room has no pointer', async () => {
+    await withKeyCheck('gw-key-no-room', async (gw) => {
+      gw.room = null;
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'no-snapshot',
+      });
+      gw.room = { roomId: LEGACY_ROOM, alias: '#legacy:ixo.test' };
+      gw.pointers = [null];
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'no-snapshot',
+      });
+      gw.pointers = [JSON.stringify({})];
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'no-snapshot',
+      });
+      expect(gw.asked.some((call) => call.startsWith('key:'))).toBe(false);
+    });
+  });
+
+  it('passes a readable snapshot and every doubt through unchanged', async () => {
+    await withKeyCheck('gw-key-passthrough', async (gw) => {
+      gw.sdkCheck = async () => ({ status: 'decryptable' });
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'decryptable',
+        roomId: LEGACY_ROOM,
+        eventId: LEGACY_EVENT,
+      });
+      gw.sdkCheck = async () => ({
+        status: 'not-confirmed',
+        reason: 'backup-lookup-failed',
+        detail: 'HTTP 502 no errcode',
+      });
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'not-confirmed',
+        reason: 'backup-lookup-failed',
+        detail: 'HTTP 502 no errcode',
+      });
+    });
+  });
+
+  it('does not confirm when the pointer names another event after the check', async () => {
+    await withKeyCheck('gw-key-pointer-moved', async (gw) => {
+      gw.pointers = [POINTER, JSON.stringify({ eventId: '$newer' })];
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'not-confirmed',
+        reason: 'pointer-changed-during-check',
+      });
+    });
+  });
+
+  it.each([
+    [
+      'the pointer read fails',
+      (gw: KeyCheckGateway) => {
+        gw.pointers = [new Error('M_LIMIT_EXCEEDED')];
+      },
+      'M_LIMIT_EXCEEDED',
+    ],
+    [
+      'the second pointer read fails',
+      (gw: KeyCheckGateway) => {
+        gw.pointers = [POINTER, new Error('HTTP 502')];
+      },
+      'HTTP 502',
+    ],
+    [
+      'the key check throws',
+      (gw: KeyCheckGateway) => {
+        gw.sdkCheck = async () => {
+          throw new Error('client not started');
+        };
+      },
+      'client not started',
+    ],
+  ])('does not confirm when %s', async (name, arrange, detail) => {
+    await withKeyCheck(`gw-key-fails-${name}`, async (gw) => {
+      arrange(gw);
+      expect(await gw.checkUserSnapshotKey(USER_DID, STORAGE_KEY)).toEqual({
+        status: 'not-confirmed',
+        reason: 'check-failed',
+        detail,
+      });
+    });
+  });
 });

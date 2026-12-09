@@ -31,6 +31,13 @@ import { SqliteSaver } from '../sqlite/sqlite-saver';
 import { createUserOracleDO } from './user-oracle-do';
 import { MigratingOwnerStore } from '../owner-store/migrating-store';
 import {
+  LEGACY_HISTORY_KV,
+  LEGACY_KEY_MISSING_RECORD_KEY,
+  LegacyKeyMissingGuard,
+  type LegacyKeyMissingRecord,
+} from '../owner-store/legacy-key-missing';
+import { parseOwnerCopyFailure } from '../owner-store/owner-copy-errors';
+import {
   VfsNoDelegationError,
   VfsRequestError,
 } from '../owner-store/ixo-vfs-store';
@@ -67,6 +74,7 @@ import { storedRunRequest } from './run-request';
 import type {
   BotCredentials,
   EventMediaInfo,
+  LegacySnapshotKeyCheck,
   RunSummary,
   SessionSummary,
   TurnRequest,
@@ -3011,6 +3019,392 @@ describe('the legacy Matrix copy', () => {
       ).toBeDefined();
       expect(h.field('dirty')).toBe(true);
     });
+  });
+});
+
+describe('a legacy Matrix copy whose key is provably gone', () => {
+  const LEGACY_EVENT = '$legacyCheckpoint';
+  const WEBHOOK = 'https://hooks.slack.test/services/T/B/x';
+
+  const keyMissing: LegacySnapshotKeyCheck = {
+    status: 'key-missing-from-backup',
+    pointer: JSON.stringify({ eventId: LEGACY_EVENT }),
+    evidence: {
+      roomId: '!room:hs.test',
+      eventId: LEGACY_EVENT,
+      sessionId: 'megolm-session',
+      algorithm: 'm.megolm.v1.aes-sha2',
+      senderUserId: '@oracle:hs.test',
+      senderDeviceId: 'NODEDEVICE',
+      senderKey: null,
+      originServerTs: 1_757_077_800_000,
+      backupVersion: '2',
+      backupAlgorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+      backupKeyCount: 209,
+      backupEtag: '17',
+      decryptionFailureCode: 'HISTORICAL_MESSAGE_WORKING_BACKUP',
+      checkedAt: 1_764_780_000_000,
+    },
+  };
+
+  /** An object over a VFS without a file and a legacy copy that cannot be decrypted. */
+  function undecryptableLegacy(check: () => Promise<LegacySnapshotKeyCheck>) {
+    const primary = fakeOwnerStore();
+    const legacy = {
+      kind: 'matrix' as const,
+      load: vi.fn(async (): Promise<OwnerCopy | null> => {
+        throw new Error(
+          `MatrixBotDO: cannot decrypt ${LEGACY_EVENT} in !room:hs.test: HISTORICAL_MESSAGE_WORKING_BACKUP`,
+        );
+      }),
+      save: vi.fn(async (): Promise<never> => {
+        throw new Error('the legacy store must never be written');
+      }),
+      head: vi.fn(async () => ({ etag: LEGACY_EVENT })),
+      remove: vi.fn(async () => undefined),
+    } satisfies OwnerStore;
+    const checked = vi.fn(check);
+    let storage: DurableObjectStorage | null = null;
+    const bound = (): DurableObjectStorage => {
+      if (!storage) throw new Error('the harness storage is not attached yet');
+      return storage;
+    };
+    const guard = new LegacyKeyMissingGuard({
+      storage: {
+        get: (key) => bound().get(key),
+        put: (key, value) => bound().put(key, value),
+      },
+      check: checked,
+      storageKey: 'user_oracle',
+      identity: {
+        network: 'testnet',
+        oracleDid: 'did:ixo:oracle',
+        oracleName: 'Test',
+        userDid: USER_DID,
+        runtimeVersion: '0.0.0-test',
+      },
+      log: () => undefined,
+    });
+    const ownerStore = new MigratingOwnerStore({
+      primary,
+      legacy,
+      keyMissing: guard,
+      checkLegacyKey: checked,
+      log: () => undefined,
+    });
+    /** What `createOwnerStore` does on a real boot: hand the guard to the object. */
+    const attach = (h: UserObjectHarness): void => {
+      storage = h.storage;
+      Reflect.set(h.host, 'legacyKeyGuard', guard);
+    };
+    return { primary, legacy, checked, ownerStore, attach };
+  }
+
+  const recordOf = (h: UserObjectHarness) =>
+    h.storage.get<LegacyKeyMissingRecord>(LEGACY_KEY_MISSING_RECORD_KEY);
+
+  /** Slack answering as told; returns the texts it was sent. */
+  function slack(ok: () => boolean) {
+    const texts: string[] = [];
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        if (String(input) !== WEBHOOK)
+          throw new Error(`unexpected fetch ${String(input)}`);
+        const body: unknown = JSON.parse(String(init?.body));
+        if (
+          typeof body === 'object' &&
+          body !== null &&
+          'text' in body &&
+          typeof body.text === 'string'
+        )
+          texts.push(body.text);
+        return new Response(ok() ? 'ok' : 'nope', { status: ok() ? 200 : 500 });
+      });
+    return { texts, restore: () => spy.mockRestore() };
+  }
+
+  /** The alert is sent off the boot path: wait until the record says how it went. */
+  async function alertAttempts(
+    h: UserObjectHarness,
+    attempts: number,
+  ): Promise<LegacyKeyMissingRecord> {
+    for (let i = 0; i < 200; i++) {
+      const record = await recordOf(h);
+      if (record && record.alert.attempts >= attempts) return record;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error(`the alert never reached attempt ${attempts}`);
+  }
+
+  it('starts the user empty, records it, alerts once, and keeps the old copy through chats, saves and restarts', async () => {
+    const s = undecryptableLegacy(async () => keyMissing);
+    const hook = slack(() => true);
+    try {
+      await withObject(
+        'legacy-key-missing-fallback',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+
+          // Started, with nothing in it.
+          expect(h.db()).not.toBeNull();
+          expect(await h.call('hasLocalTurns', h.db())).toBe(false);
+          // The slow read ran once; the same boot's second look asked the key check instead.
+          expect(s.legacy.load).toHaveBeenCalledTimes(1);
+          // The record is there, and "nothing usable in Matrix" was NOT concluded.
+          const record = await alertAttempts(h, 1);
+          expect(record.current.eventId).toBe(LEGACY_EVENT);
+          expect(record.decision).toBe('started-with-empty-history');
+          expect(record.alert.deliveredAt).not.toBeNull();
+          expect(await h.storage.get('meta:legacyUnusable')).toBeUndefined();
+          expect(hook.texts).toHaveLength(1);
+          expect(hook.texts[0]).toContain('started with EMPTY history');
+          expect(hook.texts[0]).toContain(USER_DID);
+          expect(hook.texts[0]).toContain(LEGACY_EVENT);
+          // The record travels in the user's own database.
+          const mirrored = await h.db()!.get<{
+            value: string;
+          }>('SELECT value FROM user_kv WHERE namespace = ? AND key = ?', [LEGACY_HISTORY_KV.namespace, LEGACY_HISTORY_KV.key]);
+          expect(JSON.parse(mirrored!.value)).toMatchObject({
+            decision: 'started-with-empty-history',
+            current: { eventId: LEGACY_EVENT, sessionId: 'megolm-session' },
+          });
+
+          // The user chats and the copy is saved: the old copy is not removed.
+          await h.writeTurn();
+          while (await h.call('compactionTick', h.db()));
+          await h.call('markDirty');
+          await h.call('flushToOwnerStore');
+          expect(s.primary.upstream.saves).toBeGreaterThanOrEqual(1);
+          expect(s.legacy.remove).not.toHaveBeenCalled();
+          expect(s.legacy.save).not.toHaveBeenCalled();
+
+          // A later boot: no second alert, no second record, still nothing removed.
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(hook.texts).toHaveLength(1);
+          expect((await recordOf(h))?.current.recordedAt).toBe(
+            record.current.recordedAt,
+          );
+          expect(s.legacy.remove).not.toHaveBeenCalled();
+          expect(await h.call('hasLocalTurns', h.db())).toBe(true);
+        },
+      );
+    } finally {
+      hook.restore();
+    }
+  });
+
+  it('refuses the user, as before, when the key is not confirmed missing: no record, no alert, no working copy', async () => {
+    const s = undecryptableLegacy(async () => ({
+      status: 'not-confirmed',
+      reason: 'backup-lookup-failed',
+      detail: 'HTTP 502 no errcode',
+    }));
+    const hook = slack(() => true);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      await withObject(
+        'legacy-key-not-confirmed',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          const boot = h.ready().catch((err: unknown) => err);
+          await vi.runAllTimersAsync();
+          const failure = parseOwnerCopyFailure(await boot);
+          expect(failure).toMatchObject({
+            code: 'OWNER_COPY_UNAVAILABLE',
+            httpStatus: 503,
+            retryable: true,
+          });
+          // Every attempt of the boot's own retry loop read and failed.
+          expect(s.legacy.load).toHaveBeenCalledTimes(4);
+          expect(await recordOf(h)).toBeUndefined();
+          expect(h.db()).toBeNull();
+          expect(hook.texts).toHaveLength(0);
+          expect(s.legacy.remove).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+      hook.restore();
+    }
+  });
+
+  it('does not block the boot when Slack is down, and delivers the alert once on a later boot', async () => {
+    const s = undecryptableLegacy(async () => keyMissing);
+    let slackUp = false;
+    const hook = slack(() => slackUp);
+    try {
+      await withObject(
+        'legacy-key-alert-retry',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+          expect(h.db()).not.toBeNull();
+          const failed = await alertAttempts(h, 1);
+          expect(failed.alert.deliveredAt).toBeNull();
+          expect(failed.alert.lastError).toBe('Slack did not accept the alert');
+
+          slackUp = true;
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          const delivered = await alertAttempts(h, 2);
+          expect(delivered.alert.deliveredAt).not.toBeNull();
+
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect((await recordOf(h))?.alert.attempts).toBe(2);
+          expect(hook.texts).toHaveLength(2);
+        },
+      );
+    } finally {
+      hook.restore();
+    }
+  });
+
+  it('imports the old history by itself when the key comes back before the user has chatted, and says so once', async () => {
+    let keyBack = false;
+    const s = undecryptableLegacy(async () =>
+      keyBack
+        ? {
+            status: 'decryptable',
+            roomId: '!room:hs.test',
+            eventId: LEGACY_EVENT,
+          }
+        : keyMissing,
+    );
+    const hook = slack(() => true);
+    try {
+      await withObject(
+        'legacy-key-comes-back',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+          await alertAttempts(h, 1);
+          expect(await h.call('hasLocalTurns', h.db())).toBe(false);
+
+          // The key is restored into the oracle's backup: the copy decrypts.
+          const history = await sqliteFile(h, 'history.db', true);
+          keyBack = true;
+          s.legacy.load.mockImplementation(async () => ({
+            stream: streamOfBytes(history),
+            etag: LEGACY_EVENT,
+          }));
+
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          expect(
+            await h.saver().getTuple({
+              configurable: { thread_id: 'legacy', checkpoint_ns: '' },
+            }),
+          ).toBeDefined();
+          for (let i = 0; i < 200 && hook.texts.length < 2; i++)
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          expect(hook.texts).toHaveLength(2);
+          expect(hook.texts[1]).toContain(
+            'Old chat history recovered and imported',
+          );
+          const record = await recordOf(h);
+          expect(record?.imported).not.toBeNull();
+          expect(record?.current.eventId).toBe(LEGACY_EVENT);
+          // Now that the history is in the system of record, the legacy copy
+          // is the ordinary migrated copy and is cleaned up as always.
+          expect(s.primary.upstream.saves).toBeGreaterThanOrEqual(1);
+          expect(s.legacy.remove).toHaveBeenCalledTimes(1);
+        },
+      );
+    } finally {
+      hook.restore();
+    }
+  });
+
+  it('never imports over, or probes for, a user who has chatted since', async () => {
+    let keyBack = false;
+    const s = undecryptableLegacy(async () =>
+      keyBack
+        ? {
+            status: 'decryptable',
+            roomId: '!room:hs.test',
+            eventId: LEGACY_EVENT,
+          }
+        : keyMissing,
+    );
+    await withObject(
+      'legacy-key-back-after-chat',
+      { ownerStore: s.ownerStore },
+      async (h) => {
+        s.attach(h);
+        await h.ready();
+        await h.writeTurn('new-session');
+        const history = await sqliteFile(h, 'history.db', true);
+        keyBack = true;
+        s.legacy.load.mockImplementation(async () => ({
+          stream: streamOfBytes(history),
+          etag: LEGACY_EVENT,
+        }));
+        const readsBefore = s.legacy.load.mock.calls.length;
+
+        await h.restart();
+        s.attach(h);
+        await h.ready();
+        // The new history is what the user has; the old copy was not read,
+        // not merged in, and not removed.
+        expect(
+          await h.saver().getTuple({
+            configurable: { thread_id: 'new-session', checkpoint_ns: '' },
+          }),
+        ).toBeDefined();
+        expect(
+          await h.saver().getTuple({
+            configurable: { thread_id: 'legacy', checkpoint_ns: '' },
+          }),
+        ).toBeUndefined();
+        expect(s.legacy.load.mock.calls.length).toBe(readsBefore);
+        expect((await recordOf(h))?.imported).toBeNull();
+        expect(s.legacy.remove).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('keeps the alert owed, and says so, while no webhook is configured', async () => {
+    const s = undecryptableLegacy(async () => keyMissing);
+    const errors = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+    try {
+      await withObject(
+        'legacy-key-no-webhook',
+        { ownerStore: s.ownerStore },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+          expect(h.db()).not.toBeNull();
+          expect((await recordOf(h))?.alert).toEqual({
+            deliveredAt: null,
+            attempts: 0,
+            lastError: null,
+          });
+          expect(
+            errors.mock.calls.some(([line]) =>
+              String(line).includes('SLACK_ALERT_WEBHOOK_URL is not set'),
+            ),
+          ).toBe(true);
+        },
+      );
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
 

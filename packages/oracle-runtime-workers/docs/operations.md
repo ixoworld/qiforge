@@ -1735,7 +1735,83 @@ copy removed`; `legacyCleared` in `/debug/storage`).
   or failed media download) fails the boot like any owner-copy load, and the
   next request retries; it never starts an empty history. Only a legacy
   copy proven unusable (its whole header arrived and is not SQLite) counts
-  as absent, logged at error as `legacy Matrix copy is unusable`.
+  as absent, logged at error as `legacy Matrix copy is unusable`; and a
+  legacy copy whose room key is provably gone lets the user start empty
+  (next section). A legacy copy is redacted only when a fresh check says it
+  can be decrypted right now: a copy that cannot be read was never imported,
+  so it is kept (`legacy Matrix copy … kept`).
+
+### Old history whose key is missing
+
+A user who comes from the Node runtime has their history in one encrypted
+Matrix media event of their room (`m.ixo.media_state` points at it). If the
+oracle account's key backup no longer holds the room key of that event, no
+retry can ever read it. Such a user is started with an **empty** history
+instead of being refused for good, under one rule and no other:
+
+- **The only trigger** is the gateway answering `key-missing-from-backup`
+  (`MatrixGatewayObject.checkUserSnapshotKey`, on
+  `MatrixBotDO.checkHistoricalKey` of `@ixo/matrix-bot-workers-sdk`). It
+  answers that only when, in one call: the event exists and is megolm; this
+  device cannot decrypt it and the failure is exactly
+  `HISTORICAL_MESSAGE_WORKING_BACKUP`; the server's current backup version
+  is the one the device has active; `GET /room_keys/keys/{room}/{session}`
+  for that version returned 404 `M_NOT_FOUND`; the backup read again
+  afterwards has the same version, etag and key count; the pointer still
+  names the same event; and the event still does not decrypt.
+- **Everything else refuses as before** (503 `OWNER_COPY_UNAVAILABLE`,
+  retryable): a network error, a timeout, a 5xx, a 429, a backup that is not
+  active, is being replaced or changed during the check, a key that IS in
+  the backup, any other decryption failure, an unreachable gateway, a
+  gateway build without the check, and a VFS that could not be read (no
+  delegation). Nothing is concluded from an error message, from a count of
+  attempts or from elapsed time.
+- **Recorded first.** Before the user starts, a record is written to the
+  user object's storage (`meta:legacyKeyMissing`) and read back; if that
+  fails the user is refused (503, "…the record that keeps it recoverable
+  could not be saved…"). The record holds the room, the event id, the
+  pointer content as found, the megolm session id, the sending user and
+  device, the backup version, etag and key count that were checked, the
+  times and the runtime version. No key material and no message content.
+  It is copied into the user's database (`user_kv`, namespace
+  `runtime.legacy-history`, key `key-missing`), which goes to their VFS with
+  the next save.
+- **Nothing is deleted.** The event, its media and the pointer stay in the
+  room. The runtime writes nothing to Matrix on this path, and the cleanup
+  that redacts a migrated copy skips a copy it cannot decrypt.
+- **Slack.** One alert per user and checkpoint (`SLACK_ALERT_WEBHOOK_URL`),
+  sent after the boot. A failed or unconfigured send is logged at error and
+  tried again on every boot until Slack has accepted it once. Workers Logs
+  carry one line: `[legacy-key] {"event":"legacy_history_key_missing",…}`.
+
+**What happens later.**
+
+- _The user has not chatted since._ Every boot asks the key check again
+  (a few requests). The day it stops confirming the key missing, the legacy
+  copy is read as for anybody else, imported, saved to the VFS and then
+  redacted as an ordinary migrated copy. A second alert says so
+  (`Old chat history recovered and imported`).
+- _The user has chatted since._ Nothing is probed and nothing is imported:
+  two histories cannot be merged, and the new one is the user's. The old
+  copy stays in the room.
+
+**Restoring an old history by hand** (the user has chatted since and wants
+the old history instead of the new one):
+
+1. Put the room key back into the oracle account's backup. The alert names
+   the megolm session; the room bot's backup, or the user's own, may still
+   hold it. The gateway fetches a key from the backup the first time it
+   needs it; nothing has to be restarted.
+2. Keep the new history: download the user's
+   `/.oracles/<oracleDid>/state.db.gz` from their VFS and store it aside.
+3. Remove that file from the VFS, then `POST /debug/storage/reset` for the
+   user. The object boots cold, finds no VFS file, reads the legacy copy and
+   imports it.
+4. Confirm with `GET /debug/storage` (turns present) and the boot log
+   (`imported N bytes from legacy Matrix media`).
+
+There is no step that merges the two. Until step 3 nothing is lost: both
+copies exist.
 
 ## Realtime channel
 
@@ -2777,8 +2853,8 @@ not hold is `session_conflict` (409).
 
 Alerts: the runtime has no alert for these routes. The channel gateway alerts
 when the oracle is unreachable or answers 5xx, for turns and history reads;
-the runtime's only Slack alert (`SLACK_ALERT_WEBHOOK_URL`) is the storage
-watermark.
+the runtime's Slack alerts (`SLACK_ALERT_WEBHOOK_URL`) are the storage
+watermark and the old history whose key is missing.
 
 Queries ([SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/);
 counts are `SUM(_sample_interval)`, percentiles

@@ -44,7 +44,11 @@ import type {
 import type { TranscriptPageOptions } from './transcript';
 import type { TurnUsage } from '../core/turn-budget';
 import type { ToolSchedulerSnapshot } from '../core/tool-scheduler';
-import type { BotStatus, EncryptedFileInfo } from '@ixo/matrix-bot-workers-sdk';
+import type {
+  BotStatus,
+  EncryptedFileInfo,
+  HistoricalKeyMissingEvidence,
+} from '@ixo/matrix-bot-workers-sdk';
 import type { AttachmentInput } from '../attachments/types';
 import type { RenderCapability } from '../delivery/types';
 import type { TappedChoice } from '../channels/choices';
@@ -1307,6 +1311,17 @@ export interface MatrixGatewayObject extends Rpc.DurableObjectBranded {
     userDid: string,
     storageKey: string,
   ): Promise<SnapshotStream | null>;
+  /**
+   * Whether the room key of the user's latest snapshot for `storageKey` is
+   * PROVABLY gone from the oracle account's key backup. The gateway asks the
+   * homeserver afresh on every call and waits for nothing; every failure and
+   * every doubt is `not-confirmed`. Plain data, so the answer survives the
+   * RPC call (a thrown error would arrive as a bare `Error`).
+   */
+  checkUserSnapshotKey(
+    userDid: string,
+    storageKey: string,
+  ): Promise<LegacySnapshotKeyCheck>;
   /** Read a room state event's content, JSON-encoded (state is never E2EE). Null when absent. */
   getRoomStateEvent(
     roomId: string,
@@ -1423,6 +1438,25 @@ export interface EventMediaInfo {
   filename?: string;
   size?: number;
 }
+
+/**
+ * What the gateway found when asked whether a user's legacy snapshot can
+ * still be decrypted (`MatrixGatewayObject.checkUserSnapshotKey`). Only
+ * `key-missing-from-backup` means "no retry will ever read this copy with
+ * the keys the oracle account holds"; `not-confirmed` means nothing.
+ */
+export type LegacySnapshotKeyCheck =
+  /** The user has no room, or the room has no snapshot pointer. */
+  | { status: 'no-snapshot' }
+  /** The snapshot event is readable (plain, or the key is held). */
+  | { status: 'decryptable'; roomId: string; eventId: string }
+  | {
+      status: 'key-missing-from-backup';
+      /** The `m.ixo.media_state` content exactly as the room holds it (JSON). */
+      pointer: JsonString;
+      evidence: HistoricalKeyMissingEvidence;
+    }
+  | { status: 'not-confirmed'; reason: string; detail?: string };
 
 /** `MediaStream` of a user's snapshot, plus the media event that carries it. */
 export interface SnapshotStream extends MediaStream {

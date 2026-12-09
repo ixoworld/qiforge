@@ -49,12 +49,13 @@ export function storageAlertText(args: {
 
 /**
  * Fire the webhook. Failures are logged and swallowed — an alert must never
- * take down the flush path it rides on.
+ * take down the path it rides on. Resolves true when Slack accepted the
+ * message, so a caller that must deliver exactly once can try again later.
  */
 export async function postSlackAlert(
   webhookUrl: string,
   text: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const res = await fetch(webhookUrl, {
       method: 'POST',
@@ -68,9 +69,11 @@ export async function postSlackAlert(
           .catch(() => '')}`,
       );
     }
+    return res.ok;
   } catch (err) {
     console.warn(
       `[size-alerts] Slack webhook failed: ${err instanceof Error ? err.message : String(err)}`,
     );
+    return false;
   }
 }
