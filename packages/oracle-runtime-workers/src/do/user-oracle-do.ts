@@ -314,6 +314,11 @@ import { createAttachmentDecryptor } from '@ixo/matrix-bot-workers-sdk';
 import { MatrixMediaOwnerStore } from '../owner-store/matrix-media-store';
 import { measureForSave } from '../owner-store/measure';
 import { MigratingOwnerStore } from '../owner-store/migrating-store';
+import {
+  LEGACY_HISTORY_KV,
+  LegacyKeyMissingGuard,
+} from '../owner-store/legacy-key-missing';
+import { RUNTIME_VERSION } from '../traces/runtime-version';
 import type { OwnerCopy } from '../owner-store/types';
 import {
   isRetryableOwnerCopyError,
@@ -1243,6 +1248,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private saver: SqliteSaver | null = null;
     private sessions: SessionsStore | null = null;
     private ownerStore: OwnerStore | null = null;
+    /** Decides and records "the legacy copy's key is provably gone" (VFS deployments only). */
+    private legacyKeyGuard: LegacyKeyMissingGuard | null = null;
     private ambient: AmbientServices | null = null;
     private ucan: WorkersUcanService | null = null;
     private secretsService: WorkersSecretsService | null = null;
@@ -2232,6 +2239,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               META_UPLOADED_GEN,
             ]);
             this.reloadedFromOwnerStore = true;
+            await this.legacyKeyGuard?.noteLegacyImported(legacy.etag);
             // Flush the adopted history over the empty file in the system of
             // record so the next cold boot imports it directly.
             this.markDirty();
@@ -2276,6 +2284,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         }
       }
       await this.reconcileDirtyOnBoot(liveDb, userDid);
+      await this.settleLegacyKeyRecord(liveDb);
       {
         // One line per boot so an operator can tell what a user's object
         // actually holds without a debug route: which store, how big, how
@@ -2740,10 +2749,80 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         // before boot, replaced at once by `setDelegation` / `clearDelegation`.
         delegation: () => this.delegations.get(userDid)?.raw,
       });
+      this.legacyKeyGuard = new LegacyKeyMissingGuard({
+        storage: this.ctx.storage,
+        check: () => matrixStore.checkSnapshotKey(),
+        storageKey,
+        identity: {
+          network,
+          oracleDid: env.ORACLE_DID,
+          oracleName: this.core.identity.name,
+          userDid,
+          runtimeVersion: RUNTIME_VERSION,
+        },
+      });
       return new MigratingOwnerStore({
         primary: vfsStore,
         legacy: matrixStore,
+        keyMissing: this.legacyKeyGuard,
+        checkLegacyKey: () => matrixStore.checkSnapshotKey(),
       });
+    }
+
+    /**
+     * After a boot: if this user's legacy copy was found undecryptable for
+     * good (`LegacyKeyMissingGuard`), copy the recovery record into their
+     * database — it travels to their file storage with the next save — and
+     * send the Slack alert the record still owes. Neither can fail the boot:
+     * the record in Durable Object storage is the source of truth, and both
+     * are tried again on every boot until done.
+     */
+    private async settleLegacyKeyRecord(
+      liveDb: DoSqliteDatabase,
+    ): Promise<void> {
+      const guard = this.legacyKeyGuard;
+      if (!guard) return;
+      try {
+        const record = await guard.record();
+        if (!record) return;
+        if (!record.mirroredAt) {
+          await new SqliteUserKv(liveDb).set(
+            LEGACY_HISTORY_KV.namespace,
+            LEGACY_HISTORY_KV.key,
+            {
+              decision: record.decision,
+              network: record.network,
+              oracleDid: record.oracleDid,
+              current: record.current,
+              earlier: record.earlier,
+              importedAt: record.imported?.at ?? null,
+            },
+          );
+          await guard.markMirrored();
+        }
+        const owed =
+          !record.alert.deliveredAt ||
+          (record.imported !== null && !record.imported.alert.deliveredAt);
+        if (!owed) return;
+        const webhook = this.env.SLACK_ALERT_WEBHOOK_URL;
+        if (!webhook) {
+          console.error(
+            `[user-do] legacy history alert for ${record.userDid} NOT sent: SLACK_ALERT_WEBHOOK_URL is not set (the next boot tries again)`,
+          );
+          return;
+        }
+        void guard
+          .deliverAlerts((text) => postSlackAlert(webhook, text))
+          .catch((err: unknown) => {
+            console.error(
+              `[user-do] legacy history alert failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+      } catch (err) {
+        console.error(
+          `[user-do] legacy history record could not be settled (the next boot tries again): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
 
     /**
@@ -2882,6 +2961,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         ]);
         this.markDirty();
         this.pendingLegacyMigration = { bytes };
+        await this.legacyKeyGuard?.noteLegacyImported(copy.etag);
         return bytes;
       }
       await this.ctx.storage.put(META_LAST_CHECKSUM, await db.checksum());

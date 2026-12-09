@@ -48,6 +48,7 @@ import {
   type OutboxRow,
   type TurnResult,
   type UserOracleObject,
+  type LegacySnapshotKeyCheck,
   type MediaStream,
   type SnapshotStream,
   isInterruptedTurnError,
@@ -1941,6 +1942,54 @@ export class MatrixGatewayDO
     if (!eventId) return null;
     const media = await this.mediaStream(target.roomId, eventId);
     return media ? { ...media, eventId } : null;
+  }
+
+  /**
+   * See `MatrixGatewayObject.checkUserSnapshotKey`. The pointer is read
+   * before and after the key check and must name the same event both times,
+   * so the answer is about the snapshot the room points at now. Nothing here
+   * writes to the room.
+   */
+  async checkUserSnapshotKey(
+    userDid: string,
+    storageKey: string,
+  ): Promise<LegacySnapshotKeyCheck> {
+    try {
+      const target = await this.resolveUserRoom(userDid);
+      if (!target) return { status: 'no-snapshot' };
+      const pointer = await this.getRoomStateEvent(
+        target.roomId,
+        MEDIA_STATE_TYPE,
+        storageKey,
+      );
+      const eventId = stateEventId(pointer);
+      if (!pointer || !eventId) return { status: 'no-snapshot' };
+      const check = await this.checkHistoricalKey(target.roomId, eventId);
+      if (check.status === 'decryptable')
+        return { status: 'decryptable', roomId: target.roomId, eventId };
+      if (check.status === 'not-confirmed') return check;
+      const pointerAfter = await this.getRoomStateEvent(
+        target.roomId,
+        MEDIA_STATE_TYPE,
+        storageKey,
+      );
+      if (stateEventId(pointerAfter) !== eventId)
+        return {
+          status: 'not-confirmed',
+          reason: 'pointer-changed-during-check',
+        };
+      return {
+        status: 'key-missing-from-backup',
+        pointer,
+        evidence: check.evidence,
+      };
+    } catch (err) {
+      return {
+        status: 'not-confirmed',
+        reason: 'check-failed',
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   /**
