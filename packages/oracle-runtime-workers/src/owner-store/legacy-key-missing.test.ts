@@ -679,7 +679,7 @@ describe('Slack alert', () => {
     const { storage } = await preserved();
     expect(legacyKeyMissingAlertText(storage.record()!)).toBe(
       [
-        ':rotating_light: *Old chat history could not be decrypted: a user was started with EMPTY history* (testnet)',
+        '[testnet] :rotating_light: *Old chat history could not be decrypted: a user was started with EMPTY history*',
         '• Oracle: IXO Companion (`did:ixo:ixo1oracle`)',
         '• User: `did:ixo:ixo1user`',
         "• What happened: this user's old chat history (the Node-era checkpoint in their Matrix room) could not be decrypted: the key is not in the oracle account's key backup. The user was started with empty history. The old history is preserved: nothing was deleted or changed in the room.",
@@ -712,7 +712,22 @@ describe('Slack alert', () => {
     expect(sent[1]).toBe(
       legacyHistoryImportedAlertText(storage.record()!, NOW),
     );
-    expect(sent[1]).toMatch(/Old chat history recovered and imported/);
+    expect(sent[1]?.split('\n')[0]).toBe(
+      '[testnet] :white_check_mark: *Old chat history recovered and imported*',
+    );
     expect(storage.record()?.imported?.alert.deliveredAt).toBe(NOW);
+  });
+
+  it('names no network in either alert when the oracle sets none', async () => {
+    const { storage } = await preserved();
+    const record = { ...storage.record()!, network: null };
+    expect(legacyKeyMissingAlertText(record).split('\n')[0]).toBe(
+      ':rotating_light: *Old chat history could not be decrypted: a user was started with EMPTY history*',
+    );
+    expect(legacyHistoryImportedAlertText(record, NOW).split('\n')[0]).toBe(
+      ':white_check_mark: *Old chat history recovered and imported*',
+    );
+    expect(legacyKeyMissingAlertText(record)).not.toContain('null');
+    expect(legacyHistoryImportedAlertText(record, NOW)).not.toContain('null');
   });
 });

@@ -2767,7 +2767,9 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         check: () => matrixStore.checkSnapshotKey(),
         storageKey,
         identity: {
-          network,
+          // The configured network, not the VFS URL fallback above: the
+          // record and its alerts name no network rather than a guessed one.
+          network: env.NETWORK ?? null,
           oracleDid: env.ORACLE_DID,
           oracleName: this.core.identity.name,
           userDid,
@@ -6745,6 +6747,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         await postSlackAlert(
           webhook,
           storageAlertText({
+            network: this.env.NETWORK,
             oracleName: this.core.identity.name,
             oracleDid: this.env.ORACLE_DID,
             userDid,

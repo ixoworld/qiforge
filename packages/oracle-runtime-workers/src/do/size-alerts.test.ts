@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  alertNetworkPrefix,
   crossedGbThreshold,
   START_ALERT_GB,
   storageAlertText,
@@ -37,6 +38,7 @@ describe('crossedGbThreshold', () => {
 describe('storageAlertText', () => {
   it('names the user, the oracle, and the crossed watermark', () => {
     const text = storageAlertText({
+      network: 'testnet',
       oracleName: 'Mike Matrix Test',
       oracleDid: 'did:ixo:oracle',
       userDid: 'did:ixo:user123',
@@ -48,5 +50,45 @@ describe('storageAlertText', () => {
     expect(text).toContain('crossed 5 GB');
     expect(text).toContain('5.25 GB');
     expect(text).toContain('10 GB');
+  });
+
+  it('starts with the network, so one channel can take every network', () => {
+    const text = storageAlertText({
+      network: 'testnet',
+      oracleName: 'Mike Matrix Test',
+      oracleDid: 'did:ixo:oracle',
+      userDid: 'did:ixo:user123',
+      fileBytes: 5.25 * GB,
+      gb: 5,
+    });
+    expect(text.split('\n')[0]).toBe(
+      '[testnet] :warning: *Oracle user storage crossed 5 GB*',
+    );
+  });
+
+  it('names no network when the oracle sets none', () => {
+    for (const network of [undefined, null, '']) {
+      const text = storageAlertText({
+        network,
+        oracleName: 'Mike Matrix Test',
+        oracleDid: 'did:ixo:oracle',
+        userDid: 'did:ixo:user123',
+        fileBytes: 5.25 * GB,
+        gb: 5,
+      });
+      expect(text.split('\n')[0]).toBe(
+        ':warning: *Oracle user storage crossed 5 GB*',
+      );
+      expect(text).not.toContain('undefined');
+      expect(text).not.toContain('[');
+    }
+  });
+});
+
+describe('alertNetworkPrefix', () => {
+  it('is the network in brackets, or nothing', () => {
+    expect(alertNetworkPrefix('mainnet')).toBe('[mainnet] ');
+    expect(alertNetworkPrefix(undefined)).toBe('');
+    expect(alertNetworkPrefix(null)).toBe('');
   });
 });

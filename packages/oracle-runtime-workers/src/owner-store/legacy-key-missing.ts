@@ -39,6 +39,7 @@
  */
 import type { HistoricalKeyMissingEvidence } from '@ixo/matrix-bot-workers-sdk';
 import type { LegacySnapshotKeyCheck } from '../do/contracts';
+import { alertNetworkPrefix } from '../do/size-alerts';
 
 /** Durable Object storage key of the recovery record. */
 export const LEGACY_KEY_MISSING_RECORD_KEY = 'meta:legacyKeyMissing';
@@ -71,7 +72,8 @@ export interface LegacyKeyMissingRecord {
   v: 1;
   /** What the runtime did about it. */
   decision: 'started-with-empty-history';
-  network: string;
+  /** The oracle's `NETWORK`; null when it names none. */
+  network: string | null;
   oracleDid: string;
   oracleName: string;
   userDid: string;
@@ -102,7 +104,7 @@ export interface LegacyKeyMissingGuardOptions {
   check: () => Promise<LegacySnapshotKeyCheck>;
   storageKey: string;
   identity: {
-    network: string;
+    network: string | null;
     oracleDid: string;
     oracleName: string;
     userDid: string;
@@ -417,7 +419,7 @@ export function legacyKeyMissingAlertText(
 ): string {
   const facts = record.current;
   return (
-    `:rotating_light: *Old chat history could not be decrypted: a user was started with EMPTY history* (${record.network})\n` +
+    `${alertNetworkPrefix(record.network)}:rotating_light: *Old chat history could not be decrypted: a user was started with EMPTY history*\n` +
     `• Oracle: ${record.oracleName} (\`${record.oracleDid}\`)\n` +
     `• User: \`${record.userDid}\`\n` +
     `• What happened: this user's old chat history (the Node-era checkpoint in their Matrix room) could not be decrypted: the key is not in the oracle account's key backup. The user was started with empty history. The old history is preserved: nothing was deleted or changed in the room.\n` +
@@ -441,7 +443,7 @@ export function legacyHistoryImportedAlertText(
 ): string {
   const facts = record.current;
   return (
-    `:white_check_mark: *Old chat history recovered and imported* (${record.network})\n` +
+    `${alertNetworkPrefix(record.network)}:white_check_mark: *Old chat history recovered and imported*\n` +
     `• Oracle: ${record.oracleName} (\`${record.oracleDid}\`)\n` +
     `• User: \`${record.userDid}\`\n` +
     `• What happened: the checkpoint \`${facts.eventId}\` in room \`${facts.roomId}\`, reported undecryptable on ${utc(facts.recordedAt)}, decrypted on ${utc(importedAt)}. The user had not chatted since, so the old history was imported as their history. Nothing else was changed.`
