@@ -39,7 +39,7 @@ At admission, an unavailable validator returns `503` and nothing is recorded. Be
 
 Verifying a turn needs the keys of three DIDs: the oracle's own (`ORACLE_DID`, from Blocksync), the channel service's (its did:web document, or Blocksync for a did:ixo), and the person's did:ixo (Blocksync). Each lookup is bounded at 3 s. Only those DIDs are looked up; any other DID in a token is refused without a lookup (`Unapproved channel identity`). Each isolate keeps the keys it fetched (`src/channels/key-lookup.ts`, at most 1,000 DIDs, the least recently fetched making room):
 
-- **Fresh for 60 s.** Keys fetched less than `CHANNEL_KEY_FRESH_MS` (60 s) ago are used without a lookup. Older keys are looked up again, and a successful lookup always replaces them, so a rotated key is picked up by the next turn after 60 s while lookups work. Concurrent turns share one lookup per DID.
+- **Fresh for 60 s.** Keys fetched less than `CHANNEL_KEY_FRESH_MS` (60 s) ago are used without a lookup. Older keys are looked up again, and a successful lookup always replaces them, so a rotated key is picked up by the next turn after 60 s while lookups work. Concurrent turns that miss each run their own lookup; a running lookup is never shared between requests (on Workers a request cannot wait on a promise another request started), only the finished keys are kept.
 - **Last good keys stand in for at most 10 minutes.** When a lookup fails or times out, the keys of that DID last fetched successfully in this isolate are used for the turn, but only while they are younger than `CHANNEL_KEY_STALE_MAX_MS` (10 minutes since that fetch). Past it, or for a DID never resolved in this isolate, the failure refuses the turn as before (`401 unauthorized`). The bound is the longest a key removed from a DID document during a Blocksync or did:web outage can still be trusted by an isolate (60 s while lookups work). These keys change rarely and deliberately (a key rotation is a chain transaction; a service rotates its did:web key with both DIDs listed in `CHANNEL_SERVICE_DID`); ten minutes rides over a Blocksync restart while staying in the order of a user's channel grant (at most five minutes). Signatures are always verified against keys from a DID document; nothing is accepted without keys.
 - **The oracle's own DID never blocks a warm turn.** It is needed by every turn: once its keys pass 60 s, the turn uses them and a background refresh (kept alive by the request's `waitUntil`) replaces them; past 10 minutes the turn waits for the lookup like any other.
 - **One retry when nothing can stand in.** A lookup with no usable kept keys (a fresh isolate, or keys past the bound) is asked once more at once when its failure can be transient: a timeout, a network error, an HTTP 5xx or a GraphQL error. A definitive answer (no document, no Ed25519 key, an HTTP 4xx) is not. The retry adds at most one more 3 s timeout per DID; a cold turn whose three lookups all time out twice waits at most 18 s before its `401` (9 s before), under the gateway's 25 s request timeout. A turn whose first oracle lookup timed out and whose retry answers waits about 3 s more instead of being refused.
@@ -661,9 +661,11 @@ redirects, through `AUTH_HUB` when bound), must carry that exact DID and the
 The checks that need no key run first: all three headers present, the Hub's
 key id, a well-formed timestamp within 300 s either way, a signature that
 decodes to 64 bytes; a callback failing them causes no Hub read. The document
-is read at most once a minute per isolate, whatever the read's outcome (a Hub
-`503`, a network error, a document for another DID), and concurrent callbacks
-share one read. A signature the cached key does not verify reads it once more
+is read again at most once a minute per isolate after a finished read,
+whatever its outcome (a Hub `503`, a network error, a document for another
+DID). A running read is never shared between requests (on Workers a request
+cannot wait on a promise another request started), so callbacks that arrive
+while one runs each read for themselves. A signature the cached key does not verify reads it once more
 under the same limit (a key rotation). The audience is the origin of
 `ORACLE_PUBLIC_URL` when it is set (a Worker reachable under several
 hostnames), else the origin of the incoming request URL, so a callback signed

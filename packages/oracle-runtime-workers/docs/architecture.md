@@ -1108,9 +1108,10 @@ depend on:
   caches a valid invocation's verdict per isolate, keyed by the token's
   SHA-256, until the invocation expires (a delegation's for at most
   3 minutes; at most 5,000 entries each, oldest dropped first), and
-  concurrent requests carrying a token not yet in the cache share one
-  verification (`pendingInvocations`); a failed verification reaches only
-  the callers already waiting on it, and the next request verifies again.
+  concurrent requests carrying a token not yet in the cache each run their
+  own verification (a running one is never shared between requests: on
+  Workers a request cannot wait on a promise another request started); a
+  failure is never cached, and the next request verifies again.
   A token whose verdict left the cache is simply verified again. On the
   channel route a repeated body is idempotent by its `requestId`.
 - **Key resolution.** The did:ixo resolver aborts after 3 s

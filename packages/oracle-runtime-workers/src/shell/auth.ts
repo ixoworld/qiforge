@@ -66,7 +66,8 @@ const ixoResolvers = new Map<string, DIDKeyResolver>();
 
 /**
  * The isolate's did:ixo resolver for one Blocksync GraphQL URL, built once and
- * reused so its resolution cache and in-flight de-duplication span requests.
+ * reused so its resolution cache spans requests (a running lookup is never
+ * shared between requests).
  * Each lookup keeps the library's default timeout.
  */
 export function sharedIxoDIDResolver(indexerUrl: string): DIDKeyResolver {
@@ -201,14 +202,6 @@ type InvocationVerdict =
   | { ok: true; userDid: string; expiration: number }
   | { ok: false; error: string };
 
-/**
- * Verifications in progress, by token hash. Concurrent requests carrying one
- * invocation (a page load firing several queries with the same token) share
- * one verification; the entry is dropped as soon as it settles, so a failure
- * reaches only the callers that were already waiting on it.
- */
-const pendingInvocations = new Map<string, Promise<InvocationVerdict>>();
-
 async function validateInvocation(
   invocation: string,
   cfg: AuthConfig,
@@ -222,13 +215,11 @@ async function validateInvocation(
   const cached = invocationCache.get(key);
   if (cached) return { ok: true, ...cached };
 
-  const pending = pendingInvocations.get(key);
-  if (pending) return pending;
-  const verification = verifyInvocation(invocation, key, cfg).finally(() => {
-    pendingInvocations.delete(key);
-  });
-  pendingInvocations.set(key, verification);
-  return verification;
+  // Never shared between requests while it runs: on Workers a request cannot
+  // wait on a promise another request started (it fails once that request
+  // ends). Concurrent requests carrying one invocation each verify it; only
+  // the finished verdict is shared, through `invocationCache`.
+  return verifyInvocation(invocation, key, cfg);
 }
 
 async function verifyInvocation(
@@ -292,13 +283,6 @@ export async function validateDelegation(
 type DelegationCheck = ({ ok: true } & DelegationVerdict) | DelegationRefusal;
 
 /**
- * Delegation verifications in progress, by cache key: concurrent requests
- * with one token on a cold cache share one chain verification (as
- * `pendingInvocations` does for invocations). Dropped once it settles.
- */
-const pendingDelegations = new Map<string, Promise<DelegationCheck>>();
-
-/**
  * `validateDelegation`'s checks, with the top-level facts kept and the
  * chain's UCANs without an expiry found. Cached per token; a failure is
  * never cached.
@@ -315,13 +299,10 @@ async function verifyDelegation(
   const cached = delegationCache.get(key);
   if (cached) return { ok: true, ...cached };
 
-  const pending = pendingDelegations.get(key);
-  if (pending) return pending;
-  const verification = verifyDelegationOnce(header, key, cfg).finally(() => {
-    pendingDelegations.delete(key);
-  });
-  pendingDelegations.set(key, verification);
-  return verification;
+  // Never shared between requests while it runs, like an invocation's
+  // verification: concurrent requests carrying one token each verify it;
+  // only the finished verdict is shared, through `delegationCache`.
+  return verifyDelegationOnce(header, key, cfg);
 }
 
 /**

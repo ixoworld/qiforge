@@ -202,7 +202,7 @@ describe('Hub outcome callback verification', () => {
     expect(state.calls).toBe(2);
   });
 
-  it('shares one read between concurrent callbacks', async () => {
+  it('never shares a running read: concurrent callbacks on a cold isolate each read', async () => {
     const key = await hubKey();
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
@@ -218,7 +218,11 @@ describe('Hub outcome callback verification', () => {
     );
     release();
     expect(await Promise.all(pending)).toEqual([true, true, true, true, true]);
-    expect(state.calls).toBe(1);
+    // On Workers a request cannot wait on a promise another request started.
+    expect(state.calls).toBe(5);
+    // The finished key serves the next callback without a read.
+    expect(await verify(headers, fetcher, T0)).toBe(true);
+    expect(state.calls).toBe(5);
   });
 
   it('a forged signature against a cached key reads nothing within the minute', async () => {

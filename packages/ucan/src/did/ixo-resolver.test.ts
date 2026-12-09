@@ -176,7 +176,7 @@ describe('createIxoDIDResolver', () => {
       expect(counter.calls()).toBe(2);
     });
 
-    it('fetches once for concurrent and repeated resolutions inside the TTL, again after it', async () => {
+    it('fetches per concurrent miss (never sharing a running lookup), once for repeats inside the TTL, again after it', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
       const good = await ed25519Key();
@@ -195,15 +195,15 @@ describe('createIxoDIDResolver', () => {
 
       const concurrent = await Promise.all([resolver(DID), resolver(DID)]);
       expect(concurrent).toEqual([{ ok: [good.did] }, { ok: [good.did] }]);
-      expect(counter.calls()).toBe(1);
+      expect(counter.calls()).toBe(2);
 
       vi.setSystemTime(new Date('2026-01-01T00:00:59Z'));
       expect(await resolver(DID)).toEqual({ ok: [good.did] });
-      expect(counter.calls()).toBe(1);
+      expect(counter.calls()).toBe(2);
 
       vi.setSystemTime(new Date('2026-01-01T00:01:01Z'));
       expect(await resolver(DID)).toEqual({ ok: [good.did] });
-      expect(counter.calls()).toBe(2);
+      expect(counter.calls()).toBe(3);
     });
 
     it('never caches a failure', async () => {

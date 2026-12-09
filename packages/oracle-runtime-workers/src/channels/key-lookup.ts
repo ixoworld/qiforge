@@ -18,7 +18,9 @@
  *   bound) gets one immediate retry when its failure can be transient
  *   (timeout, network, HTTP 5xx, GraphQL error). A definitive answer (no
  *   document, no Ed25519 key, HTTP 4xx) is not asked again.
- * - Concurrent turns share one lookup per DID.
+ * - Concurrent turns that need a lookup each run their own: a running lookup
+ *   is never shared between requests (on Workers a request cannot wait on a
+ *   promise another request started). Only the finished keys are kept.
  *
  * Every failed lookup logs one `[channels] key lookup failed` line. Signatures
  * are always verified against keys from the DID document; nothing is
@@ -66,12 +68,10 @@ interface KeptKeys {
 }
 
 const keptKeys = new Map<string, KeptKeys>();
-const lookups = new Map<string, Promise<ResolutionResult>>();
 
-/** Forget every kept key and pending lookup (tests). */
+/** Forget every kept key (tests). */
 export function clearChannelKeyCache(): void {
   keptKeys.clear();
-  lookups.clear();
 }
 
 export interface ChannelKeyLookup {
@@ -82,7 +82,7 @@ export interface ChannelKeyLookup {
   cacheKey: string;
   /** One uncached lookup, bounded by the resolver's own timeout. */
   resolve: DIDKeyResolver;
-  /** Keeps a shared or background lookup alive past the request that started it. */
+  /** Keeps a background lookup alive past the response of the request that started it. */
   waitUntil?: (work: Promise<unknown>) => void;
 }
 
@@ -97,19 +97,20 @@ export async function channelDidKeys(
   const age = kept ? Date.now() - kept.fetchedAt : Infinity;
   if (kept && age < CHANNEL_KEY_FRESH_MS) return { ok: [...kept.keys] };
   if (kept && lookup.role === 'oracle' && age < CHANNEL_KEY_STALE_MAX_MS) {
-    void sharedLookup(lookup);
+    void ownLookup(lookup);
     return { ok: [...kept.keys] };
   }
-  return sharedLookup(lookup);
+  return ownLookup(lookup);
 }
 
-function sharedLookup(lookup: ChannelKeyLookup): Promise<ResolutionResult> {
-  const pending = lookups.get(lookup.cacheKey);
-  if (pending) return pending.then(copyKeys);
-  const started = lookupWithFallback(lookup).finally(() =>
-    lookups.delete(lookup.cacheKey),
-  );
-  lookups.set(lookup.cacheKey, started);
+/**
+ * This request's own lookup. Never shared between requests while it runs:
+ * on Workers a request cannot wait on a promise another request started (it
+ * fails once that request ends). Only the finished keys are shared, through
+ * `keptKeys`.
+ */
+function ownLookup(lookup: ChannelKeyLookup): Promise<ResolutionResult> {
+  const started = lookupWithFallback(lookup);
   lookup.waitUntil?.(started);
   return started.then(copyKeys);
 }

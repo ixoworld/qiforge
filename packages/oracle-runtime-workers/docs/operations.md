@@ -87,7 +87,9 @@ budget (see [configuration](configuration.md#wrangler-config)); the
   `DID_RESOLUTION_UNAVAILABLE`) is our outage, not a bad token:
   `503 {"statusCode":503,"code":"billing_delegation_unavailable","message":"The billing delegation could not be checked right now; try again shortly (<reason>)","retryable":true,"details":{"retryAfterSeconds":5}}`
   with `Retry-After: 5`; the same message can be sent again. Concurrent
-  requests with one token on a cold cache share one chain verification. A
+  requests with one token on a cold cache each verify the chain (a running
+  verification is never shared between requests); only the verdict is
+  cached. A
   valid one rides on that turn's request only: it is
   never written to `meta:delegation` and never changes
   `ctx.user.ucanDelegation`; plugins see it as `ctx.user.billingDelegation`
@@ -947,14 +949,15 @@ A → B`), prunes hard and retries once.
   to a parent process (only `warn`/`error`/`debug`), so never gate a test on
   a `[context]` or `[summarization]` line.
 - **Catalog fetch.** The `/models` fetch times out after 3 s
-  (`OPENROUTER_FETCH_TIMEOUT_MS`), concurrent callers share one fetch, an
-  expired listing is served while a fresh one loads in the background
-  (kept alive with the request's `waitUntil`, which `GET /models` and turns
-  both hand it), and after a failure the next attempt waits 60 s
-  (`OPENROUTER_FAILURE_TTL_MS`). A shared fetch that has not settled
-  within its timeout plus 1 s (`OPENROUTER_INFLIGHT_MARGIN_MS`) is
-  abandoned and the next caller starts a new one; no caller waits longer
-  than that.
+  (`OPENROUTER_FETCH_TIMEOUT_MS`), an expired listing is served while a
+  fresh one loads in the background (kept alive with the request's
+  `waitUntil`, which `GET /models` and turns both hand it), and after a
+  failure the next attempt waits 60 s (`OPENROUTER_FAILURE_TTL_MS`). A
+  running fetch is never shared between callers (on Workers a request
+  cannot wait on a promise another request started): each caller that
+  needs one runs its own, only the finished listing is shared, and no
+  caller waits longer than the timeout plus 1 s
+  (`OPENROUTER_INFLIGHT_MARGIN_MS`).
 - **Cost.** One `/models` fetch per isolate-hour (shared with prices); a KV
   read per model per boot; one row (or one R2 put plus an index row) per
   capped result, one delete at expiry. Pruning and guarding write nothing.
