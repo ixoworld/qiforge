@@ -1,5 +1,0 @@
----
-'@ixo/oracle-runtime-workers': minor
----
-
-A user whose legacy (Node-era) Matrix checkpoint can no longer be decrypted because its room key is provably gone from the oracle account's key backup is started with an empty history instead of being refused for good. The only trigger is the gateway's new `checkUserSnapshotKey` answering `key-missing-from-backup` (a fresh 404 `M_NOT_FOUND` from the backup for the event's session, with the backup unchanged before and after); every other failure refuses as before with 503 `OWNER_COPY_UNAVAILABLE`. Before the user starts, a recovery record is written to the user object's storage (`meta:legacyKeyMissing`) and read back; nothing is written to Matrix, and a legacy copy that cannot be decrypted is no longer redacted after a save. One Slack alert per user and checkpoint goes to `SLACK_ALERT_WEBHOOK_URL`, retried on every boot until delivered. Needs `@ixo/matrix-bot-workers-sdk` with `checkHistoricalKey`; with an older gateway build the check answers `not-confirmed` and nothing changes.
