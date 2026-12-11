@@ -33,10 +33,14 @@ acceptance; record those separately on testnet.
 
 ## Private editor access in CI
 
-The CI and Workers harness jobs load `PORTAL_EDITOR_READ_KEY` through the pinned
-SSH-agent action before installing packages. Its deploy-key comment routes only
-the Portal repository through SSH, including the HTTPS URL in the frozen lockfile.
-The key grants read-only access to `ixoworld/ixo-portal`; it has no write or deploy
-authority. QiForge and Companion use separate keys held in repository secrets.
-Local private-key files were deleted after verifying source access. Rotate by
-replacing the consumer secret and revoking its matching Portal deploy key.
+Portal disables deploy keys. CI needs `PORTAL_EDITOR_READ_TOKEN` in each consumer
+repository's Actions secrets: a fine-grained token or approved GitHub App token
+with Contents read access restricted to `ixoworld/ixo-portal`. It needs no write
+or deploy authority. Do not copy a broad personal CLI token into CI.
+
+The install step checks source access, masks the derived authorization value,
+and passes a URL-scoped header through the process environment. It does not
+persist credentials to git config, package files, or the lockfile. Missing access
+fails before dependency preparation. Remove the consumer secret and revoke its
+token to rotate access. QiForge and Companion should use separately scoped
+credentials where the organization's token policy permits.

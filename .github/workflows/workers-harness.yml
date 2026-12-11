@@ -26,16 +26,24 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
-      - name: Load read-only Portal editor key
-        uses: webfactory/ssh-agent@a6f90b1f127823b31d4d4a8d96047790581349bd
-        with:
-          ssh-private-key: ${{ secrets.PORTAL_EDITOR_READ_KEY }}
-          log-public-key: false
-
-      - name: Verify read-only editor source access
-        run: git ls-remote --exit-code https://github.com/ixoworld/ixo-portal.git HEAD > /dev/null
-
-      - run: pnpm install --frozen-lockfile
+      - name: Install dependencies with read-only Portal editor access
+        env:
+          PORTAL_EDITOR_READ_TOKEN: ${{ secrets.PORTAL_EDITOR_READ_TOKEN }}
+        run: |
+          if [ -z "$PORTAL_EDITOR_READ_TOKEN" ]; then
+            echo "::error::Set PORTAL_EDITOR_READ_TOKEN with read-only Contents access to ixoworld/ixo-portal."
+            exit 1
+          fi
+          auth="$(printf 'x-access-token:%s' "$PORTAL_EDITOR_READ_TOKEN" | base64 -w 0)"
+          echo "::add-mask::$auth"
+          # Scope the header to Portal; do not persist credentials to git config.
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0=
+          export GIT_CONFIG_KEY_1=http.https://github.com/ixoworld/ixo-portal.git.extraheader
+          export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $auth"
+          git ls-remote --exit-code https://github.com/ixoworld/ixo-portal.git HEAD > /dev/null
+          pnpm install --frozen-lockfile
       # The Workers runtime resolves @ixo/ucan, @ixo/common/ai/decisions and
       # @ixo/ixo-transaction through their built `dist`, so they (and their
       # workspace deps) are built before the typecheck and the test runs.
