@@ -36,11 +36,8 @@ overrides:
   '@langchain/core': '1.3.4'
   '@langchain/langgraph': '1.6.1'
   '@langchain/langgraph-checkpoint': '1.2.2'
-  # @ixo/editor 6.0.1 pins yjs 13.6.27 exactly while @blocknote/*, @ixo/matrix-crdt,
-  # y-protocols and the Workers runtime resolve 13.6.32; two copies in one
-  # Workers bundle break yjs's instanceof checks ("Yjs was already imported").
-  # Collapse to one copy until @ixo/editor widens its pin.
-  yjs: '13.6.32'
+  # Keep editor, CRDT and Workers consumers on one Yjs identity.
+  yjs: '13.6.33'
   '@langchain/langgraph-checkpoint-sqlite': '1.1.0'
   '@langchain/langgraph-checkpoint-validation': '1.2.0'
   '@langchain/langgraph-supervisor': '1.1.3'
@@ -72,6 +69,7 @@ minimumReleaseAgeExclude:
 # Packages allowed to run install/build scripts. Replaces onlyBuiltDependencies,
 # which pnpm v11 removed. These are native/postinstall-heavy deps we trust.
 allowBuilds:
+  '@ixo/editor@git+https://github.com/ixoworld/ixo-portal.git#a807bfc96a355fe6e9b9134a19f340a1cea9b205&path:/packages/editor': true
   '@ixo/matrix-sdk-crypto-nodejs': true
   '@matrix-org/matrix-sdk-crypto-nodejs': true
   '@nestjs/core': true
