@@ -271,12 +271,15 @@ async function queryDidDocument(
     signal,
   });
 
+  // The indexer failing to answer (any HTTP error, a GraphQL error) says
+  // nothing about the DID: the resolution is unavailable, not refused.
   if (!response.ok) {
     return {
       error: {
         name: 'DIDKeyResolutionError',
         did,
         message: `Failed to fetch DID document: HTTP ${response.status}`,
+        unavailable: true,
       },
     };
   }
@@ -292,6 +295,7 @@ async function queryDidDocument(
         name: 'DIDKeyResolutionError',
         did,
         message: `GraphQL error: ${data.errors[0]?.message ?? 'Unknown error'}`,
+        unavailable: true,
       },
     };
   }

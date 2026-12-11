@@ -12,7 +12,10 @@
  */
 
 import { createAttachmentDecryptor } from '@ixo/matrix-bot-workers-sdk';
-import type { MatrixGatewayObject } from '../do/contracts';
+import type {
+  LegacySnapshotKeyCheck,
+  MatrixGatewayObject,
+} from '../do/contracts';
 import {
   assertSqliteStream,
   countStream,
@@ -32,6 +35,7 @@ import {
 export type SnapshotGateway = Pick<
   MatrixGatewayObject,
   | 'downloadUserSnapshotStream'
+  | 'checkUserSnapshotKey'
   | 'uploadUserSnapshotStream'
   | 'resolveUserRoom'
   | 'getRoomStateEvent'
@@ -87,6 +91,27 @@ export class MatrixMediaOwnerStore implements OwnerStore {
       `MatrixMediaOwnerStore: snapshot ${found.eventId} for ${this.storageKey}`,
     );
     return { stream, etag: found.eventId };
+  }
+
+  /**
+   * Whether the key of the current snapshot is provably gone from the oracle
+   * account's key backup (see `MatrixGatewayObject.checkUserSnapshotKey`).
+   * A gateway that fails to answer — unreachable, or an older build without
+   * the method — is `not-confirmed`: nothing may be concluded from it.
+   */
+  async checkSnapshotKey(): Promise<LegacySnapshotKeyCheck> {
+    try {
+      return await this.gateway.checkUserSnapshotKey(
+        this.userDid,
+        this.storageKey,
+      );
+    } catch (err) {
+      return {
+        status: 'not-confirmed',
+        reason: 'gateway-unavailable',
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   /**

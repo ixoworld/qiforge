@@ -1,6 +1,8 @@
-import { type ClientConfig } from '@langchain/mcp-adapters';
+import { type MCPAdapterConfig } from '@langchain/mcp-adapters';
 import { withCallTimeout } from '../mcp-call-timeout';
+import { mcpAdapterConfig } from '../mcp-tool-adapter';
 import { z } from 'zod';
+import { deliversAttachments } from '../../delivery/prompt';
 import { OraclePlugin, type PluginEnv } from '../../plugin-api/oracle-plugin';
 import type {
   PluginManifest,
@@ -17,6 +19,13 @@ import {
   type SandboxAuthBuilder,
 } from './sandbox-mcp';
 import { createSandboxWriteBlobTool } from './sandbox-write-blob';
+import {
+  buildSendFileTool,
+  CHAT_URL_NOTE,
+  PRESIGNED_URL_TOOL,
+  stripArtifactUrls,
+  URL_RESULT_TOOLS,
+} from './send-file';
 import { SANDBOX_CAPABILITY } from '../delegated-capabilities';
 
 /**
@@ -43,10 +52,20 @@ const siblingEnvSchema = z.object({
   SKILLS_CAPSULES_BASE_URL: z.string().url().optional(),
 });
 
+// In the guide and not in the summary: an `always` host would pay for it in
+// the capability block on top of the tool descriptions, and a preload delivers
+// a guide but not the manifest.
+const OPERATING_GUIDE = [
+  '### Sandbox',
+  '- `sandbox_run` writes anywhere through the shell, `/tmp` included. `sandbox_write_file` writes raw bytes under `/workspace/data/` only: paths like `/tmp/...` or `/workspace/tmp/...` are rejected.',
+  "- A file at a path the user names belongs in their library (`vfs`), not here. Report the path you really wrote: `/workspace/data/...` is the box, not the user's `/...`.",
+  '- The box is a scratch disk, not your file store. Files under `/workspace/data/` are pushed up to durable storage after each call, but nothing comes back down automatically and the box is wiped after a few idle minutes. Any file not created in the current call must be fetched with `load_artifact` before you can read it.',
+].join('\n');
+
 const manifest: PluginManifest = {
   title: 'Sandbox',
   summary:
-    'Per-user Linux box for code execution. `sandbox_run` runs shell/python (writes anywhere via shell — incl. `/tmp` for scratch). `sandbox_write_file` writes raw bytes BUT only under `/workspace/data/` — paths like `/tmp/...` or `/workspace/tmp/...` are rejected; use `sandbox_run` for those. STORAGE: the box is a scratch disk, not your file store. Files under `/workspace/data/` are pushed UP to durable storage after each call, but NOTHING comes back DOWN automatically and the box is wiped after a few idle minutes. Any file not created in the current call must be fetched with `load_artifact` before you can read it.',
+    'Per-user Linux box: `sandbox_run` runs shell or python, `sandbox_write_file` writes under `/workspace/data/`.',
   whenToUse: [
     "Execute a skill — call `sandbox_run` with `cid` so user + oracle secrets are injected; the skill folder mounts read-only at `/workspace/skills/<skill-name>/` (use the absolute paths from `load_skill`'s `skillFiles`).",
     'Read a skill file (SKILL.md, scripts, configs) — call `sandbox_run` with `cid` and shell: `cat /workspace/skills/<skill-name>/SKILL.md`, `ls /workspace/skills/<skill-name>/`, `grep -r "<pattern>" /workspace/skills/<skill-name>/`, or `sed -n "1,80p" <file>` for a line range. There is no dedicated `read_skill` tool.',
@@ -59,6 +78,7 @@ const manifest: PluginManifest = {
     'Always check the result envelope: `success === true` AND `exitCode === 0` before trusting `output`. On failure, READ the `error` text and change your approach — do not retry the same call with the same args.',
   ],
   whenNotToUse: [
+    'Saving a file at a path the user names: that is their library, use `vfs`.',
     'The value is already inline in chat — just use it; opening the sandbox to echo it back wastes a turn.',
     'Fetching a URL the user just mentioned — prefer `process_file`, which archives it as an artifact (pull it into the box with `load_artifact` when you need to read it).',
     'A long human-readable page (blog, article, news) — use the Firecrawl agent.',
@@ -131,7 +151,12 @@ const manifest: PluginManifest = {
       },
     },
   ],
-  visibility: 'always',
+  // Every tool loads together: running code, its files and artifacts and the
+  // skill lifecycle (`load_skill` included) depend on one another. A host
+  // that wants it on every turn sets `visibility: 'always'` through
+  // `manifestOverrides`.
+  visibility: 'on-demand',
+  brief: 'run code; run or publish skills; generate charts and reports',
   stability: 'stable',
   category: 'core',
   tags: ['sandbox', 'execution', 'workspace', 'artifacts'],
@@ -153,7 +178,7 @@ export interface SandboxMcpTool {
 }
 
 export type SandboxMcpClientFactory = (
-  config: ClientConfig,
+  config: MCPAdapterConfig,
 ) => SandboxMcpClientLike;
 
 /**
@@ -172,7 +197,7 @@ export interface SandboxPluginOptions {
   /**
    * Override the MCP-client constructor. Tests inject a stub so they can
    * intercept the headers the plugin sends and the tools it gets back without
-   * standing up a real `MultiServerMCPClient`.
+   * standing up a real `MCPAdapter`.
    */
   mcpClientFactory?: SandboxMcpClientFactory;
   /**
@@ -225,6 +250,11 @@ const SANDBOX_TOOL_DEFS_TTL_MS = 5 * 60 * 1000;
  *
  * Tools are discovered per request via {@link getRequestTools} because the
  * MCP client has to be authenticated as the in-flight user.
+ *
+ * On a chat surface the model cannot hold a signed link: the upstream
+ * `artifact_get_presigned_url` is replaced by `send_file`, and the URL fields
+ * of the other `artifact_*` lookups are removed. Portal and every other
+ * surface get the upstream tools unchanged.
  */
 export class SandboxPlugin extends OraclePlugin {
   /**
@@ -236,6 +266,7 @@ export class SandboxPlugin extends OraclePlugin {
   readonly name = SandboxPlugin.NAME;
   readonly version = '1.0.0';
   readonly manifest = manifest;
+  override readonly operatingGuide = OPERATING_GUIDE;
   override readonly configSchema = configSchema;
   override readonly autoDetectHint = 'SANDBOX_MCP_URL';
 
@@ -247,8 +278,8 @@ export class SandboxPlugin extends OraclePlugin {
     super();
     this.authBuilder = opts.authBuilder ?? createDefaultAuthBuilder();
     // Shared with the bridge: a cast-free wrapper that keeps `close()`
-    // reachable — the raw `MultiServerMCPClient` cast this used to be made
-    // every connect unclosable.
+    // reachable — a cast of the raw adapter client made every connect
+    // unclosable.
     this.mcpClientFactory =
       opts.mcpClientFactory ?? defaultSandboxMcpClientFactory;
     this.includeOracleManagementTools =
@@ -374,17 +405,13 @@ export class SandboxPlugin extends OraclePlugin {
       return [];
     }
 
-    const client = this.mcpClientFactory({
-      mcpServers: {
-        sandbox: {
-          type: 'http',
-          url: sandboxMcpUrl,
-          transport: 'http',
-          headers,
-        },
-      },
-      useStandardContentBlocks: true,
-    });
+    const client = this.mcpClientFactory(
+      mcpAdapterConfig('sandbox', {
+        url: sandboxMcpUrl,
+        headers,
+        toolNames: 'bare',
+      }),
+    );
 
     // The cold path only needs the definitions: close the listing client and
     // bind lazy tools, so the first actual invocation reconnects exactly like
@@ -533,17 +560,13 @@ export class SandboxPlugin extends OraclePlugin {
       );
     }
 
-    const client = this.mcpClientFactory({
-      mcpServers: {
-        sandbox: {
-          type: 'http',
-          url: sandboxMcpUrl,
-          transport: 'http',
-          headers,
-        },
-      },
-      useStandardContentBlocks: true,
-    });
+    const client = this.mcpClientFactory(
+      mcpAdapterConfig('sandbox', {
+        url: sandboxMcpUrl,
+        headers,
+        toolNames: 'bare',
+      }),
+    );
     try {
       const tools = await client.getTools();
       return { client, tools };
@@ -554,8 +577,8 @@ export class SandboxPlugin extends OraclePlugin {
   }
 
   /**
-   * Shared tail of both paths: visibility filter, PluginTool mapping, and
-   * the synthetic `sandbox_write_blob` companion.
+   * Shared tail of both paths: visibility filter, chat-surface file delivery,
+   * PluginTool mapping, and the synthetic `sandbox_write_blob` companion.
    */
   private toPluginTools(
     upstream: SandboxMcpTool[],
@@ -567,12 +590,32 @@ export class SandboxPlugin extends OraclePlugin {
           (t) => !t.name.startsWith(ORACLE_MANAGEMENT_TOOL_PREFIX),
         );
 
-    const upstreamTools: PluginTool[] = filtered.map((tool) => ({
-      name: tool.name,
-      description: tool.description,
-      schema: tool.schema,
-      handler: async (args) => tool.invoke(args),
-    }));
+    const surface = rtCtx.session.surface;
+    const chat = surface?.kind === 'chat';
+    const upstreamTools: PluginTool[] = filtered
+      .filter((tool) => !chat || tool.name !== PRESIGNED_URL_TOOL)
+      .map((tool) =>
+        chat && URL_RESULT_TOOLS.has(tool.name)
+          ? {
+              name: tool.name,
+              description: `${tool.description} ${CHAT_URL_NOTE}`,
+              schema: tool.schema,
+              handler: async (args) =>
+                stripArtifactUrls(await tool.invoke(args)),
+            }
+          : {
+              name: tool.name,
+              description: tool.description,
+              schema: tool.schema,
+              handler: async (args) => tool.invoke(args),
+            },
+      );
+
+    const presignTool = filtered.find((t) => t.name === PRESIGNED_URL_TOOL);
+    if (chat && presignTool)
+      upstreamTools.push(
+        buildSendFileTool(presignTool, deliversAttachments(surface.surface)),
+      );
 
     // sandbox_write_blob — companion to mint_invocation. Synthetic wrapper
     // that takes a server-stored blobId + a sandbox path, looks the value up

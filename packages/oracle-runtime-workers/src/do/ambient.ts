@@ -183,7 +183,8 @@ export function createMatrixAdapter(
       ),
     postEvent: (roomId, eventType, content, opts) =>
       gateway.sendEvent(roomId, eventType, JSON.stringify(content), opts ?? {}),
-    botCredentials: () => gateway.botCredentials(),
+    botCredentials: (opts?: { rejected?: string }) =>
+      gateway.botCredentials(opts?.rejected ? { rejected: opts.rejected } : {}),
     roomInfo: (roomId) => gateway.groupChatRoomInfo(roomId),
     channelMemory: {
       recall: async (roomId, limit) =>
@@ -261,12 +262,16 @@ export function createUcanAdapter(
       service.createInvocationFromDelegation(car, url, cap, o),
     mintSelfSignedInvocation: (url, cap, o) =>
       service.mintSelfSignedInvocation(url, cap, o),
+    signJws: (input) => service.signJws(input),
+    oraclePublicKey: () => service.oraclePublicKey(),
     getServiceDelegation: (did, o) => service.getServiceDelegation(did, o),
   };
 }
 
 export interface CreateAmbientInput {
   /** Host task scheduler surface for this user, when tasks are enabled. */
+  actionProposals?: AmbientServices['actionProposals'];
+  hubActions?: AmbientServices['hubActions'];
   tasks?: import('../plugin-api/types').OracleTasksSurface;
   preferences?: import('../plugin-api/types').UserPreferencesSurface;
   /** `ctx.kv` over the user's working copy (`SqliteUserKv`). */
@@ -277,6 +282,8 @@ export interface CreateAmbientInput {
   onTurnEnd?: (dispose: () => void | Promise<void>) => void;
   /** Keep-alive for un-awaited work (see `RuntimeContext.background`). */
   background?: (work: Promise<unknown>) => void;
+  /** Wake of the user's object for `onWake` (see `RuntimeContext.requestWake`). */
+  requestWake?: (at: number) => Promise<void>;
   config: Record<string, unknown>;
   identity: OracleIdentity;
   availablePlugins: ReadonlySet<string>;
@@ -302,11 +309,16 @@ export function createAmbientServices(
 ): AmbientServices {
   return {
     ...(input.tasks ? { tasks: input.tasks } : {}),
+    ...(input.actionProposals
+      ? { actionProposals: input.actionProposals }
+      : {}),
+    ...(input.hubActions ? { hubActions: input.hubActions } : {}),
     ...(input.preferences ? { preferences: input.preferences } : {}),
     ...(input.kv ? { kv: input.kv } : {}),
     ...(input.frontend ? { frontend: input.frontend } : {}),
     ...(input.onTurnEnd ? { onTurnEnd: input.onTurnEnd } : {}),
     ...(input.background ? { background: input.background } : {}),
+    ...(input.requestWake ? { requestWake: input.requestWake } : {}),
     config: input.config,
     identity: input.identity,
     availablePlugins: input.availablePlugins,

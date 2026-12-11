@@ -170,6 +170,12 @@ describe('MigratingOwnerStore', () => {
     const store = new MigratingOwnerStore({
       primary: vfs.store,
       legacy: legacy.store,
+      // The legacy copy is readable (it is what was migrated).
+      checkLegacyKey: async () => ({
+        status: 'decryptable',
+        roomId: '!room:ixo.test',
+        eventId: 'matrix-v1',
+      }),
       log: noopLog,
     });
     // VFS has nothing yet: nothing is removed.

@@ -1,4 +1,32 @@
 import type {
+  CheckClaimDispatch,
+  CheckDispatch,
+} from '@ixo/action-interactions';
+import type {
+  InteractionCommand,
+  InteractionOutcome,
+} from '../action-interactions/store';
+import type {
+  ChannelAttachment,
+  ChannelControlInput,
+  ChannelControlOutcome,
+  ChannelEntryPoint,
+  ChannelHistoryInput,
+  ChannelHistoryOutcome,
+  ChannelFileNotice,
+  ChannelEvent,
+  ChannelReplyContext,
+  ChannelReplyReference,
+} from '../channels/contract';
+import type {
+  BeginTopicStep,
+  TopicReceiptReferences,
+} from '@ixo/ixo-transaction/topic-proposals';
+import type { ProposalCommand } from '../action-proposals/store';
+import type { ChannelMediaInput, ChannelMediaOutcome } from '../channels/media';
+import type { OpsAnalyticsDataset } from '../channels/ops-analytics';
+import type { ActionOutcomeV1 } from '@ixo/action-protocol';
+import type {
   TopicDeliverableCommand,
   TopicDeliverableResult,
 } from '../tasks/topic-deliverables';
@@ -8,6 +36,7 @@ import type {
   ChannelTurnOutcome,
 } from '../channels/contract';
 import type { TaskExecutionProfile } from '../core/execution-profile';
+import type { TurnRefusal } from '../plugin-api/turn-gate';
 import type {
   CapabilityRouterMode,
   DecisionProviderName,
@@ -15,8 +44,14 @@ import type {
 import type { TranscriptPageOptions } from './transcript';
 import type { TurnUsage } from '../core/turn-budget';
 import type { ToolSchedulerSnapshot } from '../core/tool-scheduler';
-import type { BotStatus, EncryptedFileInfo } from '@ixo/matrix-bot-workers-sdk';
+import type {
+  BotStatus,
+  EncryptedFileInfo,
+  HistoricalKeyMissingEvidence,
+} from '@ixo/matrix-bot-workers-sdk';
 import type { AttachmentInput } from '../attachments/types';
+import type { RenderCapability } from '../delivery/types';
+import type { TappedChoice } from '../channels/choices';
 import type { RealtimeStatus } from '../realtime/realtime-endpoint';
 import type { FrontendWaitingFor } from '../plugin-api/types';
 import type { TierFlushResult, TierStatus } from '../sqlite/do-vfs';
@@ -49,7 +84,14 @@ import type { DomainContextProvenance } from '../core/domain-context';
 
 /** Bindings every oracle Worker must declare (see the example `wrangler.jsonc`). */
 export interface OracleWorkerEnv {
+  ACTION_INTERACTIONS_ENABLED?: string;
   TOPIC_DELIVERABLES_ENABLED?: string;
+  ACTION_PROPOSALS_RPC_TESTNET?: string;
+  ACTION_PROPOSALS_RPC_DEVNET?: string;
+  ACTION_PROPOSALS_RPC_MAINNET?: string;
+  ACTION_PROPOSALS_ENABLED?: string;
+  ACTION_TOPIC_PROPOSALS_ENABLED?: string;
+  ACTION_PROPOSALS_PORTAL_ORIGIN?: string;
   USER_ORACLE: DurableObjectNamespace<UserOracleObject>;
   MATRIX_GATEWAY: DurableObjectNamespace<MatrixGatewayObject>;
 
@@ -72,6 +114,7 @@ export interface OracleWorkerEnv {
   AUTH_HUB?: Fetcher;
   AUTH_HUB_URL?: string;
   AUTH_HUB_CHANNEL_SERVICE_KEY?: string;
+  HUB_ACTIONS_ENABLED?: string;
 
   // --- matrix -------------------------------------------------------------
   MATRIX_BASE_URL: string;
@@ -99,7 +142,7 @@ export interface OracleWorkerEnv {
   GROUP_CHAT_ACTIVE_THREAD_TTL_MS?: string;
   GROUP_CHAT_REQUIRE_POWER_LEVEL?: string;
   GROUP_CHAT_ROOM_INFO_TTL_MS?: string;
-  /** Idle recycle of the gateway object after this many sends (default 300; 0 disables). */
+  /** Opt-in planned restart of the gateway bot after this many sends, once idle (default 0 = off). */
   MATRIX_RECYCLE_AFTER_SENDS?: string;
   /** Rooms kept fully built in memory (SDK default 64; idle rooms are released). */
   MATRIX_HOT_ROOMS?: string;
@@ -203,6 +246,21 @@ export interface OracleWorkerEnv {
    * it the per-IP check uses `RATE_LIMIT`'s limit under a feedback-only key.
    */
   FEEDBACK_RATE_LIMIT?: RateLimit;
+  /**
+   * Optional rate-limit binding for the credentials plugin's response
+   * endpoint, keyed per client IP. The Hub answers every person's checks
+   * from shared Cloudflare addresses, so it must be generous (e.g.
+   * `simple: { limit: 2000, period: 60 }`). Without it the endpoint keeps a
+   * per-isolate budget and never uses the shared `RATE_LIMIT` per IP.
+   */
+  CREDENTIALS_RATE_LIMIT?: RateLimit;
+  /**
+   * Optional Workers Analytics Engine dataset (`analytics_engine_datasets`)
+   * for operations metrics: one data point per channel request (index
+   * `oracle-runtime`; docs/operations.md#channel-request-metrics). Absent =
+   * nothing is written.
+   */
+  OPS_ANALYTICS?: OpsAnalyticsDataset;
 
   // --- anonymous response feedback (docs/configuration.md) ------------------
   // Read by the shell only (`src/feedback/config.ts`); never part of the
@@ -227,6 +285,13 @@ export interface OracleWorkerEnv {
    * `"ai": { "binding": "AI" }` in the wrangler config.
    */
   AI?: Ai;
+  /**
+   * Cloudflare Images binding. Optional: images sent natively to a model are
+   * downscaled to a 1568 px long edge as JPEG first (`attachments/resize.ts`); the
+   * sandbox keeps the original. Absent = images go as they are. Declare it
+   * with `"images": { "binding": "IMAGES" }` in the wrangler config.
+   */
+  IMAGES?: ImagesBinding;
 
   // --- llm ----------------------------------------------------------------
   OPEN_ROUTER_API_KEY: string;
@@ -243,6 +308,8 @@ export interface OracleWorkerEnv {
   LLM_STREAM_IDLE_TIMEOUT_MS?: string;
   LLM_BYO_STREAM_IDLE_TIMEOUT_MS?: string;
   LLM_STREAM_RETRIES?: string;
+  /** Most tokens one platform model call may generate, reasoning included (default 16384; 0 = the model's limit). */
+  LLM_MAX_OUTPUT_TOKENS?: string;
   /** LangGraph steps one turn may take before `GraphRecursionError` (default 600; Node hard-codes 200). */
   TURN_RECURSION_LIMIT?: string;
   /** Turn budget: tool attempts (default 120) and deadline in ms (600000). */
@@ -260,13 +327,19 @@ export interface OracleWorkerEnv {
   RUN_SEGMENT_FLUSH_MS?: string;
   RUN_SEGMENT_BYTES?: string;
   RUN_RECOVERY_ATTEMPTS?: string;
+  RUN_RECOVERY_TOTAL_ATTEMPTS?: string;
   RUN_RECOVERY_DELAYS_MS?: string;
   TURN_MULTITASK_DEFAULT?: string;
   /** Context-budget knobs (docs/plans/context-budgets.md). */
   MODEL_CONTEXT_TOKENS?: string;
   MODEL_CONTEXT_OVERRIDES?: string;
   CONTEXT_SUMMARIZE_FRACTION?: string;
+  CONTEXT_SUMMARIZE_MAX_TOKENS?: string;
   CONTEXT_PRUNE_FRACTION?: string;
+  CONTEXT_PRUNE_MAX_TOKENS?: string;
+  CONTEXT_STALE_RESULT_TURNS?: string;
+  CONTEXT_CACHE_COLD_MS?: string;
+  CONTEXT_PLUGIN_IDLE_TURNS?: string;
   CONTEXT_RESULT_CAP_FRACTION?: string;
   CONTEXT_RESULT_CAP_MAX_CHARS?: string;
   CONTEXT_REQUEST_FRACTION?: string;
@@ -298,9 +371,18 @@ export interface OracleWorkerEnv {
   /**
    * Capability router (needs a `DECISION_PROVIDER`). `off` (default) never
    * evaluates; `shadow` evaluates and logs the verdict without preloading;
-   * `on` preloads the predicted on-demand plugin's tools for the turn.
+   * `on` loads the predicted plugins on the thread before the first model
+   * call.
    */
   CAPABILITY_ROUTER?: CapabilityRouterMode;
+  /** The score a preload needs on a warm turn (default 0.8; above 1, never). */
+  CAPABILITY_ROUTER_WARM_THRESHOLD?: string;
+  /** The score a preload needs on a cold turn (default 0.7). */
+  CAPABILITY_ROUTER_COLD_THRESHOLD?: string;
+  /** Applies exclusively to authenticated channel admission; Portal/Matrix turns never route. */
+  CHANNEL_SEMANTIC_ROUTING?: 'off' | 'shadow' | 'on';
+  CHANNEL_SEMANTIC_ROUTING_BINDINGS?: string;
+  CHANNEL_SEMANTIC_ROUTING_MIN_PROBABILITY?: string;
 
   // --- langsmith tracing ---------------------------------------------------
   /** `'true'` traces every turn (explicit tracer — Workers has no env auto-attach). */
@@ -315,6 +397,26 @@ export interface OracleWorkerEnv {
    * is `'true'` (global mode already traces every turn).
    */
   LANGSMITH_TRACED_DIDS?: string;
+
+  // --- IXO Traces ----------------------------------------------------------
+  /**
+   * The traces project's write key (`ixt_w_…`). With `TRACES` or
+   * `TRACES_ENDPOINT` it turns on the turn tracer (`src/traces/`): one
+   * finished turn per request, after the reply, for the same users as
+   * LangSmith unless `TRACES_TRACED_DIDS` is set.
+   */
+  TRACES_API_KEY?: string;
+  /** IXO Traces base URL (`https://…`; `http://` only for a local host). */
+  TRACES_ENDPOINT?: string;
+  /** Service binding to the IXO Traces Worker; preferred over `TRACES_ENDPOINT`. */
+  TRACES?: Fetcher;
+  /**
+   * Which users the turn tracer traces. Unset: the users LangSmith traces
+   * (`LANGSMITH_TRACING=true` = everyone, else `LANGSMITH_TRACED_DIDS`;
+   * neither set = everyone). `*` = everyone. Otherwise a comma-separated DID
+   * list, matched exactly like `LANGSMITH_TRACED_DIDS`.
+   */
+  TRACES_TRACED_DIDS?: string;
 
   // --- byo-llm -------------------------------------------------------------
   /** `'true'` enables bring-your-own-credential LLMs (`/byo-llm/*` surface). */
@@ -371,7 +473,57 @@ export interface TurnRequest {
     /** A provider id (`/^[a-z][a-z0-9_-]{0,31}$/`), e.g. `whatsapp`. */
     provider: string;
     bindingId: string;
+    bindingRevision?: number;
     remoteMessageRef: string;
+    replyContext?: ChannelReplyContext;
+    replyTo?: ChannelReplyReference;
+    /** Host-generated direct reply: no agent or tools run for an ambiguous destination. */
+    routingClarification?: string;
+    /** Files the person sent with this message, as the gateway serves them. */
+    attachments?: ChannelAttachment[];
+    /**
+     * The gateway's delivery notice this turn carries instead of a message
+     * from the person (`message` is empty): the model reads it as a note
+     * that is not the user's, and nothing shows it as a user message.
+     */
+    notice?: ChannelFileNotice;
+    /**
+     * The event (a permission card's answer, an identity check's change) this turn carries instead of a message (`message`
+     * is empty): handed to the plugins when the run starts
+     * (`OraclePlugin.handleChannelEvent`).
+     */
+    channelEvent?: ChannelEvent;
+    /**
+     * The plugin's fixed note for the model, set by the run's first attempt
+     * and stored with the run so a restart reads the same: it stands where
+     * the person's words would be, hidden like a delivery notice.
+     */
+    eventNote?: string;
+    /**
+     * What the gateway can show beyond text on this turn (its `render`
+     * object, normalised). Stored with the run, so a resumed run renders
+     * the same way.
+     */
+    render?: RenderCapability;
+    /**
+     * When the person sent this message according to the provider (epoch
+     * ms), already checked by the channel host (`plausibleProviderSentAt`).
+     * Stored with the run, so a resumed run reads the same.
+     */
+    providerSentAt?: number;
+    /**
+     * The ad the person tapped to reach the chat, as the channel contract
+     * checked it (`ChannelEntryPoint`). Stored with the run, so a resumed
+     * run reads the same. Handed to plugin code only
+     * (`ctx.session.channel.entryPoint`): never to the model, the
+     * message's `additional_kwargs`, the oracle room or a log.
+     */
+    entryPoint?: ChannelEntryPoint;
+    /**
+     * The option the person tapped, checked against the choices offered in
+     * this session: the model reads a note naming it with the message.
+     */
+    choice?: TappedChoice;
   };
   executionProfile?: TaskExecutionProfile;
   identity: TurnIdentity;
@@ -407,6 +559,22 @@ export interface TurnRequest {
   multitask?: 'interrupt' | 'enqueue';
   /** The scheduler's run id when this turn executes a scheduled task. */
   taskRunId?: string;
+  /**
+   * Set by the pre-turn gate (`TurnGateResult.platformModels`): the turn
+   * may run on the person's own provider only. Stored with the run, so a
+   * queued or resumed attempt keeps it.
+   */
+  platformModels?: 'deny';
+  /**
+   * Portal turns: the billing delegation the request carried
+   * (`x-ucan-billing-delegation`, validated by the shell), as the JSON of a
+   * `BillingDelegation` (`do/billing-delegation.ts`). It belongs to this
+   * turn only: it is never written to the person's stored delegation, it is
+   * stored with the run (a resumed attempt keeps it) and removed from the
+   * run row when the run ends. Plugins read it as
+   * `ctx.user.billingDelegation`.
+   */
+  billingDelegation?: JsonString;
 }
 
 /** `GET /debug/context` — the context budget a model gets on this object. */
@@ -550,6 +718,7 @@ export interface RunsStatus {
     segmentFlushMs: number;
     segmentBytes: number;
     recoveryAttempts: number;
+    recoveryTotalAttempts: number;
     recoveryDelaysMs: readonly number[];
     multitaskDefault: 'interrupt' | 'enqueue';
   };
@@ -616,6 +785,28 @@ export interface TurnResult {
   toolCalls: Array<{ name: string; status: 'done' | 'error' }>;
   /** The stored reply of a turn that had already finished (a gateway asked again after a reset). */
   replayed?: boolean;
+  /**
+   * A plugin's `gateTurn` refused the turn before anything of it existed
+   * (`text` is empty, nothing was stored or run). A refusal is an outcome,
+   * not an error: it never travels as a thrown RPC exception. The gateway
+   * posts it as a notice (`src/matrix/refusal-notice.ts`); a task run is
+   * skipped with it recorded.
+   */
+  refused?: TurnRefusal;
+}
+
+/** The `TurnResult` of a turn a gate refused. */
+export function refusedTurnResult(
+  req: Pick<TurnRequest, 'sessionId' | 'requestId'>,
+  refused: TurnRefusal,
+): TurnResult {
+  return {
+    sessionId: req.sessionId,
+    requestId: req.requestId,
+    text: '',
+    toolCalls: [],
+    refused,
+  };
 }
 
 /**
@@ -684,6 +875,8 @@ export interface StorageStatus {
   uploadedGeneration?: number;
   lastChecksum?: string;
   flushFailures: number;
+  /** Set while the owner copy waits for a delegation instead of retrying (reason, since). */
+  flushWaitsForDelegation: { reason: string; since: number } | null;
   lastVacuumAt?: number;
   /** True once the user's legacy Matrix copy has been removed or found absent. */
   legacyCleared?: boolean;
@@ -721,11 +914,54 @@ export interface StorageStatus {
  * piped straight to the client.
  */
 export interface UserOracleObject extends Rpc.DurableObjectBranded {
+  readActionInteractionTask(
+    identity: TurnIdentity,
+    sessionId: string,
+    taskId: string,
+  ): Promise<InteractionOutcome<string>>;
+  checkDispatch(
+    identity: TurnIdentity,
+    input: CheckDispatch,
+  ): Promise<InteractionOutcome<string>>;
+  checkClaimDispatch(
+    identity: TurnIdentity,
+    input: CheckClaimDispatch,
+  ): Promise<InteractionOutcome<string>>;
+  actionInteraction(
+    identity: TurnIdentity,
+    command: InteractionCommand,
+  ): Promise<InteractionOutcome<string>>;
+  readActionInteraction(
+    identity: TurnIdentity,
+    sessionId: string,
+    id?: string,
+    references?: boolean,
+  ): Promise<InteractionOutcome<string>>;
+  recordHubActionOutcome(outcome: ActionOutcomeV1): Promise<void>;
+  /**
+   * Run a plugin's `handleOwnerCallback` in this owner's object (a plugin
+   * route forwards a reply only this object can check, such as a verifier's
+   * encrypted answer). 404 when no loaded plugin of that name handles one.
+   * Does not count as the owner's access.
+   */
+  ownerCallback(
+    ownerDid: string,
+    plugin: string,
+    call: { key: string; body: string },
+  ): Promise<{
+    status: 200 | 400 | 404 | 410 | 503;
+    body?: Record<string, string>;
+  }>;
   topicDeliverable(
     identity: TurnIdentity,
     operationId: string,
     command: TopicDeliverableCommand,
   ): Promise<TopicDeliverableResult>;
+  channelControl(
+    identity: TurnIdentity,
+    input: ChannelControlInput,
+    requestHash: string,
+  ): Promise<ChannelControlOutcome>;
   channelTurn(
     identity: TurnIdentity,
     input: ChannelTurnInput,
@@ -741,6 +977,20 @@ export interface UserOracleObject extends Rpc.DurableObjectBranded {
     input: ChannelTurnInput,
     requestHash: string,
   ): Promise<ChannelTurnOutcome | null>;
+  /** One page of a web binding's conversations, as JSON text (`POST /channels/history`). */
+  channelHistory(
+    identity: TurnIdentity,
+    input: ChannelHistoryInput,
+  ): Promise<ChannelHistoryOutcome>;
+  /**
+   * One file or document of a web binding's history (`POST /channels/media`,
+   * `channels/media.ts`): a file as a plaintext byte stream, a document as
+   * JSON text. One read per object at a time (`429 busy` otherwise).
+   */
+  channelMedia(
+    identity: TurnIdentity,
+    input: ChannelMediaInput,
+  ): Promise<ChannelMediaOutcome>;
   /** Run a turn and return the final text (used by the Matrix gateway). */
   runTurn(req: TurnRequest): Promise<TurnResult>;
   /**
@@ -759,6 +1009,18 @@ export interface UserOracleObject extends Rpc.DurableObjectBranded {
     opts?: { limit?: number; offset?: number },
   ): Promise<{ sessions: SessionSummary[]; total: number }>;
   deleteSession(identity: TurnIdentity, sessionId: string): Promise<boolean>;
+  actionProposal(
+    identity: TurnIdentity,
+    id: string,
+    command?:
+      | ProposalCommand
+      | { kind: 'topic-reconcile'; input: TopicReceiptReferences },
+  ): Promise<JsonString | null>;
+  beginTopicStep(
+    identity: TurnIdentity,
+    id: string,
+    input: BeginTopicStep,
+  ): Promise<JsonString | null>;
   /** `GET /artifacts/:id` — the owner's canonical copy, or null. */
   artifact(
     identity: TurnIdentity,
@@ -922,10 +1184,9 @@ export interface CreateRoomOptions {
 }
 
 /**
- * Deadline for one gateway media download, from opening it to the last byte
- * (the gateway's default applies when omitted). Only the timeout crosses the
- * RPC: an `AbortSignal` cannot, so the caller stops a transfer early by
- * cancelling the returned stream.
+ * Deadline for one gateway media event lookup (`eventMediaInfo`; the
+ * gateway's default applies when omitted). Only the timeout crosses the RPC:
+ * an `AbortSignal` cannot.
  */
 export interface MediaDownloadDeadline {
   timeoutMs?: number;
@@ -940,22 +1201,20 @@ export interface MediaDownloadDeadline {
  */
 export interface MatrixGatewayObject extends Rpc.DurableObjectBranded {
   /**
-   * A media event's content as a stream, AS STORED: in an E2EE room the
-   * ciphertext plus the `EncryptedFile` fields to pipe through the SDK's
-   * `createAttachmentDecryptor` on the caller's side (a stream that errors
-   * on the far side of an RPC only surfaces here as a disconnect, so the
-   * hash check belongs to the consumer). Null when unknown or redacted.
+   * Where the media of event `eventId` in `roomId` lives, as small JSON: the
+   * gateway fetches and decrypts the EVENT (only it holds the room keys),
+   * never the media. The caller downloads `mxc` from the homeserver itself
+   * (`openHomeserverMedia`, with the plugin device's token) and decrypts it
+   * with `file` (`createAttachmentDecryptor`), so no media byte crosses the
+   * shared gateway object. Bounded by `opts.timeoutMs` (default the media
+   * download deadline). Null when the event is unknown, redacted or carries
+   * no media.
    */
-  downloadEventMediaStream(
+  eventMediaInfo(
     roomId: string,
     eventId: string,
     opts?: MediaDownloadDeadline,
-  ): Promise<MediaStream | null>;
-  /** Authenticated media download of an `mxc://` URI, as a stream. */
-  downloadMxcMediaStream(
-    mxc: string,
-    opts?: MediaDownloadDeadline,
-  ): Promise<ReadableStream<Uint8Array>>;
+  ): Promise<EventMediaInfo | null>;
   /** Forcibly reset the gateway object like a platform host drain (debug routes only). The call itself rejects. */
   debugAbortObject(): Promise<void>;
   /** Stop the bot (operator/debug; `ensureStarted`/cron brings it back). */
@@ -982,11 +1241,16 @@ export interface MatrixGatewayObject extends Rpc.DurableObjectBranded {
   listOutbox(): Promise<OutboxRow[]>;
   /**
    * Credentials of the oracle's second, crypto-less device for plugins that
-   * run their own Matrix client (editor, flows). Logged in once with the
-   * account password, kept in the gateway's storage, re-logged in with the
-   * same device id if the homeserver ever rejects the token.
+   * run their own Matrix client (editor, flows) and for the user objects'
+   * own media transfers (channel file uploads, Matrix media downloads).
+   * Logged in once with the account password, kept in the gateway's
+   * storage; concurrent first calls share one login. A caller whose
+   * request the homeserver answered 401 passes the token it used as
+   * `rejected`: when that is still the cached token, the cache is dropped and
+   * the stored token re-validated (`whoami`), else the device is logged in
+   * again with the same device id — once, for every caller waiting.
    */
-  botCredentials(): Promise<BotCredentials>;
+  botCredentials(opts?: { rejected?: string }): Promise<BotCredentials>;
   status(): Promise<GatewayStatus>;
   /** Send a text message (encrypted when the room is). Returns the event id. */
   sendText(
@@ -1015,12 +1279,18 @@ export interface MatrixGatewayObject extends Rpc.DurableObjectBranded {
    * event id. `txnId` pins the transaction id, as for `sendText`: the
    * homeserver deduplicates by it per device, so a send retried after a lost
    * response returns the original event instead of posting a second one.
+   * `priority: 'background'` (channel text mirrors, channel file events)
+   * goes through the gateway's small background lane, so such sends never
+   * hold more than a few of the send path's places ahead of a reply
+   * (`interactive`, the default). Content carrying an attachment key
+   * (`file.key`) is refused for a room the gateway does not see as
+   * end-to-end encrypted.
    */
   sendEvent(
     roomId: string,
     type: string,
     content: JsonString,
-    opts?: { txnId?: string },
+    opts?: { txnId?: string; priority?: 'interactive' | 'background' },
   ): Promise<string>;
   /** Resolve the canonical user↔oracle room for a user DID (alias lookup, cached). */
   resolveUserRoom(
@@ -1045,12 +1315,23 @@ export interface MatrixGatewayObject extends Rpc.DurableObjectBranded {
   ): Promise<{ eventId: string }>;
   /**
    * The latest snapshot for `storageKey` as a stream, as stored (see
-   * `downloadEventMediaStream`), or null when none exists.
+   * `MediaStream`), or null when none exists.
    */
   downloadUserSnapshotStream(
     userDid: string,
     storageKey: string,
   ): Promise<SnapshotStream | null>;
+  /**
+   * Whether the room key of the user's latest snapshot for `storageKey` is
+   * PROVABLY gone from the oracle account's key backup. The gateway asks the
+   * homeserver afresh on every call and waits for nothing; every failure and
+   * every doubt is `not-confirmed`. Plain data, so the answer survives the
+   * RPC call (a thrown error would arrive as a bare `Error`).
+   */
+  checkUserSnapshotKey(
+    userDid: string,
+    storageKey: string,
+  ): Promise<LegacySnapshotKeyCheck>;
   /** Read a room state event's content, JSON-encoded (state is never E2EE). Null when absent. */
   getRoomStateEvent(
     roomId: string,
@@ -1066,6 +1347,17 @@ export interface MatrixGatewayObject extends Rpc.DurableObjectBranded {
   ): Promise<string>;
   /** Full room state as a JSON-encoded array of `{ type, state_key, content, sender, event_id }`. */
   getRoomState(roomId: string): Promise<JsonString>;
+  getTopicRoomState(roomId: string): Promise<JsonString>;
+  getTopicEvent(
+    roomId: string,
+    eventId: string,
+    opts?: { deadlineAt?: number },
+  ): Promise<JsonString | null>;
+  getTopicHistory(
+    roomId: string,
+    root: string,
+    opts?: { deadlineAt?: number; sender?: string },
+  ): Promise<JsonString>;
   /** One timeline event (decrypted when E2EE) as JSON `{ event_id, type, content, sender, origin_server_ts }`, or null. */
   getEvent(roomId: string, eventId: string): Promise<JsonString | null>;
   /**
@@ -1129,7 +1421,6 @@ export interface OutboxRow {
   enqueuedAt: number;
 }
 
-/** `MatrixBotDO.status()` plus the gateway's own turn bookkeeping. */
 /**
  * Media handed across the Durable Object boundary as a stream, as stored on
  * the homeserver: `file` is present when the event carried an encrypted
@@ -1145,6 +1436,38 @@ export interface MediaStream {
   filename?: string;
 }
 
+/**
+ * Where a media event's file lives (`MatrixGatewayObject.eventMediaInfo`):
+ * its `mxc://` URI and, for an encrypted attachment, the `EncryptedFile`
+ * fields to decrypt it with. `size` is the sender's `info.size` when set.
+ */
+export interface EventMediaInfo {
+  mxc: string;
+  file?: EncryptedFileInfo;
+  mimetype?: string;
+  filename?: string;
+  size?: number;
+}
+
+/**
+ * What the gateway found when asked whether a user's legacy snapshot can
+ * still be decrypted (`MatrixGatewayObject.checkUserSnapshotKey`). Only
+ * `key-missing-from-backup` means "no retry will ever read this copy with
+ * the keys the oracle account holds"; `not-confirmed` means nothing.
+ */
+export type LegacySnapshotKeyCheck =
+  /** The user has no room, or the room has no snapshot pointer. */
+  | { status: 'no-snapshot' }
+  /** The snapshot event is readable (plain, or the key is held). */
+  | { status: 'decryptable'; roomId: string; eventId: string }
+  | {
+      status: 'key-missing-from-backup';
+      /** The `m.ixo.media_state` content exactly as the room holds it (JSON). */
+      pointer: JsonString;
+      evidence: HistoricalKeyMissingEvidence;
+    }
+  | { status: 'not-confirmed'; reason: string; detail?: string };
+
 /** `MediaStream` of a user's snapshot, plus the media event that carries it. */
 export interface SnapshotStream extends MediaStream {
   eventId: string;
@@ -1158,6 +1481,7 @@ export interface GroupRoomInfo {
   groupLane: boolean;
 }
 
+/** `MatrixBotDO.status()` plus the gateway's own turn bookkeeping. */
 export interface GatewayStatus extends BotStatus {
   turns: { inFlight: number; waiting: number };
   /** Channel memory of group rooms: messages awaiting compaction, summary chunks, pinned facts. */

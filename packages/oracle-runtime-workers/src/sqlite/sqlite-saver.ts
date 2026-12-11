@@ -10,10 +10,11 @@
  *   checkpoints(thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
  *               type, checkpoint BLOB, metadata BLOB)
  *   writes(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel,
- *          type, value BLOB)
+ *          type, value BLOB, task_path)
  *   messages(thread_id, checkpoint_ns, checkpoint_id, message_id PK,
  *            message_type, message_content, message BLOB, created_at)
  *   schema_migrations(version PK, name, applied_at)
+ *   attachment_payload_sweeps(thread_id PK, swept_at)
  *
  * Behaviour kept from the original:
  * - `channel_values.messages` is stripped from the stored checkpoint and each
@@ -23,7 +24,23 @@
  * - `put` prunes a thread to `maxCheckpointsPerThread` newest checkpoints (and
  *   their writes) once it exceeds the cap by `PRUNE_SLACK`.
  * - `pending_sends` migration for pre-v4 checkpoints.
+ * - Pending writes keep the task path `putWrites` is given and are returned
+ *   in `writesSortKey` order, `(task_path, task_id, idx)`, sorted in JS with
+ *   `compareWritesSortKeys` as the upstream savers do. Rows written before
+ *   the column existed read with path `''` and sort first, by task id.
  * - Serialization is `JsonPlusSerializer` (the `BaseCheckpointSaver` default).
+ *
+ * Attachment bytes are never stored: every write path (message rows, the
+ * checkpoint blob's channel values, pending writes) stores a human message
+ * that carries inline base64 blocks as its placeholder copy
+ * (`inline-payloads.ts`), while the run's in-memory state keeps the blocks.
+ * Whatever reads the database back — the next turn, a durable run resumed
+ * after a reset, the transcript, the owner copy — sees the placeholder.
+ * Human message rows written before that (with their bytes) are rewritten
+ * once per thread, on the thread's first load (`sweepInlinePayloads`; the
+ * thread is then recorded in `attachment_payload_sweeps`). A write whose
+ * serialized form still holds a payload block is logged
+ * (`containsInlinePayload`): tool and AI messages are never stripped.
  *
  * Differences: everything is async (wa-sqlite API), `console` replaces the
  * `@ixo/logger` Logger, the oracle name stamped on messages comes from
@@ -39,12 +56,14 @@ import {
   type CheckpointListOptions,
   type CheckpointMetadata,
   type CheckpointTuple,
+  compareWritesSortKeys,
   copyCheckpoint,
   emptyCheckpoint,
   maxChannelVersion,
   type PendingWrite,
   type SerializerProtocol,
   TASKS,
+  writesSortKey,
 } from '@langchain/langgraph-checkpoint';
 import { compressForStorage, hexToBytes, readBlobText } from './blob-codec';
 import type { DoSqliteDatabase, SqlParam } from './database';
@@ -54,6 +73,15 @@ import {
   stringify,
   type CleanAdditionalKwargs,
 } from './serialization';
+import {
+  containsInlinePayload,
+  INLINE_PAYLOAD_NEEDLE,
+  withoutInlinePayloads,
+} from './inline-payloads';
+import {
+  hasInlinePayload,
+  offloadInlinePayloads,
+} from '../attachments/retention';
 
 export interface SqliteSaverOptions {
   /**
@@ -83,6 +111,85 @@ const DEFAULT_ORACLE_NAME = 'IXO Oracle';
 /** Position of `message_id` in the parameter rows `toMessageRow` returns. */
 const MESSAGE_ID_COLUMN = 3;
 
+/**
+ * What a message's stored row is encoded from, compared without
+ * serializing the message: the identity of each field that can be large
+ * (state updates replace a changed message with a new object or new field
+ * values; nothing edits a stored message's content in place) and the JSON
+ * of the small normalized `additional_kwargs`.
+ */
+interface MessageFingerprint {
+  id: unknown;
+  type: string;
+  content: unknown;
+  toolCalls: unknown;
+  invalidToolCalls: unknown;
+  artifact: unknown;
+  responseMetadata: unknown;
+  usageMetadata: unknown;
+  name: unknown;
+  toolCallId: unknown;
+  status: unknown;
+  kwargs: string;
+}
+
+function fingerprintOf(
+  message: BaseMessage,
+  kwargs: CleanAdditionalKwargs,
+): MessageFingerprint {
+  return {
+    id: message.id,
+    type: message.getType(),
+    content: message.content,
+    toolCalls: Reflect.get(message, 'tool_calls'),
+    invalidToolCalls: Reflect.get(message, 'invalid_tool_calls'),
+    artifact: Reflect.get(message, 'artifact'),
+    responseMetadata: message.response_metadata,
+    usageMetadata: Reflect.get(message, 'usage_metadata'),
+    name: message.name,
+    toolCallId: Reflect.get(message, 'tool_call_id'),
+    status: Reflect.get(message, 'status'),
+    kwargs: stringify(kwargs, (_key, value) => _default(value)),
+  };
+}
+
+function sameFingerprint(
+  a: MessageFingerprint,
+  b: MessageFingerprint,
+): boolean {
+  return (
+    a.id === b.id &&
+    a.type === b.type &&
+    a.content === b.content &&
+    a.toolCalls === b.toolCalls &&
+    a.invalidToolCalls === b.invalidToolCalls &&
+    a.artifact === b.artifact &&
+    a.responseMetadata === b.responseMetadata &&
+    a.usageMetadata === b.usageMetadata &&
+    a.name === b.name &&
+    a.toolCallId === b.toolCallId &&
+    a.status === b.status &&
+    a.kwargs === b.kwargs
+  );
+}
+
+/**
+ * The stored form of one message object: the fingerprint it was encoded
+ * from, its blob and, when the stored form is a placeholder copy (inline
+ * attachment bytes left out), that copy's `message_content` text.
+ */
+interface EncodedMessage {
+  fingerprint: MessageFingerprint;
+  blob: Uint8Array;
+  storedContent?: string;
+}
+
+/** A message's row parameters, and whether its stored row already holds them. */
+interface EncodedMessageRow {
+  row: SqlParam[];
+  unchanged: boolean;
+}
+
 type CheckpointRow = {
   thread_id: string;
   checkpoint_ns: string;
@@ -92,7 +199,6 @@ type CheckpointRow = {
   checkpoint: Uint8Array | string;
   metadata: Uint8Array | string;
   pending_writes: string;
-  pending_sends: string;
 };
 
 type MessageRow = {
@@ -114,6 +220,9 @@ export interface ThreadMessageRow {
 
 interface PendingWriteColumn {
   task_id: string;
+  /** `''` on rows written before migration 004 and on writes without a task. */
+  task_path: string;
+  idx: number;
   channel: string;
   type: string | null;
   /** `hex(value)` — decoded via {@link hexColumnText}. */
@@ -202,7 +311,56 @@ const migration002: Migration = {
   },
 };
 
-const MIGRATIONS: readonly Migration[] = [migration001, migration002];
+/**
+ * Migration 003: `attachment_payload_sweeps`, the threads whose human
+ * message rows no longer hold inline attachment bytes (see
+ * `sweepInlinePayloads`).
+ */
+const migration003: Migration = {
+  version: 3,
+  name: 'add_attachment_payload_sweeps',
+  up: async (db) => {
+    await db.run(`
+      CREATE TABLE IF NOT EXISTS attachment_payload_sweeps (
+        thread_id TEXT NOT NULL PRIMARY KEY,
+        swept_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+  },
+};
+
+/**
+ * Migration 004: `writes.task_path`, the serialized path of the task that
+ * made a write (`putWrites`), the first part of the order pending writes
+ * are returned in. `ADD COLUMN` with a constant default only rewrites the
+ * table's entry in `sqlite_schema`: existing rows are not touched and read
+ * the default `''`, so the migration costs the same on any file size. A
+ * file created after this release already has the column (see `doSetup`).
+ */
+const migration004: Migration = {
+  version: 4,
+  name: 'add_task_path_to_writes',
+  up: async (db) => {
+    const columns = await db.exec<{ name: string }>(
+      `SELECT name FROM pragma_table_info('writes') WHERE name = ?`,
+      ['task_path'],
+    );
+    if (columns.length === 0) {
+      await db.run(
+        `ALTER TABLE writes ADD COLUMN task_path TEXT NOT NULL DEFAULT ''`,
+      );
+    }
+  },
+};
+
+const MIGRATIONS: readonly Migration[] = [
+  migration001,
+  migration002,
+  migration003,
+  migration004,
+];
+
+/** Rows the one-time attachment sweep inflates and rewrites per transaction. */
+const SWEEP_BATCH_ROWS = 8;
 
 // `writes.value` blobs may be gzipped, so they travel as hex() — a
 // CAST(... AS TEXT) of compressed bytes would mangle them irreversibly.
@@ -217,22 +375,13 @@ const TUPLE_SELECT = `
     metadata,
     (
       SELECT json_group_array(
-        json_object('task_id', pw.task_id, 'channel', pw.channel, 'type', pw.type, 'value', hex(pw.value))
+        json_object('task_id', pw.task_id, 'task_path', pw.task_path, 'idx', pw.idx, 'channel', pw.channel, 'type', pw.type, 'value', hex(pw.value))
       )
       FROM writes AS pw
       WHERE pw.thread_id = checkpoints.thread_id
         AND pw.checkpoint_ns = checkpoints.checkpoint_ns
         AND pw.checkpoint_id = checkpoints.checkpoint_id
-    ) AS pending_writes,
-    (
-      SELECT json_group_array(json_object('type', ps.type, 'value', hex(ps.value)))
-      FROM writes AS ps
-      WHERE ps.thread_id = checkpoints.thread_id
-        AND ps.checkpoint_ns = checkpoints.checkpoint_ns
-        AND ps.checkpoint_id = checkpoints.parent_checkpoint_id
-        AND ps.channel = '${TASKS}'
-      ORDER BY ps.idx
-    ) AS pending_sends
+    ) AS pending_writes
   FROM checkpoints`;
 
 /**
@@ -255,16 +404,22 @@ export class SqliteSaver extends BaseCheckpointSaver {
   protected readonly oracleName: string;
   private setupPromise: Promise<void> | undefined;
   /**
-   * The stored blob of each message object last encoded, with the JSON it
-   * was compressed from. LangGraph hands the same message objects to every
-   * `put` of a run; one whose JSON is unchanged reuses its blob instead of
-   * running a gzip pipeline again. The JSON itself is always recomputed —
-   * it is what proves the object did not change.
+   * The stored blob of each message object last encoded or loaded, with the
+   * fingerprint of what it was encoded from. LangGraph hands the same
+   * message objects to every `put` of a run, and the checkpoint a turn
+   * starts from is loaded from these rows: a message whose fingerprint is
+   * unchanged reuses its blob and is neither serialized nor compressed
+   * again, and its row is only re-keyed to the new checkpoint
+   * (`writeMessageRows`). Re-serializing every message on every `put` held
+   * a second copy of the whole thread (the cached JSON) and allocated a
+   * third one per step — on a long thread, the peak that reset a 128 MB
+   * isolate at the end of a tool turn.
    */
-  private readonly encoded = new WeakMap<
-    BaseMessage,
-    { json: string; blob: Uint8Array }
-  >();
+  private readonly encoded = new WeakMap<BaseMessage, EncodedMessage>();
+  /** Threads known to hold no inline attachment bytes in their rows. */
+  private readonly sweptThreads = new Set<string>();
+  /** The sweep in progress per thread: concurrent loads share it. */
+  private readonly sweeps = new Map<string, Promise<void>>();
 
   constructor(
     db: DoSqliteDatabase,
@@ -320,6 +475,7 @@ export class SqliteSaver extends BaseCheckpointSaver {
         channel TEXT NOT NULL,
         type TEXT,
         value BLOB,
+        task_path TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
       )`);
     await db.run(`
@@ -397,9 +553,27 @@ export class SqliteSaver extends BaseCheckpointSaver {
    */
   async listThreadMessages(threadId: string): Promise<BaseMessage[]> {
     await this.setup();
+    await this.ensureSwept(threadId);
     const rows = await this.db.exec<MessageRow>(
       'SELECT message FROM messages WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC',
       [threadId],
+    );
+    return Promise.all(rows.map((row) => this.loadMessage(row.message)));
+  }
+
+  /**
+   * The thread's newest human and AI rows with stored content, newest first.
+   * `limit` bounds the rows decoded, so the read stays O(limit) in a long
+   * thread, unlike `listThreadMessages`.
+   */
+  async listRecentThreadMessages(
+    threadId: string,
+    limit: number,
+  ): Promise<BaseMessage[]> {
+    await this.setup();
+    const rows = await this.db.exec<MessageRow>(
+      `SELECT message FROM messages WHERE thread_id = ? AND message_type IN ('human', 'ai') AND message_content <> '' ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      [threadId, limit],
     );
     return Promise.all(rows.map((row) => this.loadMessage(row.message)));
   }
@@ -438,9 +612,15 @@ export class SqliteSaver extends BaseCheckpointSaver {
       /** Include the anchor row itself. */
       inclusive?: boolean;
       limit: number;
+      /**
+       * Only rows of these message types (`human`, `ai`, `tool`, …): rows of
+       * other types are skipped by SQLite and never decoded.
+       */
+      messageTypes?: readonly string[];
     },
   ): Promise<ThreadMessageRow[]> {
     await this.setup();
+    await this.ensureSwept(threadId);
     const older = opts.direction === 'older';
     const cmp = older ? '<' : '>';
     const rowCmp = opts.inclusive ? `${cmp}=` : cmp;
@@ -448,18 +628,22 @@ export class SqliteSaver extends BaseCheckpointSaver {
     const anchored = opts.anchor
       ? ` AND (created_at ${cmp} ? OR (created_at = ? AND rowid ${rowCmp} ?))`
       : '';
+    const types = opts.messageTypes?.length
+      ? ` AND message_type IN (${opts.messageTypes.map(() => '?').join(', ')})`
+      : '';
     const rows = await this.db.exec<{
       message: Uint8Array | string;
       message_id: string;
       created_at: string;
       rowid: number;
     }>(
-      `SELECT message, message_id, created_at, rowid FROM messages WHERE thread_id = ?${anchored} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
+      `SELECT message, message_id, created_at, rowid FROM messages WHERE thread_id = ?${anchored}${types} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
       [
         threadId,
         ...(opts.anchor
           ? [opts.anchor.createdAt, opts.anchor.createdAt, opts.anchor.rowid]
           : []),
+        ...(opts.messageTypes ?? []),
         opts.limit,
       ],
     );
@@ -475,8 +659,8 @@ export class SqliteSaver extends BaseCheckpointSaver {
   /**
    * The thread's messages whose stored plain content (`message_content`)
    * contains `contentContains`, oldest first — a SQL `LIKE` pre-filter, so
-   * only the matching rows' blobs are inflated. Attachment payload retention
-   * uses it to find rows that still hold inline bytes / a placeholder.
+   * only the matching rows' blobs are inflated. `view_attachment` uses it to
+   * find the messages that quote an attachment reference.
    */
   async listThreadMessagesMatching(
     threadId: string,
@@ -516,25 +700,103 @@ export class SqliteSaver extends BaseCheckpointSaver {
   }
 
   /**
-   * Rewrite one persisted message in place — same row, checkpoint linkage
-   * and `created_at` (transcript order) untouched. Returns false when the
-   * thread has no row for the message's id. Attachment payload retention
-   * uses it to swap inline bytes for a placeholder after a turn.
+   * Run the thread's one-time attachment sweep unless it ran already (in
+   * this object, or recorded in `attachment_payload_sweeps`). A failed
+   * sweep is logged and left for the next load; the read goes on.
    */
-  async replaceThreadMessage(
-    threadId: string,
-    message: BaseMessage,
-  ): Promise<boolean> {
-    await this.setup();
-    // Only the type/content/blob columns of the row are taken from the
-    // encoder; the checkpoint columns it also produces stay as stored.
-    const [, , , messageId, messageType, messageContent, blob] =
-      await this.toMessageRow(message, threadId, '', '');
-    const result = await this.db.run(
-      'UPDATE messages SET message_type = ?, message_content = ?, message = ? WHERE thread_id = ? AND message_id = ?',
-      [messageType!, messageContent!, blob!, threadId, messageId!],
+  private ensureSwept(threadId: string): Promise<void> {
+    if (this.sweptThreads.has(threadId)) return Promise.resolve();
+    const running = this.sweeps.get(threadId);
+    if (running) return running;
+    const sweep = this.sweepInlinePayloads(threadId)
+      .then(
+        () => {
+          this.sweptThreads.add(threadId);
+        },
+        (error: unknown) => {
+          console.warn(
+            `[sqlite-saver] thread ${threadId}: attachment sweep failed, retried on the next load`,
+            error,
+          );
+        },
+      )
+      .finally(() => {
+        this.sweeps.delete(threadId);
+      });
+    this.sweeps.set(threadId, sweep);
+    return sweep;
+  }
+
+  /**
+   * Rewrite the thread's human message rows that still hold inline
+   * attachment bytes (written before the saver left them out) as their
+   * placeholder copy, then record the thread as swept. Rows summarised out
+   * of graph state are never written again, so without this their bytes
+   * would stay in the transcript and the owner copy for good. The matching
+   * rows are found by their `message_content` (no blob inflated for the
+   * rest) and rewritten `SWEEP_BATCH_ROWS` at a time, each row in place
+   * (same rowid, checkpoint linkage, `created_at` and kwargs). Tool and AI
+   * messages are left as they are (see `inline-payloads.ts`).
+   */
+  private async sweepInlinePayloads(threadId: string): Promise<void> {
+    const swept = await this.db.get<{ found: number }>(
+      'SELECT 1 AS found FROM attachment_payload_sweeps WHERE thread_id = ?',
+      [threadId],
     );
-    return result.changes > 0;
+    if (swept !== undefined) return;
+    const needle = likeContains(INLINE_PAYLOAD_NEEDLE);
+    const matching = await this.db.exec<{ rowid: number }>(
+      `SELECT rowid FROM messages WHERE thread_id = ? AND message_type = 'human' AND message_content LIKE ? ESCAPE '\\' ORDER BY rowid`,
+      [threadId, needle],
+    );
+    let rewritten = 0;
+    for (let i = 0; i < matching.length; i += SWEEP_BATCH_ROWS) {
+      const batch = matching.slice(i, i + SWEEP_BATCH_ROWS).map((r) => r.rowid);
+      const rows = await this.db.exec<{
+        rowid: number;
+        message_id: string;
+        message: Uint8Array | string;
+      }>(
+        'SELECT rowid, message_id, message FROM messages WHERE rowid IN (SELECT value FROM json_each(?))',
+        [JSON.stringify(batch)],
+      );
+      const updates: SqlParam[][] = [];
+      for (const row of rows) {
+        const placeholder = offloadInlinePayloads(
+          await this.loadMessage(row.message),
+        );
+        if (!placeholder) continue;
+        updates.push([
+          contentColumn(placeholder.content),
+          await compressForStorage(
+            stringify(placeholder, (_key, value) => _default(value)),
+          ),
+          row.rowid,
+          row.message_id,
+          needle,
+        ]);
+      }
+      if (updates.length === 0) continue;
+      await this.db.transaction(async () => {
+        for (const update of updates) {
+          // Only a row that is still the one read: same message, bytes
+          // still in it (a `put` in between stored its placeholder).
+          const result = await this.db.run(
+            `UPDATE messages SET message_content = ?, message = ? WHERE rowid = ? AND message_id = ? AND message_content LIKE ? ESCAPE '\\'`,
+            update,
+          );
+          rewritten += result.changes;
+        }
+      });
+    }
+    await this.db.run(
+      'INSERT OR IGNORE INTO attachment_payload_sweeps (thread_id) VALUES (?)',
+      [threadId],
+    );
+    if (matching.length > 0)
+      console.info(
+        `[sqlite-saver] thread ${threadId}: ${rewritten} of ${matching.length} stored human message(s) with inline attachment bytes rewritten as their placeholder`,
+      );
   }
 
   private async loadMessage(raw: Uint8Array | string): Promise<BaseMessage> {
@@ -570,6 +832,7 @@ export class SqliteSaver extends BaseCheckpointSaver {
     const checkpointId: unknown = configurable.checkpoint_id;
     if (typeof threadId !== 'string' || typeof checkpointNs !== 'string')
       return undefined;
+    await this.ensureSwept(threadId);
 
     const row =
       typeof checkpointId === 'string' && checkpointId.length > 0
@@ -645,10 +908,21 @@ export class SqliteSaver extends BaseCheckpointSaver {
     };
   }
 
+  /**
+   * A checkpoint's pending writes in `writesSortKey` order, the order live
+   * execution applies a superstep's writes in. Sorted here, not in SQL, so
+   * the order never depends on a collation or a query plan.
+   */
   private async loadPendingWrites(
     json: string,
   ): Promise<Array<[string, string, unknown]>> {
-    const columns = JSON.parse(json) as PendingWriteColumn[];
+    const columns = (JSON.parse(json) as PendingWriteColumn[])
+      .map((column) => ({
+        key: writesSortKey(column.task_path, column.task_id, column.idx),
+        column,
+      }))
+      .sort((a, b) => compareWritesSortKeys(a.key, b.key))
+      .map(({ column }) => column);
     return Promise.all(
       columns.map(
         async (write): Promise<[string, string, unknown]> => [
@@ -674,7 +948,13 @@ export class SqliteSaver extends BaseCheckpointSaver {
       'SELECT message FROM messages WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ? ORDER BY rowid',
       [threadId, checkpointNs, checkpointId],
     );
-    return Promise.all(rows.map((row) => this.loadMessage(row.message)));
+    return Promise.all(
+      rows.map(async (row) => {
+        const message = await this.loadMessage(row.message);
+        this.rememberLoaded(message, row.message);
+        return message;
+      }),
+    );
   }
 
   async *list(
@@ -780,7 +1060,7 @@ export class SqliteSaver extends BaseCheckpointSaver {
     if (typeof checkpointNs !== 'string')
       throw new Error('"checkpoint_ns" must be a string.');
 
-    const { checkpoint, messages } = removeMessagesFromCheckpoint(checkpointIn);
+    const { checkpoint, messages } = toStoredCheckpoint(checkpointIn);
     const [[type1, serializedCheckpoint], [type2, serializedMetadata]] =
       await Promise.all([
         this.serde.dumpsTyped(checkpoint),
@@ -790,32 +1070,41 @@ export class SqliteSaver extends BaseCheckpointSaver {
       throw new Error(
         'Failed to serialized checkpoint and metadata to the same type.',
       );
+    if (containsInlinePayload(serializedCheckpoint))
+      warnStoredPayload(`the checkpoint of thread ${threadId}`);
 
     const messageRows = await Promise.all(
       messages?.map((message) =>
-        this.toMessageRow(message, threadId, checkpointNs, checkpoint.id),
+        this.encodeMessageRow(message, threadId, checkpointNs, checkpoint.id),
       ) ?? [],
     );
     // Metadata stays uncompressed: `list()` filters it SQL-side via
     // `json(CAST(metadata AS TEXT))`. It is small (source/step/parents).
     const storedCheckpoint = await compressForStorage(serializedCheckpoint);
 
-    await this.db.transaction(async () => {
-      await this.db.run(
-        `INSERT OR REPLACE INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          threadId,
-          checkpointNs,
-          checkpoint.id,
-          typeof parentCheckpointId === 'string' ? parentCheckpointId : null,
-          type1,
-          storedCheckpoint,
-          serializedMetadata,
-        ],
-      );
-      await this.writeMessageRows(messageRows);
-    });
+    try {
+      await this.db.transaction(async () => {
+        await this.db.run(
+          `INSERT OR REPLACE INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            threadId,
+            checkpointNs,
+            checkpoint.id,
+            typeof parentCheckpointId === 'string' ? parentCheckpointId : null,
+            type1,
+            storedCheckpoint,
+            serializedMetadata,
+          ],
+        );
+        await this.writeMessageRows(messageRows);
+      });
+    } catch (err) {
+      // Nothing of this write landed: a blob remembered for it must not let
+      // a later `put` treat its message as already stored.
+      for (const message of messages ?? []) this.encoded.delete(message);
+      throw err;
+    }
 
     await this.pruneThread(threadId, checkpointNs);
 
@@ -837,11 +1126,13 @@ export class SqliteSaver extends BaseCheckpointSaver {
    * is new or would break the order (a summary placed before the history
    * it kept) on, every row is written with `INSERT OR REPLACE`, which
    * gives it a new rowid after all others, exactly as every row used to be.
-   * Inside the caller's transaction.
+   * A kept row whose message is unchanged since it was stored is only
+   * re-keyed to this checkpoint, all of them in one statement: its content
+   * and blob are not bound again. Inside the caller's transaction.
    */
-  private async writeMessageRows(rows: SqlParam[][]): Promise<void> {
-    if (rows.length === 0) return;
-    const ids = rows.map((row) => row[MESSAGE_ID_COLUMN]);
+  private async writeMessageRows(encoded: EncodedMessageRow[]): Promise<void> {
+    if (encoded.length === 0) return;
+    const ids = encoded.map(({ row }) => row[MESSAGE_ID_COLUMN]);
     const existing = new Map<string, number>();
     for (const row of await this.db.exec<{
       message_id: string;
@@ -853,10 +1144,18 @@ export class SqliteSaver extends BaseCheckpointSaver {
       existing.set(row.message_id, row.rowid);
     let lastRowid = -1;
     let appending = false;
-    for (const row of rows) {
+    const rekey: string[] = [];
+    let rekeyTo: SqlParam[] | undefined;
+    for (const { row, unchanged } of encoded) {
       const id = row[MESSAGE_ID_COLUMN];
       const rowid = typeof id === 'string' ? existing.get(id) : undefined;
       if (!appending && rowid !== undefined && rowid > lastRowid) {
+        lastRowid = rowid;
+        if (unchanged && typeof id === 'string') {
+          rekey.push(id);
+          rekeyTo = row;
+          continue;
+        }
         await this.db.run(
           `INSERT INTO messages (thread_id, checkpoint_ns, checkpoint_id, message_id, message_type, message_content, message, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -870,7 +1169,6 @@ export class SqliteSaver extends BaseCheckpointSaver {
              created_at = excluded.created_at`,
           row,
         );
-        lastRowid = rowid;
         continue;
       }
       appending = true;
@@ -878,6 +1176,15 @@ export class SqliteSaver extends BaseCheckpointSaver {
         `INSERT OR REPLACE INTO messages (thread_id, checkpoint_ns, checkpoint_id, message_id, message_type, message_content, message, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         row,
+      );
+    }
+    if (rekeyTo !== undefined && rekey.length > 0) {
+      // Every row of one put shares the checkpoint columns.
+      const [threadId, checkpointNs, checkpointId] = rekeyTo;
+      await this.db.run(
+        `UPDATE messages SET thread_id = ?, checkpoint_ns = ?, checkpoint_id = ?
+         WHERE message_id IN (SELECT value FROM json_each(?))`,
+        [threadId, checkpointNs, checkpointId, JSON.stringify(rekey)],
       );
     }
   }
@@ -889,6 +1196,25 @@ export class SqliteSaver extends BaseCheckpointSaver {
     checkpointNs: string,
     checkpointId: string,
   ): Promise<SqlParam[]> {
+    return (
+      await this.encodeMessageRow(message, threadId, checkpointNs, checkpointId)
+    ).row;
+  }
+
+  /**
+   * Normalize a message's `additional_kwargs` (assigned back onto it, the
+   * shape every stored row has) and return them.
+   *
+   * The write-back reaches the live message the rest of the turn reads, so
+   * every kwarg the runtime sets and reads later in the turn or in a later
+   * turn must be on the `cleanAdditionalKwargs` allowlist; anything else is
+   * gone from the live message after the first checkpoint, not only from
+   * storage. The write-back itself stays: it keeps a stamped `timestamp`
+   * stable across puts and takes the provider's response kwargs
+   * (`__raw_response`, raw `tool_calls`, a Responses `reasoning` item) off
+   * the AI message before the next model call of the turn would resend them.
+   */
+  private normalizeKwargs(message: BaseMessage): CleanAdditionalKwargs {
     const original = message.additional_kwargs;
     const msgFromMatrixRoom = original.msgFromMatrixRoom === true;
     const cleaned = cleanAdditionalKwargs(
@@ -911,15 +1237,60 @@ export class SqliteSaver extends BaseCheckpointSaver {
       delete merged.reasoningDetails;
     }
     message.additional_kwargs = merged;
+    return merged;
+  }
 
-    const json = stringify(message, (_key, value) => _default(value));
-    const cached = this.encoded.get(message);
-    let serialized: Uint8Array;
-    if (cached !== undefined && cached.json === json) {
-      serialized = cached.blob;
+  /**
+   * Remember the blob a message was just loaded from, so a `put` that finds
+   * it unchanged neither serializes nor compresses it again.
+   */
+  private rememberLoaded(message: BaseMessage, raw: Uint8Array | string): void {
+    if (!(raw instanceof Uint8Array)) return;
+    // A row written before attachment bytes were left out of storage still
+    // holds them: not remembered, so the next `put` stores its placeholder.
+    if (hasInlinePayload(message)) return;
+    this.encoded.set(message, {
+      fingerprint: fingerprintOf(message, this.normalizeKwargs(message)),
+      blob: raw,
+    });
+  }
+
+  /**
+   * A message's row parameters. A message whose fingerprint matches the
+   * blob last encoded or loaded for it reuses that blob without
+   * serializing it (`unchanged`); any other is serialized and compressed.
+   * A human message with inline attachment bytes is stored as its
+   * placeholder copy (`offloadInlinePayloads`): the copy is serialized once
+   * and dropped, and only its blob and content text are remembered.
+   */
+  private async encodeMessageRow(
+    message: BaseMessage,
+    threadId: string,
+    checkpointNs: string,
+    checkpointId: string,
+  ): Promise<EncodedMessageRow> {
+    const merged = this.normalizeKwargs(message);
+    const fingerprint = fingerprintOf(message, merged);
+    let encoded = this.encoded.get(message);
+    let unchanged = false;
+    if (
+      encoded !== undefined &&
+      sameFingerprint(encoded.fingerprint, fingerprint)
+    ) {
+      unchanged = true;
     } else {
-      serialized = await compressForStorage(json);
-      this.encoded.set(message, { json, blob: serialized });
+      const placeholder = offloadInlinePayloads(message);
+      const stored = placeholder ?? message;
+      encoded = {
+        fingerprint,
+        blob: await compressForStorage(
+          stringify(stored, (_key, value) => _default(value)),
+        ),
+        ...(placeholder
+          ? { storedContent: contentColumn(placeholder.content) }
+          : {}),
+      };
+      this.encoded.set(message, encoded);
     }
     const messageId =
       message.id ??
@@ -927,18 +1298,19 @@ export class SqliteSaver extends BaseCheckpointSaver {
         ? message.lc_kwargs.id
         : undefined);
     if (messageId === undefined) throw new Error('message is missing an id');
-    return [
-      threadId,
-      checkpointNs,
-      checkpointId,
-      messageId,
-      message.getType(),
-      typeof message.content === 'string'
-        ? message.content
-        : JSON.stringify(message.content),
-      serialized,
-      merged.timestamp,
-    ];
+    return {
+      row: [
+        threadId,
+        checkpointNs,
+        checkpointId,
+        messageId,
+        message.getType(),
+        encoded.storedContent ?? contentColumn(message.content),
+        encoded.blob,
+        merged.timestamp,
+      ],
+      unchanged,
+    };
   }
 
   /**
@@ -973,10 +1345,16 @@ export class SqliteSaver extends BaseCheckpointSaver {
     await this.db.run('PRAGMA incremental_vacuum');
   }
 
+  /**
+   * Store a task's writes on a checkpoint, with the serialized path of the
+   * task (`taskPath`, `''` when the graph gives none: input and `Command`
+   * writes) that orders them on read (`loadPendingWrites`).
+   */
   async putWrites(
     config: RunnableConfig,
     writes: PendingWrite[],
     taskId: string,
+    taskPath?: string,
   ): Promise<void> {
     await this.setup();
     if (!config.configurable) throw new Error('Empty configuration supplied.');
@@ -1020,9 +1398,13 @@ export class SqliteSaver extends BaseCheckpointSaver {
     const checkpointNs: unknown = configurable.checkpoint_ns;
     const ns = typeof checkpointNs === 'string' ? checkpointNs : '';
 
+    const holding: string[] = [];
     const rows = await Promise.all(
       writes.map(async (write, idx): Promise<SqlParam[]> => {
-        const [type, serialized] = await this.serde.dumpsTyped(write[1]);
+        const [type, serialized] = await this.serde.dumpsTyped(
+          withoutInlinePayloads(write[1]),
+        );
+        if (containsInlinePayload(serialized)) holding.push(write[0]);
         return [
           resolvedThreadId,
           ns,
@@ -1032,14 +1414,19 @@ export class SqliteSaver extends BaseCheckpointSaver {
           write[0],
           type,
           await compressForStorage(serialized),
+          taskPath ?? '',
         ];
       }),
     );
+    if (holding.length > 0)
+      warnStoredPayload(
+        `a pending write of thread ${resolvedThreadId} (task ${taskId}, channel ${holding.join(', ')})`,
+      );
     await this.db.transaction(async () => {
       for (const row of rows) {
         await this.db.run(
-          `INSERT OR REPLACE INTO writes (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT OR REPLACE INTO writes (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value, task_path)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           row,
         );
       }
@@ -1048,7 +1435,12 @@ export class SqliteSaver extends BaseCheckpointSaver {
 
   async deleteThread(threadId: string): Promise<void> {
     await this.setup();
+    this.sweptThreads.delete(threadId);
     await this.db.transaction(async () => {
+      await this.db.run(
+        'DELETE FROM attachment_payload_sweeps WHERE thread_id = ?',
+        [threadId],
+      );
       await this.db.run('DELETE FROM checkpoints WHERE thread_id = ?', [
         threadId,
       ]);
@@ -1103,18 +1495,53 @@ function asReasoningDetails(
   );
 }
 
+/**
+ * One line for a write that stores inline base64 after stripping
+ * (`containsInlinePayload`): a tool or AI message carrying base64, or a
+ * human message in a shape `withoutInlinePayloads` does not reach.
+ */
+function warnStoredPayload(what: string): void {
+  console.warn(
+    `[sqlite-saver] ${what} still holds inline base64 after attachment stripping: a tool/AI message with base64 content, or a message shape inline-payloads.ts does not reach; those bytes are stored`,
+  );
+}
+
+/** The `messages.message_content` text of a message's content. */
+function contentColumn(content: BaseMessage['content']): string {
+  return typeof content === 'string' ? content : JSON.stringify(content);
+}
+
 function isCheckpointWithMessages(
   checkpoint: Checkpoint,
 ): checkpoint is CheckpointWithMessages {
   return 'messages' in checkpoint.channel_values;
 }
 
-function removeMessagesFromCheckpoint(checkpoint: Checkpoint): {
+/**
+ * The checkpoint as its blob stores it: `channel_values.messages` taken out
+ * (they become message rows, returned) and inline attachment bytes left out
+ * of every other channel value. The input is never modified; it is returned
+ * as is when there is nothing to take out.
+ */
+function toStoredCheckpoint(checkpoint: Checkpoint): {
   checkpoint: Checkpoint;
   messages?: BaseMessage[];
 } {
-  if (!isCheckpointWithMessages(checkpoint)) return { checkpoint };
+  const messages = isCheckpointWithMessages(checkpoint)
+    ? checkpoint.channel_values.messages
+    : undefined;
+  let channelValues: ChannelValues | undefined;
+  for (const [channel, value] of Object.entries(checkpoint.channel_values)) {
+    if (channel === 'messages') continue;
+    const stored = withoutInlinePayloads(value);
+    if (stored === value) continue;
+    channelValues ??= { ...checkpoint.channel_values };
+    channelValues[channel] = stored;
+  }
+  if (messages === undefined && channelValues === undefined)
+    return { checkpoint };
   const copy = copyCheckpoint(checkpoint);
+  if (channelValues !== undefined) copy.channel_values = channelValues;
   delete copy.channel_values.messages;
-  return { checkpoint: copy, messages: checkpoint.channel_values.messages };
+  return { checkpoint: copy, ...(messages ? { messages } : {}) };
 }

@@ -210,30 +210,37 @@ createUCANValidator(options: CreateValidatorOptions): Promise<UCANValidator>
 
 Create a framework-agnostic validator.
 
-| Option              | Type                 | Description                                                               |
-| ------------------- | -------------------- | ------------------------------------------------------------------------- |
-| `serverDid`         | `string`             | Server's DID (any method supported)                                       |
-| `rootIssuers`       | `string[]`           | DIDs that can self-issue capabilities (`'*'`: accept any verified root)   |
-| `didResolver`       | `DIDKeyResolver`     | Resolver for non-`did:key` DIDs                                           |
-| `invocationStore`   | `InvocationStore`    | Custom store for replay protection                                        |
-| `revocationChecker` | `RevocationChecker`  | Check the verified proof chain against a revocation registry (see below)  |
-| `revocationFailure` | `'open' \| 'closed'` | What to do if the checker itself fails. Default `'closed'`                |
-| `requireExpiration` | `boolean`            | Reject tokens with unbounded expiry. Default `false`; recommended in prod |
+| Option                   | Type                                 | Description                                                                                                                                                                                                                         |
+| ------------------------ | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serverDid`              | `string`                             | Server's DID (any method supported)                                                                                                                                                                                                 |
+| `rootIssuers`            | `string[]`                           | DIDs that can self-issue capabilities (`'*'`: accept any verified root)                                                                                                                                                             |
+| `didResolver`            | `DIDKeyResolver`                     | Resolver for non-`did:key` DIDs                                                                                                                                                                                                     |
+| `invocationStore`        | `InvocationStore`                    | Custom store for replay protection                                                                                                                                                                                                  |
+| `revocationChecker`      | `RevocationChecker`                  | Check the verified proof chain against a revocation registry (see below)                                                                                                                                                            |
+| `revocationFailure`      | `'open' \| 'closed'`                 | What to do if the checker itself fails. Default `'closed'`                                                                                                                                                                          |
+| `requireExpiration`      | `boolean`                            | Reject tokens with unbounded expiry. Default `false`; recommended in prod                                                                                                                                                           |
+| `proofChainLimits`       | `Partial<ProofChainLimits> \| false` | Bounds on a token's raw proof tree, checked before any verification. Default `DEFAULT_PROOF_CHAIN_LIMITS` (10 deep, 64 nodes, 16 proofs and 32 capabilities per link, 16 issuers, 256 units of verification work); `false` disables |
+| `maxErrorMessageChars`   | `number`                             | Longest `error.message` returned (a longer one is cut and ends with `…`). Default 1,024                                                                                                                                             |
+| `maxCapabilities`        | `number`                             | Most capabilities an invocation may carry. Default unlimited; set 1 when you mint one per invocation                                                                                                                                |
+| `allowUniversalResource` | `boolean`                            | Accept a capability on `ucan:*` anywhere in a token. Default `true`; set `false` when your definitions reason about resources                                                                                                       |
 
 #### Methods
 
-| Method                                                | Description                                                   |
-| ----------------------------------------------------- | ------------------------------------------------------------- |
-| `validate(invocationBase64, capabilityDef, resource)` | Validate an invocation against a capability definition        |
-| `validateDelegation(delegationBase64)`                | Validate a standalone delegation (signature, audience, chain) |
+| Method                                                          | Description                                                                                             |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `validate(invocationBase64, capabilityDef, resource, options?)` | Validate an invocation against a capability definition; `options.expect` pins the authorised capability |
+| `validateDelegation(delegationBase64)`                          | Validate a standalone delegation (signature, audience, chain)                                           |
 
 **`validate()`** validates a full invocation — checks signature, capability matching, caveats, replay protection, and resource authorization.
 
 - The reported `capability` (`can`, `with`, `nb`) and the resource check come from the capability ucanto actually authorised. An invocation may carry several capabilities; an unproven one is never reported, wherever it sits in the list. `nb` is the value read through the capability definition's `nb` schema (the value its `derives` checked): caveat fields the schema does not declare are not returned, and it is `undefined` when no caveat is set.
-- Besides `rootIssuers`, an issuer may self-issue on a resource whose URI names its DID exactly or as a whole segment — the DID starts the URI or follows `:` or `/`, and ends it or is followed by `/` (`ixo:tenant/did:key:z6Mk…` or `ixo:tenant/did:key:z6Mk…/files`). A DID that is only a prefix of the named one does not match.
-- The invocation's CID is reserved in the replay store before verification starts, released again if validation fails, and kept until the invocation's own expiry (plus one minute) when it succeeds; a token without expiry keeps the store's default TTL.
+- Pass `{ expect: { can, with } }` as the fourth argument when you read the capability from the invocation yourself and route by it: the authorised `can`/`with` must then equal it exactly (no `/*` tolerance; `with` in the URL-canonical form ucanto reports), else `UNAUTHORIZED`. `nb` is not pinned — act on `result.capability`. Set `maxCapabilities: 1` on the validator when every client mints one capability per invocation.
+- Besides `rootIssuers`, an issuer may self-issue on a resource whose **authority** is its DID: the whole resource, the part after the scheme (`ixo:did:key:z6Mk…`, `ixo:tenant:did:key:z6Mk…`, optionally followed by `/path`), or the first path segment under a named authority that is not itself a DID (`ixo:tenant/did:key:z6Mk…/files`). A DID deeper in the path does not count (`ixo:filesystem/alice/did:key:z6Mk…` is Alice's resource that mentions the DID), nor one below or suffixed to a DID authority (`ixo:did:web:alice.com:did:key:zBob` is Alice's), nor a DID that is only a prefix of the named one, nor a DID inside a query or fragment.
+- Before any signature is verified or DID resolved, the token's raw proof tree must fit `proofChainLimits` (else `INVALID_FORMAT`) and, with `allowUniversalResource: false`, must not carry a capability on `ucan:*` (else `UNAUTHORIZED`). Within one call every DID is resolved once, however many links it issues.
+- Every UCAN in the archive (the invocation and every embedded proof) must sit under its **canonical CID**: the CID derived from its signed form alone (dag-cbor, sha2-256, CIDv1), else `INVALID_FORMAT`. A CAR archive's CIDs are written by its sender and covered by no signature, and the signature is checked over the payload re-formatted from the decoded fields, so without this rule one signed token could be re-sent under other CIDs (another hash, its JWT form, a re-spelled JWT, a CBOR block with an empty `nnc`) and pass the replay store as new, or carry a revoked proof past the revocation checker. UCANs in the JWT representation are therefore refused; tokens minted with `@ixo/ucan` or ucanto are unaffected.
+- The invocation's (canonical) CID is reserved in the replay store before verification starts, released again if validation fails, and kept until the invocation's own expiry (plus one minute) when it succeeds; a token without expiry keeps the store's default TTL. An invocation without a CID is refused.
 
-**`validateDelegation()`** validates a standalone delegation token — verifies the cryptographic signature of every delegation in the proof chain, checks audience matches `serverDid`, validates the validity window over every proof (the earliest expiry and the latest not-before; a not-before in the future fails with `UNAUTHORIZED`), and ensures chain consistency (each proof's audience matches the child delegation's issuer). Supports `did:key` issuers natively and non-`did:key` issuers (e.g. `did:ixo`) via the configured `didResolver`.
+**`validateDelegation()`** validates a standalone delegation token — verifies the cryptographic signature of every delegation in the proof chain, checks audience matches `serverDid`, validates the validity window over every proof (the earliest expiry and the latest not-before; a not-before in the future fails with `UNAUTHORIZED`), requires every UCAN in the archive to carry its canonical CID (as `validate()` does, else `INVALID_FORMAT`), and ensures chain consistency (each proof's audience matches the child delegation's issuer). Supports `did:key` issuers natively and non-`did:key` issuers (e.g. `did:ixo`) via the configured `didResolver`.
 
 #### `ValidateResult`
 
@@ -250,7 +257,9 @@ Both methods return a `ValidateResult`:
 | `facts`          | `Record<string, unknown>[] \| undefined` | Facts attached to the invocation/delegation. Undefined if none.                                       |
 | `error`          | `object`                                 | Error with `code` and `message` (on failure)                                                          |
 
-Error codes: `INVALID_FORMAT`, `INVALID_SIGNATURE`, `UNAUTHORIZED`, `REPLAY`, `EXPIRED`, `CAVEAT_VIOLATION`, `REVOKED`, `REVOCATION_CHECK_FAILED`.
+Error codes: `INVALID_FORMAT`, `INVALID_SIGNATURE`, `UNAUTHORIZED`, `REPLAY`, `EXPIRED`, `CAVEAT_VIOLATION`, `REVOKED`, `REVOCATION_CHECK_FAILED`, `DID_RESOLUTION_UNAVAILABLE`. `error.message` is at most `maxErrorMessageChars` long.
+
+`DID_RESOLUTION_UNAVAILABLE` comes from `validateDelegation()` only. It means a DID in the chain could not be looked up right now: the resolver failed with `unavailable: true`, or it threw. The token was neither accepted nor found bad, so answer "try again later" rather than "bad token". `validate()` does not use this code.
 
 ### Revocation
 
@@ -316,6 +325,17 @@ replay reservation, so a rejected or unverifiable request never burns an invocat
 | `parseDelegation(serialized)`        | Parse from base64 CAR                     |
 | `getDelegationCid(delegationOrCar)`  | Canonical CID — what a revocation targets |
 
+`getDelegationCid` returns the CID the archive states, which is the canonical one for every token
+minted with `@ixo/ucan` or ucanto, and for every token `validate()` / `validateDelegation()` accept.
+A service that reads delegations **outside** the validator (for example to record a revocation from
+an uploaded token) should check them with the exported canonical-form helpers first:
+
+| Function                  | Description                                                                                                 |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `nonCanonicalBlock(root)` | `null` when every UCAN in a parsed delegation/invocation sits under its canonical CID, else a reason string |
+| `canonicalCid(data)`      | The canonical CID of a UCAN view (`delegation.data`), derived from its signed form                          |
+| `signedForm(data)`        | The exact string the signature verifies (`header.payload.signature`); throws for a non-canonical JWT        |
+
 > **Note:** Both `createDelegation` and `createInvocation` default to `expiration: Infinity` (never expires) when no expiration is specified. Pass an explicit Unix timestamp (seconds) to set an expiration. A never-expiring token can only ever be neutralized by a revocation record that must then be kept forever — set `requireExpiration: true` on production validators to refuse them.
 
 `getDelegationCid` accepts a live `Delegation` **or** its serialized base64 CAR and returns the
@@ -347,17 +367,19 @@ createLocalDIDResolver(): LocalDIDResolver
 createCompositeDIDResolver(resolvers: DIDKeyResolver[]): DIDKeyResolver
 ```
 
+A failed resolution returns `{ error: DIDKeyResolutionFailure }`. `unavailable: true` on it means the DID could not be looked up right now, so it may resolve on a later try. The did:ixo resolver sets it when the lookup throws or times out, or the indexer answers an HTTP or GraphQL error. The did:web resolver sets it when the lookup throws or times out, or the host answers 5xx or 429. "Not found", "no usable key" and an unhandled DID method are definitive and carry no flag. A custom resolver can set the flag the same way.
+
 #### `createIxoDIDResolver`
 
 Resolves `did:ixo` identifiers by querying the IXO blockchain indexer for verification keys.
 
-| Option            | Type       | Description                                                                                                                               |
-| ----------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `indexerUrl`      | `string`   | Blocksync GraphQL endpoint for DID lookups                                                                                                |
-| `fetch`           | `function` | Custom fetch implementation (default: `globalThis.fetch`)                                                                                 |
-| `timeoutMs`       | `number`   | Upper bound for one resolution; the request is aborted and the resolution fails after it (default: `3000`)                                |
-| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent lookups of one DID share a request. Failures are never cached (default: `0`, no cache) |
-| `cacheMaxEntries` | `number`   | Maximum cached DIDs; the oldest is dropped first (default: `1000`)                                                                        |
+| Option            | Type       | Description                                                                                                                                                          |
+| ----------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `indexerUrl`      | `string`   | Blocksync GraphQL endpoint for DID lookups                                                                                                                           |
+| `fetch`           | `function` | Custom fetch implementation (default: `globalThis.fetch`)                                                                                                            |
+| `timeoutMs`       | `number`   | Upper bound for one resolution; the request is aborted and the resolution fails after it (default: `3000`)                                                           |
+| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent misses each run their own lookup (never shared while it runs). Failures are never cached (default: `0`, no cache) |
+| `cacheMaxEntries` | `number`   | Maximum cached DIDs; the oldest is dropped first (default: `1000`)                                                                                                   |
 
 A key rotated out of or removed from a DID document stays trusted for up to `cacheTtlMs`. Only
 `publicKeyMultibase` values that are Ed25519 multicodec keys (`0xed01` + 32 bytes) become `did:key`s;
@@ -372,7 +394,7 @@ Resolves `did:web` identifiers by fetching the DID document from `https://{domai
 | `fetch`           | `function` | Custom fetch implementation (default: `globalThis.fetch`)                                                                                                                                                                              |
 | `fallbackToHttp`  | `boolean`  | Retry with `http://` when `https://` fails (default: `false`). Loopback hosts — exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port — always use HTTP; every other host (including `localhost.example.com`) uses HTTPS. |
 | `timeoutMs`       | `number`   | Upper bound for one resolution; the requests are aborted and the resolution fails after it (default: `3000`)                                                                                                                           |
-| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent lookups of one DID share a request. Failures are never cached (default: `0`, no cache)                                                                                              |
+| `cacheTtlMs`      | `number`   | Cache successful resolutions this long; concurrent misses each run their own lookup (never shared while it runs). Failures are never cached (default: `0`, no cache)                                                                   |
 | `cacheMaxEntries` | `number`   | Maximum cached DIDs; the oldest is dropped first (default: `1000`)                                                                                                                                                                     |
 
 #### `createLocalDIDResolver`

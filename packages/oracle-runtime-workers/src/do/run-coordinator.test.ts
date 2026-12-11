@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { activeChatRuns } from './active-runs';
+import { requestWithoutBillingDelegation } from './billing-delegation';
 import { createSseSubscriberStream } from './sse-stream';
 import type { Logger } from '../plugin-api/types';
 import type { PackedSegment, RunFrame } from './run-buffer';
@@ -26,6 +27,7 @@ const CONFIG: RunDurabilityConfig = {
   segmentFlushMs: 20,
   segmentBytes: 16 * 1024,
   recoveryAttempts: 4,
+  recoveryTotalAttempts: 8,
   recoveryDelaysMs: [5_000, 15_000, 30_000, 60_000],
   multitaskDefault: 'interrupt',
 };
@@ -1228,6 +1230,114 @@ describe('recovery accounting at the cap', () => {
   });
 });
 
+describe('recoveries in all', () => {
+  /**
+   * One restart of the object while `r1` is executing: a new coordinator
+   * (a new instance) over the same rows, as the boot builds it, recovers
+   * the orphan and starts its attempt when it is due. The attempt either
+   * resets the isolate again after one checkpoint (`progress`), or ends.
+   */
+  async function restart(
+    store: MemoryRunStore,
+    checkpoint: string,
+    now: number,
+  ) {
+    const h = harness();
+    // The harness's own store is replaced by the shared one.
+    h.host.store = store;
+    h.setCheckpoint(checkpoint);
+    const runs = new RunCoordinator({ ...h.host, now: () => now });
+    await runs.recoverOrphans();
+    await runs.resumeDue(now + 60_000);
+    return { runs, attempts: h.attempts, ended: h.ended };
+  }
+
+  it('closes a run that checkpoints once per attempt and resets again, after 8 recoveries, with its error and done frames', async () => {
+    let now = T0;
+    const store = new MemoryRunStore(() => now);
+    store.seed({ runId: 'r1', client: 'channel', checkpointId: 'cp0' });
+    const generations: number[] = [];
+    let last: Awaited<ReturnType<typeof restart>> | undefined;
+    for (let boot = 1; boot <= 12; boot += 1) {
+      now += 55_000;
+      // The previous attempt took one step before the isolate was reset:
+      // the checkpoint moved, so `attempts` never climbs past 1.
+      last = await restart(store, `cp${boot}`, now);
+      const row = (await store.get('r1'))!;
+      generations.push(row.generation);
+      if (row.status === 'interrupted') break;
+      expect(row.attempts).toBe(1);
+      expect(last.attempts).toHaveLength(1);
+      expect(last.attempts[0]!.resumed).toBe(true);
+    }
+    // Eight resumed attempts, then the ninth boot closes the run.
+    expect(generations).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(await store.get('r1')).toMatchObject({
+      status: 'interrupted',
+      generation: 9,
+      nextAttemptAt: null,
+      // error + done, numbered above every earlier attempt
+      lastSeq: attemptSeqBase(9) + 2,
+    });
+    expect(last!.attempts).toHaveLength(0);
+    expect(last!.ended.map((e) => e.outcome.status)).toEqual(['interrupted']);
+    expect(last!.ended[0]!.record.client).toBe('channel');
+  });
+
+  it('lets a run that resumes a few times finish', async () => {
+    let now = T0;
+    const store = new MemoryRunStore(() => now);
+    store.seed({ runId: 'r1', checkpointId: 'cp0' });
+    let last: Awaited<ReturnType<typeof restart>> | undefined;
+    for (let boot = 1; boot <= 3; boot += 1) {
+      now += 55_000;
+      last = await restart(store, `cp${boot}`, now);
+    }
+    expect(await store.get('r1')).toMatchObject({
+      status: 'running',
+      generation: 3,
+    });
+    const attempt = last!.attempts[0]!;
+    expect(attempt.resumed).toBe(true);
+    attempt.finish({ status: 'finished', text: 'Done at last' });
+    await attempt.live.done;
+    await settled();
+    expect(await store.get('r1')).toMatchObject({
+      status: 'finished',
+      generation: 3,
+    });
+    expect(last!.ended.map((e) => e.outcome.status)).toEqual(['finished']);
+  });
+
+  it('honours RUN_RECOVERY_TOTAL_ATTEMPTS: the last allowed recovery is scheduled, the next restart closes the run', async () => {
+    const h = harness({ recoveryTotalAttempts: 2 });
+    h.store.seed({
+      runId: 'r1',
+      attempts: 1,
+      generation: 1,
+      checkpointId: 'cp1',
+    });
+    h.setCheckpoint('cp2');
+    await h.runs.recoverOrphans();
+    expect(await h.store.get('r1')).toMatchObject({
+      status: 'recovering',
+      attempts: 1,
+      generation: 2,
+    });
+    const restarted = harness({ recoveryTotalAttempts: 2 });
+    restarted.store.seed({ ...(await h.store.get('r1'))!, status: 'running' });
+    restarted.setCheckpoint('cp3');
+    await restarted.runs.recoverOrphans();
+    expect(await restarted.store.get('r1')).toMatchObject({
+      status: 'interrupted',
+      generation: 3,
+    });
+    expect(restarted.ended.map((e) => e.outcome.status)).toEqual([
+      'interrupted',
+    ]);
+  });
+});
+
 describe('attempt source', () => {
   it('tells the attempt whether it was admitted just now, dequeued, or a recovery', async () => {
     const h = harness();
@@ -1413,6 +1523,39 @@ describe('a run ending, as the user-wide listing sees it', () => {
     expect(duringClose).toEqual({ listed: [], rowStatus: 'running' });
   });
 
+  it('a channel cancellation stops exactly its run and leaves a later turn running on replay', async () => {
+    const h = harness();
+    const first = await h.begin('channel-first');
+    const next = await h.begin('channel-next', 'enqueue');
+    await h.runs.abortById(first.live.runId);
+    expect((await h.store.get(first.live.runId))?.status).toBe('aborted');
+    await h.runs.abortById(first.live.runId);
+    expect(next.live.abort.signal.aborted).toBe(false);
+    h.attempts.at(-1)!.finish({ status: 'finished', text: 'corrected' });
+    await next.live.done;
+  });
+
+  it('abortByIds signals every named run, then waits one shared grace even when runs ignore the abort', async () => {
+    const h = harness({}, { graceMs: 100 });
+    // Two attempts never notice their abort signal (a tool call in flight).
+    h.stubborn.add('slow-1');
+    h.stubborn.add('slow-2');
+    const quick = await h.begin('quick', 'interrupt', 's-quick');
+    const slow1 = await h.begin('slow-1', 'interrupt', 's-slow-1');
+    const slow2 = await h.begin('slow-2', 'interrupt', 's-slow-2');
+    const started = Date.now();
+    await h.runs.abortByIds(['slow-1', 'quick', 'slow-2', 'slow-1', 'unknown']);
+    // One grace for all of them, not one per run.
+    expect(Date.now() - started).toBeLessThan(190);
+    for (const run of [quick, slow1, slow2])
+      expect(run.live.abort.signal.aborted).toBe(true);
+    expect((await h.store.get('quick'))?.status).toBe('aborted');
+    expect(h.runs.records().map((r) => r.runId)).toEqual(['slow-1', 'slow-2']);
+    h.attempts[1]!.finish({ status: 'aborted', text: '' });
+    h.attempts[2]!.finish({ status: 'aborted', text: '' });
+    await Promise.all([slow1.live.done, slow2.live.done]);
+  });
+
   it('abortSessionSettled answers once the stopped run has ended and left the live records', async () => {
     const h = harness();
     // The attempt winds down 30 ms after its abort signal, not at once.
@@ -1445,5 +1588,255 @@ describe('a run ending, as the user-wide listing sees it', () => {
     expect(h.runs.records()).toEqual([]);
     expect((await h.store.get('orphan'))?.status).toBe('aborted');
     expect(h.attempts).toEqual([]);
+  });
+});
+
+describe('the request a closed run keeps', () => {
+  const BILLING = JSON.stringify({
+    raw: 'billing-car',
+    issuer: 'did:ixo:alice',
+    audience: 'did:ixo:oracle',
+    expiration: 2_000_000_000,
+    facts: [{ billTo: 'did:ixo:entity:0123456789abcdef0123456789abcdef' }],
+  });
+  const REQUEST = JSON.stringify({
+    turn: {
+      identity: { userDid: 'did:ixo:alice' },
+      sessionId: SESSION,
+      message: 'hi',
+      client: 'portal',
+      requestId: 'req-r1',
+      billingDelegation: BILLING,
+    },
+    stream: true,
+  });
+
+  it('a run resumed after a restart reads the billing delegation of its request; the closed row no longer holds it', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const restarted = new RunCoordinator(h.host);
+    h.store.seed({
+      runId: 'r1',
+      request: REQUEST,
+      checkpointId: 'cp0',
+      startCheckpointId: 'cp0',
+      startRecorded: true,
+    });
+    h.setCheckpoint('cp1');
+    await restarted.recoverOrphans();
+    await restarted.resumeDue(T0 + 5_000);
+    expect(h.attempts).toHaveLength(1);
+    expect(h.attempts[0]!.resumed).toBe(true);
+    const attemptRequest = JSON.parse(h.attempts[0]!.live.record.request) as {
+      turn: { billingDelegation?: string };
+    };
+    expect(attemptRequest.turn.billingDelegation).toBe(BILLING);
+
+    h.attempts[0]!.finish({ status: 'finished', text: 'ok' });
+    await h.attempts[0]!.live.done;
+    await settled();
+    const closed = await h.store.get('r1');
+    expect(closed?.status).toBe('finished');
+    expect(JSON.parse(closed!.request)).toEqual({
+      turn: {
+        identity: { userDid: 'did:ixo:alice' },
+        sessionId: SESSION,
+        message: 'hi',
+        client: 'portal',
+        requestId: 'req-r1',
+      },
+      stream: true,
+    });
+  });
+
+  it.each(['aborted', 'failed'] as const)(
+    'a run that ends %s drops it as well',
+    async (status) => {
+      const h = harness();
+      h.host.requestAtClose = requestWithoutBillingDelegation;
+      const runs = new RunCoordinator(h.host);
+      const { live } = await runs.begin({
+        runId: 'r2',
+        sessionId: SESSION,
+        requestId: 'req-r2',
+        client: 'portal',
+        request: REQUEST,
+        multitask: 'interrupt',
+      });
+      h.attempts[0]!.finish({ status, text: '' });
+      await live.done;
+      await settled();
+      const closed = await h.store.get('r2');
+      expect(closed?.status).toBe(status);
+      expect(closed?.request).not.toContain('billingDelegation');
+    },
+  );
+
+  /** The request of a turn of `requestId` billed to `team` (or personal). */
+  const requestFor = (requestId: string, team?: string) =>
+    JSON.stringify({
+      turn: {
+        identity: { userDid: 'did:ixo:alice' },
+        sessionId: SESSION,
+        message: 'hi',
+        client: 'portal',
+        requestId,
+        ...(team
+          ? {
+              billingDelegation: JSON.stringify({
+                raw: `billing-car-${team}`,
+                issuer: 'did:ixo:alice',
+                audience: 'did:ixo:oracle',
+                expiration: 2_000_000_000,
+                facts: [{ billTo: `did:ixo:entity:${team}` }],
+              }),
+            }
+          : {}),
+      },
+      stream: true,
+    });
+  const billingOfAttempt = (attempt: Attempt): string | undefined =>
+    (
+      JSON.parse(attempt.live.record.request) as {
+        turn: { billingDelegation?: string };
+      }
+    ).turn.billingDelegation;
+
+  it('a queued (enqueue) run starts with its own billing delegation, not the one of the run it waited for', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const runs = new RunCoordinator(h.host);
+    const teamA = 'a'.repeat(32);
+    const teamB = 'b'.repeat(32);
+    const a = await runs.begin({
+      runId: 'qa',
+      sessionId: SESSION,
+      requestId: 'req-qa',
+      client: 'portal',
+      request: requestFor('req-qa', teamA),
+      multitask: 'enqueue',
+    });
+    const b = await runs.begin({
+      runId: 'qb',
+      sessionId: SESSION,
+      requestId: 'req-qb',
+      client: 'portal',
+      request: requestFor('req-qb', teamB),
+      multitask: 'enqueue',
+    });
+    const c = await runs.begin({
+      runId: 'qc',
+      sessionId: SESSION,
+      requestId: 'req-qc',
+      client: 'portal',
+      request: requestFor('req-qc'),
+      multitask: 'enqueue',
+    });
+    expect(b.queued).toBe(true);
+    expect(c.queued).toBe(true);
+    // The queued rows hold their own token while they wait.
+    expect((await h.store.get('qb'))?.request).toContain(
+      `billing-car-${teamB}`,
+    );
+
+    // Each attempt's request is read while it runs (the close takes the
+    // token out of the record afterwards).
+    expect(billingOfAttempt(h.attempts[0]!)).toContain(teamA);
+    h.attempts[0]!.finish({ status: 'finished', text: 'A' });
+    await a.live.done;
+    await settled();
+    expect(h.attempts[1]!.live.runId).toBe('qb');
+    expect(billingOfAttempt(h.attempts[1]!)).toContain(teamB);
+    h.attempts[1]!.finish({ status: 'finished', text: 'B' });
+    await b.live.done;
+    await settled();
+    expect(h.attempts[2]!.live.runId).toBe('qc');
+    expect(billingOfAttempt(h.attempts[2]!)).toBeUndefined();
+    h.attempts[2]!.finish({ status: 'finished', text: 'C' });
+    await c.live.done;
+    await settled();
+
+    for (const runId of ['qa', 'qb', 'qc'])
+      expect((await h.store.get(runId))?.request).not.toContain(
+        'billingDelegation',
+      );
+  });
+
+  it('a run closed as interrupted after the recovery cap drops it too', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    h.store.seed({
+      runId: 'cap',
+      request: requestFor('req-cap', 'c'.repeat(32)),
+      attempts: 4,
+      generation: 4,
+      checkpointId: 'cp1',
+    });
+    await h.runs.recoverOrphans();
+    const closed = await h.store.get('cap');
+    expect(closed?.status).toBe('interrupted');
+    expect(closed?.request).not.toContain('billingDelegation');
+  });
+
+  it('a run whose close failed keeps it only until the restart that recovers it; that close drops it', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const team = 'd'.repeat(32);
+    const runs = new RunCoordinator(h.host);
+    const { live } = await runs.begin({
+      runId: 'cf',
+      sessionId: SESSION,
+      requestId: 'req-cf',
+      client: 'portal',
+      request: requestFor('req-cf', team),
+      multitask: 'interrupt',
+    });
+    // The terminal write fails (storage error): the row stays active and
+    // still holds the token.
+    const close = h.store.close.bind(h.store);
+    h.store.close = async () => {
+      throw new Error('SQLITE_IOERR');
+    };
+    h.attempts[0]!.finish({ status: 'finished', text: 'ok' });
+    await live.done;
+    await settled();
+    const stuck = await h.store.get('cf');
+    expect(stuck?.status).toBe('running');
+    expect(stuck?.request).toContain(`billing-car-${team}`);
+
+    // The next incarnation recovers the orphan; whichever way it ends, its
+    // close takes the token out.
+    h.store.close = close;
+    const restarted = new RunCoordinator(h.host);
+    await restarted.recoverOrphans();
+    await restarted.resumeDue(T0 + 60_000);
+    const resumed = h.attempts[h.attempts.length - 1]!;
+    expect(resumed.live.runId).toBe('cf');
+    expect(billingOfAttempt(resumed)).toContain(team);
+    resumed.finish({ status: 'finished', text: 'ok' });
+    await resumed.live.done;
+    await settled();
+    const closed = await h.store.get('cf');
+    expect(closed?.status).toBe('finished');
+    expect(closed?.request).not.toContain('billingDelegation');
+  });
+
+  it('a request without one is left exactly as it was', async () => {
+    const h = harness();
+    h.host.requestAtClose = requestWithoutBillingDelegation;
+    const runs = new RunCoordinator(h.host);
+    const request = JSON.stringify({ turn: { requestId: 'x' }, stream: true });
+    const { live } = await runs.begin({
+      runId: 'r3',
+      sessionId: SESSION,
+      requestId: 'req-r3',
+      client: 'portal',
+      request,
+      multitask: 'interrupt',
+    });
+    h.attempts[0]!.finish({ status: 'finished', text: 'ok' });
+    await live.done;
+    await settled();
+    expect((await h.store.get('r3'))?.request).toBe(request);
   });
 });

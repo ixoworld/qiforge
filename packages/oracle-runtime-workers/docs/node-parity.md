@@ -38,10 +38,13 @@ runtime since then exist only here; they are listed under
   runtime constructs `DecisionRuntime` with a single adapter and gets the
   shared applicability and provenance behaviour, but not the host options. The capability router (`CAPABILITY_ROUTER=off|shadow|on`,
   `src/core/capability-router.ts`) is the first runtime consumer of Decisions
-  on both runtimes, with identical semantics: the shared
-  `capabilityRouteDecision` predicts the on-demand plugin a message needs,
-  `on` preloads it for that turn only (never into `loadedPlugins`), `shadow`
-  logs what it would have preloaded, and every failure preloads nothing.
+  on both runtimes. On both, `shadow` logs what it would have preloaded and
+  every failure preloads nothing. They differ in the prediction and the
+  preload: Node's `capabilityRouteDecision` picks one plugin from the message
+  alone and preloads it for that turn only; Workers' `capabilityPreloadDecision`
+  picks every plugin a message needs, from the message and the thread's latest
+  turns, and a preload is a load on the thread, with a higher bar on a turn the
+  provider's cache still holds.
 - **Room threads are sessions**: a bare room message roots a thread, the
   reply is posted inside it, and the thread root's event id IS the session
   id (`src/matrix/ingest.ts`, `src/matrix/reply-chain.ts`) — Node's
@@ -91,10 +94,16 @@ runtime since then exist only here; they are listed under
   text), so Node's default refuses ordinary turns; the Workers cap exists to
   bound memory per request, not to match Node.
 - **Request metadata → agent state**: `metadata.editorRoomId`, `spaceId`,
-  `sessionRunId` and `currentEntityDid` update the thread's checkpointed
-  state by the Node agent-builder's rules (`src/do/turn-metadata.ts`): a
-  request that names the editor room also defines its session run, an active
-  editor context seeds the editor plugin into `loadedPlugins`.
+  `sessionRunId` and `currentEntityDid` apply to the turn that carries them
+  (`src/do/turn-metadata.ts`): a request that names the editor room also
+  defines its session run, an active editor context seeds the editor plugin
+  into `loadedPlugins`. The Node runtime kept them on the thread; here the
+  agent's state declares none of them, so the checkpoint never holds one and
+  a turn that omits a field has none. The same holds for the browser tools
+  and AG-UI actions a request declares.
+- **Request metadata → the session**: `metadata.hostApp` (`asks`) names the app
+  whose chat panel sent the message. It is not state: plugins read it as
+  `ctx.session.hostApp` for that message only. Workers only.
 - **Auth**: UCAN invocation (`Authorization: Bearer` + `X-Auth-Type: ucan`);
   DID keys resolved through Blocksync. **A bare `x-ucan-delegation` does not
   authenticate** (Node accepts it as a fallback): a delegation travels on as
@@ -118,6 +127,10 @@ runtime since then exist only here; they are listed under
   `POST /delegation` also validates what it stores (this oracle's audience,
   issued by the caller, else 403) and stores the token's own expiry, never
   an `expiration` sent in the body.
+  `x-ucan-billing-delegation` on `POST /messages/:sessionId` (a per-turn
+  payer, `ctx.user.billingDelegation`; invalid = `400
+billing_delegation_invalid`) is Workers only; Node ignores the header
+  ([operations](operations.md#routes)).
 - **`GET /models`**: Node's `ModelListing` shape, priced from live OpenRouter
   list prices (cached an hour, catalog baselines on failure) times
   `MODEL_PRICE_MARKUP`. A host override, `createOracleWorker({ listModels })`,
@@ -132,7 +145,8 @@ runtime since then exist only here; they are listed under
   safety-guardrail middlewares (`createOracleWorker({ hooks })` takes Node's
   `getRoomTitle` / `safetyModel` pair), OpenRouter per-role models.
 - **Storage format**: `@ixo/sqlite-saver`'s exact schema — a `.db` written by
-  the Node runtime loads here (tested against a legacy fixture).
+  the Node runtime loads here (tested against a legacy fixture). This
+  runtime adds one column, `writes.task_path` (migration 004, default `''`).
 - **Room state**: every `ixo.room.state` key this runtime touches
   (`ucan_delegation`, `user_prefs`) is written and read in the Node codec —
   `{ data: base64(zlib-deflate(superjson)) }` (`src/matrix/room-state-codec.ts`,
@@ -155,7 +169,7 @@ runtime since then exist only here; they are listed under
   `goals`, `interests`, `relationships`, `recent`) are fetched with one
   `POST /search-enhanced-batch` (the same six queries, limits and filters as
   Node, `recent` limited to the last 90 days), keyed by room in a 5-minute
-  cache, awaited for at most 3 s on a thread with no checkpointed context,
+  cache, awaited for at most 4 s (Node: 3 s) on a thread with no checkpointed context,
   and stale-while-revalidate: later turns of a thread never wait and never
   adopt a refreshed answer. The differences are under the divergences below.
 - **Per-room secrets**: the JWE scheme byte-compatible with
@@ -178,18 +192,19 @@ runtime since then exist only here; they are listed under
 
 ## Ported with a different implementation
 
-| Surface                            | Node                                 | Workers                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| ---------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Bundled plugins                    | `BUNDLED_PLUGINS`                    | `BUNDLED_WORKERS_PLUGINS` (`src/plugins/`): memory, sandbox, firecrawl, domain-indexer, composio, vfs, tasks, editor, user-preferences, pod-creator; `FlowsPlugin` exported for opt-in wiring; `IxoTransactionPlugin` exported, opt-in and Workers-only ([ixo-transaction](ixo-transaction.md)). MCP plugins drive the real `MultiServerMCPClient` inside workerd with per-user UCAN headers.                                                        |
-| Tasks                              | BullMQ / Redis                       | DO alarms; records live in the user's SQLite file; runs re-enter the agent as background sessions and deliver to the room, same preview → confirm → create and approval-gate contract; dedicated `[Task] <title>` rooms as on Node. Runs are at-most-once per occurrence (a run ledger in the user's file; Node's BullMQ jobs re-run after a worker restart) and deliveries are idempotent (fixed transaction id, retried across a gateway restart). |
-| Editor / flows                     | JSDOM                                | linkedom DOM shim; the heavy chain is lazy-imported; a second, crypto-less bot device from the gateway (`ctx.matrix.botCredentials()`).                                                                                                                                                                                                                                                                                                              |
-| Attachments                        | `src/attachments/` pipeline          | Same pipeline (classify → route by modality → native blocks or the helper model; SSRF blocklist, 25 MB per file / 50 MB per turn, the 50 MB shared by the native and extraction lanes). No local PDF/office parser on workerd (those go to the helper model).                                                                                                                                                                                        |
-| Realtime channel                   | socket.io server                     | socket.io v4 wire protocol over Hibernatable WebSockets, one socket per tab, addressed by session; heartbeat from the object's alarm so an idle tab lets the object hibernate; websocket transport only (a polling handshake gets a 426). Chat events use Node's wire envelope (`event` → `{ eventName, payload }`); `browser_tool_call` / `action_call` are raw by name and sent only to the one socket executing the invocation.                   |
-| Portal browser tools / AG-UI       | portal + agui plugins                | Same contract over the realtime channel (`ctx.frontend.callBrowserTool` / `callAgAction`, 15 s; `mutate_topic` 120 s), version 2 of the [frontend bridge](frontend-bridge.md): unique invocation ids, one executing socket, `FRONTEND_OUTCOME_UNKNOWN` on a deadline; proven live with the Portal's `create_page_room`.                                                                                                                              |
-| User preferences                   | `user_prefs` room state              | Same envelope; hydrated into `state.userPreferences` before every agent build (5-minute read cache, invalidated by the tool's own write).                                                                                                                                                                                                                                                                                                            |
-| Matrix user id on non-Matrix turns | `didToMatrixUserId(did, homeServer)` | Same derivation (homeserver from the DID document via Blocksync, fallback to the oracle's server), cached in object storage (`meta:matrixUserId`).                                                                                                                                                                                                                                                                                                   |
-| Session creation                   | marker event id = session id         | Same; the marker send is retried with the same transaction id across a gateway restart (`src/do/gateway-retry.ts`), never replayed blindly. If every attempt fails the create fails — no silent local id when the user has an oracle room.                                                                                                                                                                                                           |
-| LLM                                | OpenRouter                           | OpenRouter or Nebius (`LLM_PROVIDER`), optional LangSmith tracing, the full BYO-LLM lane (catalog, per-user keys, ChatGPT OAuth — see the proxy note in [operations](operations.md#chatgpt-subscription-lane-needs-a-proxy)).                                                                                                                                                                                                                        |
+| Surface                            | Node                                 | Workers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bundled plugins                    | `BUNDLED_PLUGINS`                    | `BUNDLED_WORKERS_PLUGINS` (`src/plugins/`): memory, sandbox, firecrawl, domain-indexer, composio, vfs, tasks, editor, user-preferences, ixo-transaction (Workers-only, Portal turns only, [ixo-transaction](ixo-transaction.md)), pod-creator; `FlowsPlugin` exported for opt-in wiring. MCP plugins drive the real `MCPAdapter` inside workerd with per-user UCAN headers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Tasks                              | BullMQ / Redis                       | DO alarms; records live in the user's SQLite file; runs re-enter the agent as background sessions and deliver to the room, same preview → confirm → create and approval-gate contract; dedicated `[Task] <title>` rooms as on Node. Runs are at-most-once per occurrence (a run ledger in the user's file; Node's BullMQ jobs re-run after a worker restart) and deliveries are idempotent (fixed transaction id, retried across a gateway restart).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Editor / flows                     | JSDOM                                | linkedom DOM shim; the heavy chain is lazy-imported; a second, crypto-less bot device from the gateway (`ctx.matrix.botCredentials()`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Attachments                        | `src/attachments/` pipeline          | Same pipeline (classify → route by modality → native blocks or the helper model; SSRF blocklist, 25 MB per file / 50 MB per turn, the 50 MB shared by the native and extraction lanes), except two Workers-only rules: a document goes natively only when its downloaded length is at most 20,480 bytes (20 KiB, `NATIVE_DOCUMENT_MAX_BYTES`; a declared size over it skips the native download), otherwise through the helper model, where Node sends any document natively to a file-reading model; and with the optional `IMAGES` binding an image with a side over 1568 px is downscaled to fit 1568 × 1568 px as a JPEG before the model sees it (`src/attachments/resize.ts`). Chat attachments use no local PDF/office parser on workerd (those go to the helper model). Document ingestion (`add_oracle_document`) reads a PDF's text layer locally with `unpdf`, one page at a time, stopping at the character cap or 2,000 pages; a PDF whose pages average under 50 non-whitespace characters is treated as scanned and goes to the helper model, which takes scanned or binary files up to 10 MB only. Mixed PDFs (text pages plus scanned pages) are a known limitation: the scanned pages inside a mostly-text PDF come back empty, because Workers cannot render pages to images; split such a file or attach the scanned pages separately. The hidden `[source: …]` note that names a natively read attachment sits before the person's message, so a turn never ends with an assistant message. |
+| Oracle documents                   | none                                 | Workers only: `add_oracle_document` / `list_oracle_documents` / `delete_oracle_document` in the memory plugin write a chat attachment or a Library file to the engine's `/knowledge/documents` routes, grouped under a document id or as loose knowledge. Text comes from plain-text decoding, pdf.js text extraction (`unpdf`) for PDFs that carry text, and the helper model for scanned PDFs, images and Office files. The Node runtime has no equivalent and will not get one. `unpdf` is pinned at 1.8.1 (1.9.x is too new to adopt yet). The pdf.js range it bundles is affected by CVE-2026-16633, which needs script or DOM execution; neither runs here (text extraction only, no scripting), so it is not reachable. Plan the bump to 1.9.x after 2026-11-02.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Realtime channel                   | socket.io server                     | socket.io v4 wire protocol over Hibernatable WebSockets, one socket per tab, addressed by session; heartbeat from the object's alarm so an idle tab lets the object hibernate; websocket transport only (a polling handshake gets a 426). Chat events use Node's wire envelope (`event` → `{ eventName, payload }`); `browser_tool_call` / `action_call` are raw by name and sent only to the one socket executing the invocation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Portal browser tools / AG-UI       | portal + agui plugins                | Same contract over the realtime channel (`ctx.frontend.callBrowserTool` / `callAgAction`, 15 s; `mutate_topic` 120 s), version 2 of the [frontend bridge](frontend-bridge.md): unique invocation ids, one executing socket, `FRONTEND_OUTCOME_UNKNOWN` on a deadline; proven live with the Portal's `create_page_room`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| User preferences                   | `user_prefs` room state              | Same envelope; hydrated into `state.userPreferences` before every agent build (5-minute read cache, invalidated by the tool's own write).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Matrix user id on non-Matrix turns | `didToMatrixUserId(did, homeServer)` | Same derivation (homeserver from the DID document via Blocksync, fallback to the oracle's server), cached in object storage (`meta:matrixUserId`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Session creation                   | marker event id = session id         | Same; the marker send is retried with the same transaction id across a gateway restart (`src/do/gateway-retry.ts`), never replayed blindly. If every attempt fails the create fails — no silent local id when the user has an oracle room.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| LLM                                | OpenRouter                           | OpenRouter or Nebius (`LLM_PROVIDER`), optional LangSmith tracing, the full BYO-LLM lane (catalog, per-user keys, ChatGPT OAuth — see the proxy note in [operations](operations.md#chatgpt-subscription-lane-needs-a-proxy)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 ## Deliberate divergences
 
@@ -233,10 +248,25 @@ runtime since then exist only here; they are listed under
   oracle did, so an oracle's controllers had no way to grow its shared
   knowledge from chat. The Workers default surface includes the tool. The
   Memory Engine, not the runtime, gates it: a caller that is not a domain
-  member of an entity linked to the oracle DID (controller, owner, `matrix`
-  / `admin` linked entity, or a member of their DAO groups; engine 1.5.0) is
-  refused on chain, and the tool needs the user's explicit confirmation. See
+  member of the oracle's domain entity (controller, owner, `matrix` /
+  `admin` linked entity, or a member of its DAO groups) is refused on chain,
+  and the tool needs the user's explicit confirmation. See
   [operations](operations.md#bundled-plugins-what-they-refuse).
+- **Memory is keyed by the domain entity.** The Node runtime sent the
+  memory engine its agent DID (`ORACLE_DID`, the UCAN invoker) and the
+  engine derived the user's space and the shared knowledge from it. The
+  Workers runtime names the oracle's domain entity on every engine request
+  (`x-oracle-entity-did: <ORACLE_ENTITY_DID>`, and
+  `oracle_dids: [ORACLE_ENTITY_DID]` in the prefetch batch), so memory is
+  kept per (user, entity) and survives a change of the oracle's agent
+  account. The memory plugin requires `ORACLE_ENTITY_DID` (`did:ixo:entity:`
+  followed by 32 lower-case hex characters) and the boot fails without it; the core's fallback of the entity to `ORACLE_DID`
+  (rooms, feedback) is never sent to the engine. The engine accepts the
+  entity only when its on-chain document lists the agent account as a
+  `matrix` / `admin` linked entity. The Node runtime sends no entity
+  header, and an entity-keyed engine refuses such requests, so a Node
+  oracle gets no memory from it. See
+  [configuration](configuration.md#memory-engine-contract).
 - **Anonymous response feedback.** Ported from the Node implementation
   proposed in qiforge pull request 224 (never merged into the Node runtime).
   One feedback per user per Agent reply:
@@ -265,12 +295,22 @@ runtime since then exist only here; they are listed under
   and AG-UI signing goes through `ctx.frontend`. The full list is in
   [pod-creator](pod-creator.md#differences-from-the-node-implementation-pull-request-210).
 
-- **Attachment payload retention.** Inline base64 blocks stay in a session's
-  messages only for the newest 2 user turns (`ATTACHMENT_PAYLOAD_TURNS`,
-  `src/attachments/retention.ts`). Older ones are rewritten in place to a
-  text placeholder; the transcript metadata is unchanged and the bytes leave
-  the database. The `view_attachment` tool (offered only in sessions with an
-  offloaded payload) fetches one again through the same pipeline.
+- **Attachment bytes are never stored.** Node keeps the inline base64
+  blocks of a natively sent file in the session's messages for good and
+  replays them to the model on every later turn. Here the checkpointer
+  stores every such message with its blocks replaced by a text placeholder
+  that lists the attachments and their references
+  (`src/sqlite/inline-payloads.ts`), in message rows, checkpoint blobs and
+  pending writes alike; the transcript metadata is unchanged. The turn that
+  posted a file reads it inline; later model calls get the images of the
+  newest 2 user turns back from their source (at most 4 per request,
+  `src/core/middlewares/attachment-recall.ts`), and anything else through
+  the `view_attachment` tool (offered in sessions with a placeholder).
+  Human message rows stored with their bytes before this rule are
+  rewritten to the placeholder once per thread, on its first load. Only
+  human messages are stripped: a tool or AI message that carries base64
+  (an MCP tool's screenshot) is stored and replayed as it is, like Node,
+  since nothing could fetch its bytes again; the saver logs such a write.
 - **Owner copies are never written to Matrix.** The IXO VFS is the system of
   record; Matrix media is read once as legacy — streamed, never held whole,
   where Node buffered the file — and then redacted (see
@@ -307,7 +347,19 @@ runtime since then exist only here; they are listed under
   session with `400 No tool output found for function call …`. The
   `DanglingToolCallRepair` middleware (main agent and sub-agents) answers
   each such call, for the model request only, with a result saying it was
-  interrupted; the checkpoint is untouched. Node has no equivalent.
+  interrupted; the checkpoint is untouched. A call whose result arrived
+  later in the turn is not interrupted: a sub-agent with `forwardTools`
+  hands back its forwarded messages before the parent call's own result
+  (with parallel calls, also before the other calls' results), and the
+  middleware moves that result up to its call instead. Before that, every
+  call of a forwarding sub-agent read as "interrupted … nothing from it was
+  recorded, call it again", and a model re-ran POD specialists that had
+  recorded their sections. The forwarded messages themselves (marked
+  `forwardedFrom` in `additional_kwargs`) are left out of the parent's model
+  requests: they are for the chat UI, and the parent reads the call's own
+  result. Shown to the model, a forwarded call read as one of its own (it
+  called a specialist's `submit_section` itself) and its arguments, a whole
+  POD section, were sent on every later model call. Node has no equivalent.
 - **Task schedule at the tool boundary.** `preview_task` / `create_task` /
   `update_task` take the schedule as one flat object (`kind` enum plus the
   optional per-kind fields) and convert it to the scheduler's discriminated
@@ -315,7 +367,9 @@ runtime since then exist only here; they are listed under
   itself, which LangChain renders as JSON-schema `oneOf` + `const`; Gemini
   models answer that shape with a bare timestamp string, so every task
   creation failed on the default platform model. The store, the spec
-  frontmatter and the scheduler are unchanged.
+  frontmatter and the scheduler are unchanged. `preview_task` carries the
+  field descriptions; `create_task` and `update_task` bind the same fields
+  without them, and their handlers parse the full schema.
 - **Internal model calls stay off the wire.** The summarization
   middleware's model and a sub-agent's inner turn stream through the same
   `streamEvents` pipe as the reply; the SSE stream drops model events
@@ -433,6 +487,8 @@ the deprecated Node runtime:
   `LLM_BYO_STREAM_IDLE_TIMEOUT_MS`, `LLM_STREAM_RETRIES`) and the `[llm]`
   call trace; Node relied on the SDK's headers-only timeout and the turn
   deadline — [configuration](configuration.md#model-call-liveness).
+- **IXO Traces** (the turn tracer, `TRACES_API_KEY` with a `TRACES` binding
+  or `TRACES_ENDPOINT`); Node has LangSmith only — [tracing](tracing.md).
 
 The portable-work and AgentWake adapters exist on both runtimes, over each
 runtime's own task shape (`portableWorkFromTaskRecord` /

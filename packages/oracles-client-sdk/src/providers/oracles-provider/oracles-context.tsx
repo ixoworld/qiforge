@@ -98,6 +98,7 @@ export const OraclesProvider = ({
   transactSignX,
   createDelegation,
   createInvocation,
+  getRoomsBotAuth,
   onDelegationRenewed,
   queryClient: externalQueryClient,
 }: PropsWithChildren<IOraclesProviderProps>) => {
@@ -390,7 +391,11 @@ export const OraclesProvider = ({
         isRefused: (result) =>
           !result.ok &&
           RequestError.isRequestError(result.error) &&
-          isCredentialRefusal(result.error.status, result.error.code),
+          isCredentialRefusal(
+            result.error.status,
+            result.error.code,
+            result.error.refused,
+          ),
         renew:
           oracleDid && !isOneShotBody(options?.body)
             ? (stage) =>
@@ -459,6 +464,7 @@ export const OraclesProvider = ({
     () => ({
       wallet: initialWallet,
       transactSignX,
+      getRoomsBotAuth,
       authedRequest,
       getDelegation,
       getInvocation,
@@ -473,6 +479,7 @@ export const OraclesProvider = ({
     [
       initialWallet,
       transactSignX,
+      getRoomsBotAuth,
       authedRequest,
       getDelegation,
       getInvocation,

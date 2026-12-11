@@ -3,6 +3,7 @@ import {
   decisionProviderEnvShape,
 } from '@ixo/common/ai/decisions';
 import { z } from 'zod';
+import { channelRoutingEnvShape } from '../channels/routing';
 import type { OraclePlugin } from '../plugin-api/oracle-plugin';
 import type { Logger } from '../plugin-api/types';
 import { NOOP_LOGGER } from './utils';
@@ -16,6 +17,7 @@ import {
   USER_CONTEXT_BLOCKING_CAP_MS_DEFAULT,
   USER_CONTEXT_CACHE_TTL_MS_DEFAULT,
 } from '../memory/user-context-fetcher';
+import { CHANNEL_HISTORY_INDEX_DEBOUNCE_MS_DEFAULT } from '../memory/session-history-indexer';
 
 /**
  * Tier-0 (core) environment for the Workers runtime. Mirrors
@@ -61,6 +63,14 @@ export const LLM_STREAM_IDLE_TIMEOUT_MS_DEFAULT = 90_000;
 export const LLM_BYO_STREAM_IDLE_TIMEOUT_MS_DEFAULT = 300_000;
 export const LLM_STREAM_RETRIES_DEFAULT = 1;
 export const LLM_STREAM_RETRIES_MAX = 5;
+/**
+ * Most tokens one platform model call may generate, reasoning included
+ * (`LLM_MAX_OUTPUT_TOKENS`; 0 = the model's own limit). Without a cap a call
+ * that loops runs to the model's limit: 65,536 tokens for
+ * `openai/gpt-5.6-luna`, a whole turn's budget and about 8 cents. The longest
+ * normal call in two lab runs (706 calls) was 1,201 tokens.
+ */
+export const LLM_MAX_OUTPUT_TOKENS_DEFAULT = 16_384;
 /** The turn's wall-clock deadline when `TURN_TIMEOUT_MS` is unset. */
 export const TURN_TIMEOUT_MS_DEFAULT = 600_000;
 /** How long a frontend call waits unsent for a browser when `FRONTEND_PARK_TIMEOUT_MS` is unset. */
@@ -73,14 +83,67 @@ const secureUrlSchema = z.string().refine((raw) => isSecureUrl(raw), {
   message: 'must be an https URL (http only on localhost)',
 });
 
+/**
+ * An https base URL for a chain RPC or REST gateway (a path such as `/rpc/`
+ * or `/rest` is fine): no credentials, query or fragment, which the
+ * verifier would refuse at the first lookup otherwise. The ixo-chain
+ * plugin's `CHAIN_REST_URL` uses the same rule.
+ */
+export const rpcOriginSchema = z.string().refine(
+  (raw) => {
+    try {
+      const url = new URL(raw);
+      return (
+        url.protocol === 'https:' &&
+        !url.username &&
+        !url.password &&
+        !url.search &&
+        !url.hash
+      );
+    } catch {
+      return false;
+    }
+  },
+  { message: 'must be an https URL without credentials, query or fragment' },
+);
+/** The Portal origin action links point at: https, host only. */
+const portalOriginSchema = z.string().refine(
+  (raw) => {
+    try {
+      const url = new URL(raw);
+      return (
+        url.protocol === 'https:' &&
+        url.pathname === '/' &&
+        !url.username &&
+        !url.password &&
+        !url.search &&
+        !url.hash
+      );
+    } catch {
+      return false;
+    }
+  },
+  { message: 'must be an https origin with no path, query or fragment' },
+);
+
 export const baseEnvSchema = z.object({
+  // --- action proposals (src/action-proposals, docs/action-proposals.md) ---
+  ACTION_PROPOSALS_RPC_TESTNET: rpcOriginSchema.optional(),
+  ACTION_PROPOSALS_RPC_DEVNET: rpcOriginSchema.optional(),
+  ACTION_PROPOSALS_RPC_MAINNET: rpcOriginSchema.optional(),
+  ACTION_PROPOSALS_ENABLED: z.enum(['true', 'false']).default('false'),
+  ACTION_TOPIC_PROPOSALS_ENABLED: z.enum(['true', 'false']).default('false'),
+  ACTION_PROPOSALS_PORTAL_ORIGIN: portalOriginSchema.optional(),
   // --- identity -----------------------------------------------------------
   ORACLE_NAME: z.string().min(1),
   /** UCAN audience — the DID users address invocations/delegations to. */
   ORACLE_DID: z.string().min(1),
   /**
    * On-chain entity DID surfaced to the agent as `identity.entityDid`. Falls
-   * back to `ORACLE_DID` when unset (see `createRuntimeCore`).
+   * back to `ORACLE_DID` when unset (see `createRuntimeCore`) for rooms and
+   * feedback. The memory plugin redeclares it as required
+   * (`did:ixo:entity:<32 hex>`): the Memory Engine keys every space by it and
+   * never receives the fallback.
    */
   ORACLE_ENTITY_DID: z.string().min(1).optional(),
   NETWORK: z.enum(['mainnet', 'testnet', 'devnet']).default('mainnet'),
@@ -184,6 +247,37 @@ export const baseEnvSchema = z.object({
     .max(LLM_STREAM_RETRIES_MAX)
     .default(LLM_STREAM_RETRIES_DEFAULT),
   /**
+   * Most tokens one platform model call may generate (see
+   * `LLM_MAX_OUTPUT_TOKENS_DEFAULT`); 0 leaves it to the model.
+   */
+  LLM_MAX_OUTPUT_TOKENS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .default(LLM_MAX_OUTPUT_TOKENS_DEFAULT),
+  /**
+   * The reply model's OpenRouter fallback models (`models`), comma-separated,
+   * tried in order once every provider of the requested model failed; `none`
+   * sends no fallback. Unset: `OPENROUTER_MAIN_FALLBACKS` in src/core/llm.ts
+   * (Gemini 3.1 Flash Lite, then Gemini 2.5 Flash Lite).
+   */
+  OPENROUTER_MAIN_FALLBACKS: z.string().optional(),
+  /**
+   * The providers OpenRouter tries first for the default model
+   * (`DEFAULT_MODEL`), comma-separated provider slugs in order (`openai,azure`),
+   * with the others still allowed after them; `none` sends no pin. Unset: the
+   * built-in routing (GPT-6 and GPT-5.6 models pinned to `openai,azure`).
+   */
+  OPENROUTER_PROVIDER_ORDER: z.string().optional(),
+  /**
+   * The short message a channel user (WhatsApp) gets when their turn fails
+   * because the model could not be reached (provider errors, the key's
+   * limit, a timeout), at most once per chat per 10 minutes. A plugin's
+   * `channelFailureReply` (e.g. in the person's language) comes first.
+   * Unset: `CHANNEL_BUSY_REPLY_DEFAULT` (src/channels/busy-reply.ts).
+   */
+  CHANNEL_BUSY_REPLY: z.string().trim().min(1).max(500).optional(),
+  /**
    * LangGraph `recursionLimit` for one turn — the super-steps (a model call,
    * a batch of tool calls, a middleware hook) a turn may take before it fails
    * with `GraphRecursionError`. Default 600 (the Node runtime hard-codes 200);
@@ -248,18 +342,23 @@ export const baseEnvSchema = z.object({
   // needed when the binding is not declared.
   ...decisionProviderEnvShape,
   // `CAPABILITY_ROUTER` (`off` | `shadow` | `on`, default `off`): the first
-  // runtime consumer of Decisions. It predicts the on-demand plugin a message
-  // needs and preloads it for the turn; it needs a `DECISION_PROVIDER`.
+  // runtime consumer of Decisions. It predicts the plugins a message needs and
+  // loads them before the first model call; it needs a `DECISION_PROVIDER`.
+  // `CAPABILITY_ROUTER_WARM_THRESHOLD`: the score a preload needs on a warm
+  // turn, where a wrong one costs a full cache miss.
   ...capabilityRouterEnvShape,
+  ...channelRoutingEnvShape,
 
   // --- durable runs (docs/plans/durable-runs.md) ---------------------------
   // Parsed by `runDurabilityConfig` (src/do/run-store.ts) with defaults:
-  // keep-alive 20 s, segment pack every 2 s / 16 KiB, 4 recovery attempts at
-  // 5/15/30/60 s, `interrupt` as the multitask rule.
+  // keep-alive 20 s, segment pack every 2 s / 16 KiB, 4 recovery attempts
+  // without progress at 5/15/30/60 s, 8 recoveries in all, `interrupt` as
+  // the multitask rule.
   RUN_KEEPALIVE_MS: z.string().optional(),
   RUN_SEGMENT_FLUSH_MS: z.string().optional(),
   RUN_SEGMENT_BYTES: z.string().optional(),
   RUN_RECOVERY_ATTEMPTS: z.string().optional(),
+  RUN_RECOVERY_TOTAL_ATTEMPTS: z.string().optional(),
   RUN_RECOVERY_DELAYS_MS: z.string().optional(),
   TURN_MULTITASK_DEFAULT: z.enum(['interrupt', 'enqueue']).optional(),
 
@@ -341,6 +440,20 @@ export const baseEnvSchema = z.object({
     .min(1_000)
     .max(3_600_000)
     .default(USER_CONTEXT_CACHE_TTL_MS_DEFAULT),
+  /**
+   * How long a channel session must be quiet after its last finished run
+   * before its new history is indexed into the memory engine (ms): a burst
+   * of messages is one upload, and one prefetch-cache invalidation. `0`
+   * indexes after every finished run. At most 10 min: the wait is an
+   * in-memory timer that keeps the user object resident, and a Durable
+   * Object keeps pending work alive for 15 min at most.
+   */
+  CHANNEL_HISTORY_INDEX_DEBOUNCE_MS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(600_000)
+    .default(CHANNEL_HISTORY_INDEX_DEBOUNCE_MS_DEFAULT),
 
   // --- misc ---------------------------------------------------------------
   LOG_LEVEL: z.string().default('info'),
@@ -454,11 +567,10 @@ export function validateEnv(
 ): ValidateEnvResult {
   const result = schema.safeParse(env);
   if (result.success) {
-    return {
-      valid: true,
-      config: result.data,
-      errors: [],
-    };
+    const errors = actionProposalEnvErrors(result.data);
+    return errors.length
+      ? { valid: false, config: {}, errors }
+      : { valid: true, config: result.data, errors: [] };
   }
 
   const errors: ValidateEnvError[] = result.error.issues.map((issue) => {
@@ -469,4 +581,40 @@ export function validateEnv(
   });
 
   return { valid: false, config: {}, errors };
+}
+
+/**
+ * Switching action proposals on without the settings they run on is a
+ * configuration error, not a runtime clarification: a card could be
+ * prepared with no link to review it at, or signed and never verified.
+ */
+function actionProposalEnvErrors(
+  config: Record<string, unknown>,
+): ValidateEnvError[] {
+  const errors: ValidateEnvError[] = [];
+  const enabled = config['ACTION_PROPOSALS_ENABLED'] === 'true';
+  if (enabled && !config['ACTION_PROPOSALS_PORTAL_ORIGIN'])
+    errors.push({
+      plugin: 'core',
+      field: 'ACTION_PROPOSALS_PORTAL_ORIGIN',
+      message: 'required when ACTION_PROPOSALS_ENABLED is true',
+    });
+  if (
+    enabled &&
+    !config['ACTION_PROPOSALS_RPC_DEVNET'] &&
+    !config['ACTION_PROPOSALS_RPC_TESTNET']
+  )
+    errors.push({
+      plugin: 'core',
+      field: 'ACTION_PROPOSALS_RPC_TESTNET',
+      message:
+        'ACTION_PROPOSALS_RPC_DEVNET or ACTION_PROPOSALS_RPC_TESTNET is required when ACTION_PROPOSALS_ENABLED is true',
+    });
+  if (config['ACTION_TOPIC_PROPOSALS_ENABLED'] === 'true' && !enabled)
+    errors.push({
+      plugin: 'core',
+      field: 'ACTION_TOPIC_PROPOSALS_ENABLED',
+      message: 'requires ACTION_PROPOSALS_ENABLED=true',
+    });
+  return errors;
 }

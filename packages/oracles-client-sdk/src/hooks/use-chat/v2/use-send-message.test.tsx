@@ -328,6 +328,238 @@ describe('useSendMessage', () => {
     expect(chat.status).toBe('error');
   });
 
+  it('a 403 POST a plugin gate refused (refused: true) fails the send at once with the refusal, no renewal', async () => {
+    const renewOracleAuth = vi.fn<RenewOracleAuth>(async () => true);
+    context = makeContext({ renewOracleAuth });
+    respond = () =>
+      Response.json(
+        {
+          statusCode: 403,
+          message: 'This account cannot be billed.',
+          code: 'billing_account_unsupported',
+          details: { action: { label: 'Help', url: 'https://h.example' } },
+          requestId: 'req-refused',
+          refused: true,
+        },
+        { status: 403, headers: { 'x-request-id': 'req-refused' } },
+      );
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let failure: unknown;
+    await act(async () => {
+      failure = await result.current.sendMessage('hi').catch((e: unknown) => e);
+    });
+
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(renewOracleAuth).not.toHaveBeenCalled();
+    expect(failure).toMatchObject({
+      name: 'RequestError',
+      status: 403,
+      code: 'billing_account_unsupported',
+      message: 'This account cannot be billed.',
+      details: { action: { label: 'Help', url: 'https://h.example' } },
+      requestId: 'req-refused',
+      refused: true,
+    });
+    expect(chat.status).toBe('error');
+  });
+
+  it("sends a message's billing delegation on its POST only, never on a re-join or another message", async () => {
+    context = makeContext();
+    respond = (call) => {
+      if (call.method === 'POST') return openPost(call);
+      return new Response(frame('done', 3, { status: 'finished' }));
+    };
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let sending!: Promise<void>;
+    act(() => {
+      sending = result.current.sendMessage('hi', undefined, undefined, {
+        billingDelegation: 'billing-car',
+      });
+    });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    posts[0]!.close(); // the connection drops: the run is re-joined
+    await act(async () => {
+      await sending;
+    });
+    await act(async () => {
+      sending = result.current.sendMessage('again');
+    });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    posts[1]!.write(frame('done', 2, { status: 'finished' }));
+    posts[1]!.close();
+    await act(async () => {
+      await sending;
+    });
+
+    const billing = (c: Call) => c.headers['x-ucan-billing-delegation'];
+    const sent = calls.filter((c) => c.method === 'POST');
+    expect(sent.map(billing)).toEqual(['billing-car', undefined]);
+    const joins = calls.filter((c) => c.method === 'GET');
+    expect(joins.length).toBeGreaterThan(0);
+    expect(joins.map(billing)).toEqual(joins.map(() => undefined));
+    // The person's own delegation still travels as before.
+    expect(sent.map((c) => c.headers['x-ucan-delegation'])).toEqual([
+      'delegation',
+      'delegation',
+    ]);
+  });
+
+  it('a 400 billing_delegation_invalid fails the send at once with its code, no renewal', async () => {
+    const renewOracleAuth = vi.fn<RenewOracleAuth>(async () => true);
+    context = makeContext({ renewOracleAuth });
+    respond = () =>
+      Response.json(
+        {
+          statusCode: 400,
+          code: 'billing_delegation_invalid',
+          message: 'Invalid billing delegation: it has expired',
+        },
+        { status: 400 },
+      );
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let failure: unknown;
+    await act(async () => {
+      failure = await result.current
+        .sendMessage('hi', undefined, undefined, {
+          billingDelegation: 'expired-car',
+        })
+        .catch((e: unknown) => e);
+    });
+
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(renewOracleAuth).not.toHaveBeenCalled();
+    expect(failure).toMatchObject({
+      name: 'RequestError',
+      status: 400,
+      code: 'billing_delegation_invalid',
+    });
+  });
+
+  it('a 503 billing_delegation_unavailable fails the send like any retryable 503: code, retryable and retry delay exposed, no renewal', async () => {
+    const renewOracleAuth = vi.fn<RenewOracleAuth>(async () => true);
+    context = makeContext({ renewOracleAuth });
+    respond = () =>
+      Response.json(
+        {
+          statusCode: 503,
+          code: 'billing_delegation_unavailable',
+          message:
+            'The billing delegation could not be checked right now; try again shortly',
+          retryable: true,
+          details: { retryAfterSeconds: 5 },
+        },
+        { status: 503, headers: { 'retry-after': '5' } },
+      );
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let failure: unknown;
+    await act(async () => {
+      failure = await result.current
+        .sendMessage('hi', undefined, undefined, {
+          billingDelegation: 'team-car',
+        })
+        .catch((e: unknown) => e);
+    });
+
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(renewOracleAuth).not.toHaveBeenCalled();
+    expect(failure).toMatchObject({
+      name: 'RequestError',
+      status: 503,
+      code: 'billing_delegation_unavailable',
+      retryable: true,
+      details: { retryAfterSeconds: 5 },
+    });
+    expect(chat.status).toBe('error');
+  });
+
+  it.each([
+    {
+      status: 402,
+      code: 'insufficient_credits',
+      details: {
+        retryAfterSeconds: 3600,
+        action: { label: 'Top up credits', url: 'https://p.example/c' },
+      },
+    },
+    {
+      status: 503,
+      code: 'credits_check_unavailable',
+      details: { retryAfterSeconds: 60 },
+    },
+  ])(
+    'a $status refusal exposes its code and details on the send failure, no renewal',
+    async ({ status, code, details }) => {
+      const renewOracleAuth = vi.fn<RenewOracleAuth>(async () => true);
+      context = makeContext({ renewOracleAuth });
+      respond = () =>
+        Response.json(
+          {
+            statusCode: status,
+            message: 'Refused.',
+            code,
+            details,
+            requestId: 'req-r',
+            refused: true,
+          },
+          { status, headers: { 'x-request-id': 'req-r' } },
+        );
+      const chat = newChat();
+      const { result } = setup(chat);
+
+      let failure: unknown;
+      await act(async () => {
+        failure = await result.current
+          .sendMessage('hi')
+          .catch((e: unknown) => e);
+      });
+
+      expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+      expect(renewOracleAuth).not.toHaveBeenCalled();
+      expect(failure).toMatchObject({
+        status,
+        code,
+        message: 'Refused.',
+        details,
+        requestId: 'req-r',
+        refused: true,
+      });
+      expect(chat.status).toBe('error');
+    },
+  );
+
+  it('a 403 POST without the refusal marker is still renewed through both stages', async () => {
+    const renewOracleAuth = vi.fn<RenewOracleAuth>(async () => true);
+    context = makeContext({ renewOracleAuth });
+    respond = () =>
+      Response.json(
+        {
+          statusCode: 403,
+          message: 'Forbidden',
+          code: 'billing_account_unsupported',
+        },
+        { status: 403 },
+      );
+    const chat = newChat();
+    const { result } = setup(chat);
+
+    let failure: unknown;
+    await act(async () => {
+      failure = await result.current.sendMessage('hi').catch((e: unknown) => e);
+    });
+
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(3);
+    expect(renewOracleAuth.mock.calls.map((call) => call[1])).toEqual([1, 2]);
+    expect(failure).toMatchObject({ status: 403 });
+  });
+
   it('a resume that finishes waiting for its delegation after a send started leaves the send alone', async () => {
     const { getDelegation, releaseDelegation } = delegationHeldOnce();
     context = makeContext({ getDelegation });

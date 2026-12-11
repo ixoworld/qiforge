@@ -1,5 +1,76 @@
 # @ixo/oracles-client-sdk
 
+## 1.11.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracles-chain-client@2.1.7
+
+## 1.11.0
+
+### Minor Changes
+
+- [#595](https://github.com/ixoworld/qiforge/pull/595) [`4920117`](https://github.com/ixoworld/qiforge/commit/49201171f6580831c2fc4bf85ea67d58316eeb39) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - `sendMessage` takes an optional fourth argument, `{ billingDelegation }`: a UCAN delegation sent as `x-ucan-billing-delegation` on that message's POST only (never on re-joins or other messages), naming who pays for the turn. An oracle's `400 billing_delegation_invalid` rejects the send at once with that `RequestError`, without renewing credentials; its `503 billing_delegation_unavailable` (`retryable: true`, `details.retryAfterSeconds`) rejects it the same way, as any retryable 503, and the message can be sent again after the delay. Existing calls are unchanged.
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracles-chain-client@2.1.6
+
+## 1.10.0
+
+### Minor Changes
+
+- [#565](https://github.com/ixoworld/qiforge/pull/565) [`6910777`](https://github.com/ixoworld/qiforge/commit/691077737bb907bb6e44050dea70a51eb05f1fb3) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - A turn refused by one of the oracle's plugin gates is no longer mistaken for a credential refusal. The Workers runtime marks such an answer with `refused: true` in its error body (e.g. `402 insufficient_credits`, `503 credits_check_unavailable`, or a `403` with a plugin's own code such as `billing_account_unsupported`). Before, every `403` other than `VFS_AUTH_FAILED` renewed the credentials twice (a fresh invocation, then a fresh delegation, which may ask the user for their PIN) and sent the message again before the error surfaced. Now an answer with `refused: true`, whatever its status, is surfaced at once with nothing renewed: the send fails with a `RequestError` carrying `status`, `code`, `message`, `details`, `requestId` and `refused: true`, and `authedRequest` throws the same. `RequestError` gains the typed fields `refused` and `details`. A `401`/`403` without the marker is renewed as before.
+
+## 1.9.3
+
+### Patch Changes
+
+- Updated dependencies [[`8a264d6`](https://github.com/ixoworld/qiforge/commit/8a264d63557106fda1b401248c0feecc30dc21f2)]:
+  - @ixo/action-interactions@0.2.0
+
+## 1.9.2
+
+### Patch Changes
+
+- [#498](https://github.com/ixoworld/qiforge/pull/498) [`1e0203e`](https://github.com/ixoworld/qiforge/commit/1e0203eb8fda7f17bf266a0e99c1f3a39326a783) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Pick up `@ixo/ucan` 2.4.0, which refuses re-labelled UCANs. A UCAN archive's block CIDs are written by its sender and no signature covers them, so one signed invocation or delegation could be re-sent under another CID (a sha2-512 CID over the same bytes, its JWT form, a CBOR block with an empty nonce) and slip past a replay store or revocation check keyed on that CID. `validate()` and `validateDelegation()` now refuse with `INVALID_FORMAT` any archive whose UCANs do not sit under the CID derived from their signed form, and refuse JWT-form UCANs. The runtime's HTTP shell, the deposited-delegation check and the IXO Channels ingress all validate through the library, so they refuse such tokens too. These packages pinned `@ixo/ucan` 2.3.0 (directly, or through `@ixo/oracles-chain-client`); they now pin 2.4.0.
+
+- Updated dependencies [[`1e0203e`](https://github.com/ixoworld/qiforge/commit/1e0203eb8fda7f17bf266a0e99c1f3a39326a783)]:
+  - @ixo/oracles-chain-client@2.1.5
+
+## 1.9.1
+
+### Patch Changes
+
+- Updated dependencies [[`86d7813`](https://github.com/ixoworld/qiforge/commit/86d7813cc08706f2f4471fc869b3ea46de6e6c1e)]:
+  - @ixo/action-interactions@0.1.1
+
+## 1.9.0
+
+### Minor Changes
+
+- [#377](https://github.com/ixoworld/qiforge/pull/377) [`5d9690f`](https://github.com/ixoworld/qiforge/commit/5d9690f40aeba01cccdd30397b891ace1cf7f3e6) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Add private, revision-bound Companion action interaction drafts. `@ixo/action-interactions` is the portable wire contract and client (published as compiled JavaScript; stored records and responses parse leniently, requests strictly). The Workers runtime stores drafts per user behind `ACTION_INTERACTIONS_ENABLED`, reserves one reviewed claim operation and checks every claim dispatch without booting the user object. A manual form submission supersedes a card whose operation never reached the claim service and closes the step to new cards; a host can report `not-submitted` to release a step the executor refused before sending; an undispatched reservation can be cancelled. Drafts are indexed per session, removed with a deleted chat, and retained for 30 days after expiry (pruned on new drafts and on the housekeeping alarm). Card reads use their own rate-limit bucket. The client SDK re-exports the contract at `@ixo/oracles-client-sdk/action-interactions`.
+
+### Patch Changes
+
+- Updated dependencies [[`5d9690f`](https://github.com/ixoworld/qiforge/commit/5d9690f40aeba01cccdd30397b891ace1cf7f3e6)]:
+  - @ixo/action-interactions@0.1.0
+
+## 1.8.0
+
+### Minor Changes
+
+- [#442](https://github.com/ixoworld/qiforge/pull/442) [`e90df77`](https://github.com/ixoworld/qiforge/commit/e90df770503fe0a43be1e6897de2c70ed3f874cd) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - `MatrixClient` sends the access token to the session's homeserver instead of the one the user's DID names, and `getOracleRoomIdWithDid` does the same (the room alias still comes from the DID). The hooks pass `wallet.matrix.homeServer`; a direct `new MatrixClient()` without `homeserverUrl` keeps resolving from the DID.
+
+  `createAndJoinOracleRoomWithDid` sends the rooms bot a UCAN instead of the access token. Hosts pass the new `getRoomsBotAuth` prop on `OraclesProvider`; `contractOracle` throws without it.
+
+### Patch Changes
+
+- Updated dependencies [[`e90df77`](https://github.com/ixoworld/qiforge/commit/e90df770503fe0a43be1e6897de2c70ed3f874cd)]:
+  - @ixo/oracles-chain-client@2.1.4
+
 ## 1.7.0
 
 ### Minor Changes

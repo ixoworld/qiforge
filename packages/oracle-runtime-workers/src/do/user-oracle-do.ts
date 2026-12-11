@@ -1,10 +1,116 @@
+import { readTaskCard } from '../plugins/tasks/tasks-tools';
+import {
+  ActionInteractionError,
+  type CheckClaimDispatch,
+  type CheckDispatch,
+} from '@ixo/action-interactions';
+import {
+  ActionInteractionStore,
+  interactionOutcome,
+  type InteractionCommand,
+} from '../action-interactions/store';
+import {
+  CHANNEL_DELIVERY_NOTICE_KWARG,
+  channelDeliveryNote,
+  channelChoiceNote,
+  channelReplyNote,
+  CHANNEL_CHOICE_NOTE_KWARG,
+  CHANNEL_PROVIDER_SENT_AT_KWARG,
+  CHANNEL_REPLY_NOTE_KWARG,
+  CHANNEL_REQUEST_ID_KWARG,
+  isDeliveryNoticeMessage,
+} from '../channels/replies';
+import { channelRoutingConfig } from '../channels/routing';
+import { digestTopicProposalEffect } from '../action-proposals/topic-store';
+import {
+  chainIdsFromConfig,
+  chainIdConfigSchema,
+} from '../plugins/ixo-transaction/chain-ids';
+import { TopicProposalStore } from '../action-proposals/topic-store';
+import {
+  prepareTopicSubject,
+  type TopicCandidate,
+} from '../action-proposals/topic-prepare';
+import {
+  assertTopicDependencies,
+  reconcileTopicReferences,
+  type TopicVerificationContext,
+} from '../action-proposals/topic-verify';
+import { topicExpectedEffect } from '../action-proposals/topic-effects';
+import {
+  topicActionOutcome,
+  type ActionProposalWire,
+  type TopicActionProposal,
+  type TopicProposalSubject,
+  type BeginTopicStep,
+  type TopicReceiptReferences,
+} from '@ixo/ixo-transaction/topic-proposals';
+import type {
+  ChannelControlInput,
+  ChannelControlOutcome,
+  ChannelHistoryInput,
+  ChannelHistoryOutcome,
+  ChannelTurnResponse,
+} from '../channels/contract';
+import { readChannelHistory } from '../channels/history';
+import {
+  ChannelMediaSlot,
+  serveChannelMedia,
+  type ChannelMediaInput,
+  type ChannelMediaOutcome,
+} from '../channels/media';
+import { refreshActionProposal } from '../action-proposals/reconcile';
+import { assertActionProposalPolicy } from '../action-proposals/policy';
+import { TopicReadUnavailable } from '../action-proposals/topic-errors';
+import { actionOutcome } from '@ixo/ixo-transaction/action-proposals';
+import {
+  ActionProposalConflict,
+  ActionProposalStore,
+  receiptChannel,
+  type ProposalCommand,
+} from '../action-proposals/store';
+import type {
+  ActionProposal,
+  ActionProposalSubject,
+} from '@ixo/ixo-transaction/action-proposals';
 import { ChannelTurns } from '../channels/turns';
-import { assertChannelAttemptAllowed } from '../channels/auth';
+import {
+  HubActionClient,
+  type HubOperationStatus,
+  type HubReviewStatus,
+} from '../hub-actions/client';
+import { chainTxOperation, prepareHubAction } from '../hub-actions/request';
+import {
+  bankReceiptSummary,
+  chainTxAmountsInBaseUnits,
+  chainTxNeedsTokenList,
+} from '../hub-actions/transfer';
+import {
+  HUB_CHECK_AFTER_EXPIRY_MS,
+  HubActionRefused,
+  HubActionStore,
+  TERMINAL_HUB_STATUSES,
+} from '../hub-actions/store';
+import {
+  canonicalJson,
+  type ActionCapabilitiesV1,
+  type HubActionOptionsV2,
+  type HubActionOptionsV3,
+  v1Receipt,
+  type ActionOperationV1,
+  type ActionOutcomeV1,
+} from '@ixo/action-protocol';
+import {
+  assertActiveChannelBinding,
+  assertChannelAttemptAllowed,
+} from '../channels/auth';
 import {
   CHANNEL_DELEGATION_MIN_REMAINING_SECONDS,
   ChannelError,
+  channelErrorOutcome,
   channelRequestHash,
   channelOrigin,
+  channelTurnRefusedError,
   delegationRequiredError,
   requireChannelDelegation,
   StaleSessionError,
@@ -44,25 +150,55 @@ import {
   type BaseMessage,
 } from '@langchain/core/messages';
 import {
-  applyAttachmentRetention,
-  ATTACHMENT_PAYLOAD_TURNS,
   ATTACHMENT_PLACEHOLDER_PREFIX,
-  attachmentMetas,
-  attachmentRef,
-  INLINE_PAYLOAD_NEEDLE,
+  classifyAttachment,
+  createAttachmentViewSurface,
+  findPersistedAttachmentMeta,
+  IngestTextLru,
   isAttachmentViewMessage,
-  offloadInlinePayloads,
+  loadAttachmentBytes,
   parseAttachmentInputs,
   prepareAttachments,
-  viewAttachment,
+  resizeForModel,
+  sanitizeAttachmentFilename,
+  ChannelAttachmentLinkStore,
+  roomCopyMediaInfo,
   type AttachmentViewSurface,
+  type AttachmentInput,
   type MatrixMediaSource,
+  type ViewAttachmentDeps,
   type SandboxUploadConfig,
   DOWNLOAD_TIMEOUT_MS,
   MAX_FILE_SIZE,
   readBytesCapped,
   AttachmentTextCacheStore,
 } from '../attachments';
+import {
+  AttachmentTooLargeError,
+  boundedSignal,
+  HomeserverUnauthorizedError,
+  openHomeserverMedia,
+  untilAborted,
+} from '../attachments/download';
+// Not in the attachments index: it loads the bot SDK, which only workerd runs.
+import {
+  CHANNEL_MEDIA_SEND_TIMEOUT_MS,
+  CHANNEL_MEDIA_TEXT_WAIT_MS,
+  CHANNEL_MEDIA_TURN_TIMEOUT_MS,
+  channelFilesToKeep,
+  channelMediaTxnId,
+  startChannelFileUploads,
+  type ChannelFileUpload,
+  type ThreadFileCopy,
+} from '../attachments/room-media';
+import {
+  channelGatewayOrigins,
+  channelThreadFiles,
+  channelTurnLinks,
+  prepareTurnAttachments,
+  turnAttachmentInputs,
+  turnChannelMediaSource,
+} from './turn-attachments';
 import type { RuntimeCore } from '../core';
 import {
   createLlmAdapter,
@@ -78,9 +214,21 @@ import {
   DEFAULT_MODEL_ID,
 } from '../core/llm';
 import { renderTurnTimeNote } from '../core/prompt-composer';
+import {
+  TurnTracer,
+  tracesConfigFromEnv,
+  turnTracesUsersFromEnv,
+} from '../traces';
+import { isTracedUser } from '../core/traced-users';
+import type { RegisteredManifest } from '../core/registries';
+import {
+  TURN_GUIDE_NOTE_KWARG,
+  USAGE_CARRIED_KWARG,
+} from '../core/operating-guides';
 import { TURN_TIME_NOTE_KWARG, withTurnTimeNote } from '../core/turn-time-note';
 import {
   capabilityRouterMode,
+  preloadThreshold,
   createCapabilityRouter,
   shadowAgreement,
   type CapabilityRouter,
@@ -91,11 +239,15 @@ import {
   admitRequest,
   admissionMetadata,
 } from '../core/request-admission';
+import {
+  routeChannelEvent,
+  type ChannelEventDecision,
+} from '../core/channel-events';
 import type {
   RequestAdmissionResult,
   RequestDisposition,
 } from '../plugin-api/request-admission';
-import { bootHiddenPlugins } from '../core/tool-access';
+import type { ChannelFailureInfo } from '../plugin-api/oracle-plugin';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { AmbientServices, LlmAdapter } from '../core/runtime-context';
 import { chatGptBackendFromEnv } from '../llm/byo-client';
@@ -112,6 +264,8 @@ import { parseJwk } from '../secrets/jwe';
 import { WorkersSecretsService } from '../secrets/secrets-service';
 import { createSecretsAdapter } from './secrets-adapter';
 import {
+  EDITOR_PLUGIN_NAME,
+  editorContextActive,
   metadataBuildState,
   metadataGraphInput,
   parseTurnMetadata,
@@ -122,7 +276,11 @@ import {
   RealtimeEndpoint,
   type RealtimeStatus,
 } from '../realtime/realtime-endpoint';
-import { authConfigFromEnv, authenticate } from '../shell/auth';
+import {
+  authConfigFromEnv,
+  authenticate,
+  BILLING_DELEGATION_INVALID,
+} from '../shell/auth';
 import {
   compactStep,
   finishCompaction,
@@ -135,6 +293,7 @@ import {
 } from '../sqlite/cache-config';
 import { DoSqliteDatabase, type DoSqliteOpenOptions } from '../sqlite/database';
 import type { TierFlushResult } from '../sqlite/do-vfs';
+import type { AttachmentMeta } from '../sqlite/serialization';
 import {
   DEFAULT_TIER_HOT_BUDGET_BYTES,
   type PageTierOptions,
@@ -159,6 +318,11 @@ import { createAttachmentDecryptor } from '@ixo/matrix-bot-workers-sdk';
 import { MatrixMediaOwnerStore } from '../owner-store/matrix-media-store';
 import { measureForSave } from '../owner-store/measure';
 import { MigratingOwnerStore } from '../owner-store/migrating-store';
+import {
+  LEGACY_HISTORY_KV,
+  LegacyKeyMissingGuard,
+} from '../owner-store/legacy-key-missing';
+import { RUNTIME_VERSION } from '../traces/runtime-version';
 import type { OwnerCopy } from '../owner-store/types';
 import {
   isRetryableOwnerCopyError,
@@ -176,6 +340,7 @@ import {
 import {
   IxoVfsOwnerStore,
   VFS_DEFAULT_BASE_URLS,
+  VfsNoDelegationError,
 } from '../owner-store/ixo-vfs-store';
 import type { OwnerStore } from '../owner-store/types';
 import {
@@ -185,6 +350,8 @@ import {
 } from './ambient';
 import {
   checkpointStorageKey,
+  type BotCredentials,
+  type EventMediaInfo,
   type MatrixGatewayObject,
   type OracleWorkerEnv,
   type SessionSummary,
@@ -201,6 +368,7 @@ import {
   type MemorySchemaDebug,
   TURN_INTERRUPTED_MARKER,
   type JsonString,
+  refusedTurnResult,
 } from './contracts';
 import { turnRecursionLimit } from './turn-config';
 import { decideMatrixTurn, MatrixTurnLedger } from './matrix-turn-ledger';
@@ -208,6 +376,7 @@ import { decideBootDirty } from './boot-dirty';
 import { decideFlush } from './flush-schedule';
 import { mirrorTxnId, mirrorEventContent, RoomMirror } from './room-mirror';
 import { prefixSpeaker } from './speaker-prefix';
+import { assembleTurnMessages } from './turn-messages';
 import {
   type ObservedMessage,
   summarizeObservedMessages,
@@ -221,16 +390,82 @@ import {
 } from '../tasks/scheduler';
 import { decodeRoomStateContent } from '../matrix/room-state-codec';
 import { freshStub } from './fresh-stub';
+import {
+  FreshInvocationGate,
+  mentionsLoopLimit,
+  withLoopLimitRetry,
+} from './fresh-invocation';
+
+/** Gateway reads the user object may repeat (see `withLoopLimitRetry`). */
+const GATEWAY_READS: ReadonlySet<string> = new Set([
+  'ensureStarted',
+  'resolveUserRoom',
+  'getRoomState',
+  'getRoomStateEvent',
+  'groupChatRoomInfo',
+  'getTopicRoomState',
+  'getTopicEvent',
+  'getTopicHistory',
+  'eventMediaInfo',
+  'getOracleSecretsKey',
+  'getOracleSigningMnemonic',
+  'channelMemoryRecall',
+  'channelMemorySearch',
+  'status',
+  'listOutbox',
+]);
+
+/**
+ * A refused gateway call the user object retries once: a read, or a send
+ * that carries a transaction id (`sendEvent`'s and `sendText`'s last
+ * argument), which the homeserver deduplicates.
+ */
+function retryableGatewayCall(
+  method: string,
+  args: readonly unknown[],
+): boolean {
+  // With `rejected` it logs the plugins device in again: not a read.
+  if (method === 'botCredentials')
+    return !(
+      typeof args[0] === 'object' &&
+      args[0] !== null &&
+      Reflect.get(args[0], 'rejected')
+    );
+  if (GATEWAY_READS.has(method)) return true;
+  if (method !== 'sendEvent' && method !== 'sendText') return false;
+  const opts = args[method === 'sendEvent' ? 3 : 2];
+  return (
+    typeof opts === 'object' &&
+    opts !== null &&
+    typeof Reflect.get(opts, 'txnId') === 'string'
+  );
+}
 import { WorkStatusProducer } from '../matrix/work-status';
 import { fetchUserMatrixServerName } from '../matrix/user-homeserver';
 import { createWorkStatusMiddleware } from '../core/middlewares/work-status';
+import {
+  RecalledImageCache,
+  type RecallImageLoader,
+} from '../core/middlewares/attachment-recall';
+import { bytesToBase64 } from '../plugins/base64';
 import { UserPreferencesStore } from '../plugins/user-preferences/user-preferences-store';
 import { SqliteUserKv } from '../sqlite/user-kv-store';
 import {
+  channelHistoryIndexDebounceMs,
+  pageOfMessages,
   SessionHistoryIndexer,
+  type HistoryEntry,
+  conversationReader,
   type HistoryMessage,
+  type HistoryPage,
   type IndexableSession,
 } from '../memory/session-history-indexer';
+import {
+  HISTORY_BACKLOG_FIRST_DELAY_MS,
+  HISTORY_BACKLOG_PER_TICK,
+  HISTORY_BACKLOG_SEED_SESSIONS,
+  HistoryBacklog,
+} from '../memory/history-backlog';
 import {
   USER_CONTEXT_SLOTS,
   UserContextFetcher,
@@ -262,6 +497,12 @@ import {
   storedRunRequest,
   type StoredRunRequest,
 } from './run-request';
+import {
+  billingUserFields,
+  forwardedBillingDelegation,
+  requestWithoutBillingDelegation,
+  TURN_BILLING_DELEGATION_HEADER,
+} from './billing-delegation';
 import {
   activeChatRuns,
   activeRunSummaryOf,
@@ -303,7 +544,44 @@ import {
   type DomainContextProvenance,
 } from '../core/domain-context';
 import { DomainContextStore } from './domain-context-store';
-import { EVENT_NAMES } from '../core/runtime-context';
+import { buildRuntimeContext, EVENT_NAMES } from '../core/runtime-context';
+import {
+  fetchGenerationAttempts,
+  turnModelUsageTotals,
+  type ModelCallReport,
+  type TurnModelUsage,
+} from '../llm/model-call';
+import {
+  ModelCallReporter,
+  purposeLlm,
+  reportingDecisions,
+  reportingLlm,
+  TurnModelCalls,
+} from '../core/model-call-reporter';
+import {
+  isGateRefusal,
+  platformModelsOf,
+  runTurnGates,
+  turnGatePlugins,
+  turnRefusalResponse,
+  type TurnGateVerdict,
+} from '../core/turn-gate';
+import type { TurnTrigger } from '../plugin-api/turn-gate';
+import type { ExtractionProvider } from '../attachments/extract';
+import {
+  deniedDecisions,
+  deniedPlatformLlm,
+  PlatformModelsDeniedError,
+} from '../llm/platform-models-policy';
+import {
+  busyReplyDue,
+  busyReplyKey,
+  busyReplyText,
+  CHANNEL_EMPTY_REPLY_DEFAULT,
+  EMPTY_REPLY_KIND,
+  emptyReplyNudge,
+  modelFailureOf,
+} from '../channels/busy-reply';
 import { artifactStorageConfig } from '../artifacts/config';
 import {
   ArtifactStore,
@@ -311,9 +589,15 @@ import {
   type OwnedArtifact,
 } from '../artifacts/store';
 import { buildCreateArtifactTool } from '../artifacts/tool';
-import { resolveDeliveryProfile } from '../delivery/profile';
+import { buildRichMessageTools } from '../delivery/rich-tools';
+import {
+  channelSurfaceLabel,
+  resolveDeliveryProfile,
+} from '../delivery/profile';
 import {
   draftReplyPlan,
+  failedRunFiles,
+  hasDeliverableReply,
   materializeReplyPlan,
   turnSteps,
 } from '../delivery/plan';
@@ -326,9 +610,14 @@ import {
   getMemorySchemaDump,
 } from '../plugins/memory/memory-tools';
 import {
+  MEMORY_ENTITY_HEADER,
+  memoryEntityDid,
+} from '../plugins/memory/memory-entity';
+import {
   contentToText,
   isSummarizationMessage,
   pageThreadTranscript,
+  recentTurnTexts,
   TranscriptCursorError,
   transformTranscript,
   type TranscriptPageOptions,
@@ -346,7 +635,66 @@ import {
   resolveTurnDelegation,
   WorkersUcanService,
 } from './ucan-service';
-import type { UcanDelegation, UserContextData } from '../plugin-api/types';
+import type {
+  BillingDelegation,
+  ChainTxMessageInput,
+  HubActionStatusRead,
+  UcanDelegation,
+  UserContextData,
+} from '../plugin-api/types';
+
+/**
+ * The gateway's topic read errors that describe what the homeserver
+ * returned rather than a read that failed (`MatrixGatewayDO.getTopicEvent`
+ * / `getTopicHistory`).
+ */
+const GATEWAY_TOPIC_FACTS = new Set([
+  'Topic event room binding mismatch',
+  'Topic history event room binding mismatch',
+  'Topic history event has no ID',
+]);
+
+/**
+ * The transfer card store failed to open for this owner: every transfer
+ * route is told to retry later, with the reason in the log.
+ */
+function storeUnavailable(id: string): {
+  ok: false;
+  kind: 'unavailable';
+  error: string;
+} {
+  console.warn(`[action-proposals] ${id} refused: card store unavailable`);
+  return {
+    ok: false,
+    kind: 'unavailable',
+    error: 'Action cards are unavailable',
+  };
+}
+
+/**
+ * A topic command's refusal, for the shell: a `conflict` is the card or an
+ * authority it was sealed on having changed (the Portal re-reads and
+ * retries), `unavailable` is a room, DID or chain read that failed and may
+ * succeed later. Anything else is a bug and surfaces as one.
+ */
+function topicRefusal(
+  error: unknown,
+  id: string,
+): { ok: false; kind: 'conflict' | 'unavailable'; error: string } {
+  if (error instanceof ActionProposalConflict)
+    return { ok: false, kind: 'conflict', error: error.message };
+  if (error instanceof TopicReadUnavailable) {
+    console.warn(
+      `[topic-actions] ${id} authority unavailable: ${error.message}`,
+    );
+    return {
+      ok: false,
+      kind: 'unavailable',
+      error: 'Topic authority is unavailable',
+    };
+  }
+  throw error;
+}
 
 /** What one attempt's agent build reads from the request body. */
 type TurnBuildBody = Pick<
@@ -366,6 +714,21 @@ interface TurnBuildRun {
   domainPins?: DomainContextPins;
   /** A `router.update` step for the run's client while the build waits. */
   onProgress?: (step: string) => void;
+  /**
+   * The attempt's model-call reporting (`runAttempt`): every call the build
+   * and the turn make goes through `reportCall` to `onModelCall` and is
+   * collected in `modelCalls` for the attempt's `onTurnUsage`.
+   */
+  modelCalls: TurnModelCalls;
+  reportCall: (call: ModelCallReport) => void;
+}
+
+/** One run attempt's model calls and how it ended, for its `onTurnUsage`. */
+interface AttemptUsage {
+  calls: TurnModelCalls;
+  status: RunOutcome['status'];
+  /** The attempt got as far as building the agent. */
+  built: boolean;
 }
 
 /** Where the user-context prefetch runs: the engine and the `USER_CONTEXT_*` knobs. */
@@ -387,6 +750,15 @@ type UserContextSettle = (
   signal: AbortSignal,
 ) => Promise<UserContextData | undefined>;
 
+/**
+ * What the capability router sees of the thread: enough to route a follow-up
+ * (two exchanges, each turn cut short), read from a bounded number of rows so
+ * a long thread costs nothing extra.
+ */
+const ROUTER_RECENT_TURNS = 4;
+const ROUTER_RECENT_TURN_CHARS = 300;
+const ROUTER_RECENT_ROWS = 12;
+
 /** How long a first turn waits on the user-context prefetch before saying so. */
 const USER_CONTEXT_PROGRESS_GRACE_MS = 300;
 const USER_CONTEXT_PROGRESS_STEP = 'Recalling your memories…';
@@ -396,9 +768,11 @@ const USER_CONTEXT_PROGRESS_STEP = 'Recalling your memories…';
  * return as an empty section (which renders nothing). The checkpointed
  * value then marks a landed gather (see `hasUserContext`) even for a user
  * with no memory yet, so the thread's later turns do not count as first
- * contact; and the written value is the whole context under a merging
- * reducer (the `MainAgentGraphState` annotation's) as well as under the
- * last-value channel the agent declares (`userContextStateMiddleware`).
+ * contact. The agent's `userContext` channel is the last-value field
+ * `userContextStateMiddleware` declares (`createAgent` does not build
+ * channels from the `MainAgentGraphState` annotation, so its merging
+ * reducer never runs): the written value replaces the previous context
+ * whole, and every slot present keeps that replacement complete.
  */
 function withEverySlot(context: UserContextData): UserContextData {
   const out: UserContextData = { ...context };
@@ -418,18 +792,50 @@ function hasUserContext(value: unknown): boolean {
 
 /**
  * Whether a turn is offered to the plugins' admission handlers. Not for a
- * turn with attachments, a scheduled task run, or a Matrix group room: a
- * direct read is posted into the room, so one user's authorized read would
- * be shown to every member.
+ * turn with attachments, a gateway's delivery notice or event (no
+ * request of the person to read), a scheduled task run, or a Matrix group
+ * room: a direct
+ * read is posted into the room, so one user's authorized read would be
+ * shown to every member.
  */
 function admissionApplies(req: TurnRequest): boolean {
   return (
     !req.attachments?.length &&
+    !req.channel?.attachments?.length &&
+    !req.channel?.notice &&
+    !req.channel?.channelEvent &&
     !req.taskRunId &&
     !req.sessionId.startsWith(TASK_SESSION_PREFIX) &&
     req.roomKind !== 'group'
   );
 }
+
+/** How a turn request started, for the pre-turn gate. */
+function turnTriggerOf(req: TurnRequest): TurnTrigger {
+  if (req.client === 'portal') return 'portal';
+  if (req.client === 'channel')
+    return req.channel?.channelEvent
+      ? 'channel-event'
+      : req.channel?.notice
+        ? 'channel-notice'
+        : 'channel';
+  if (req.taskRunId || req.sessionId.startsWith(TASK_SESSION_PREFIX))
+    return 'task';
+  return req.roomKind === 'group' ? 'matrix-group' : 'matrix';
+}
+
+/**
+ * `req` as the gate admitted it: restricted to the person's own provider
+ * when a gate said so (`TurnRequest.platformModels`, stored with the run).
+ */
+function admittedTurn(req: TurnRequest, verdict: TurnGateVerdict): TurnRequest {
+  return platformModelsOf(verdict) === 'deny'
+    ? { ...req, platformModels: 'deny' }
+    : req;
+}
+
+/** How long a turn's usage report waits for its `onModelCall` deliveries. */
+const TURN_USAGE_SETTLE_MS = 60_000;
 
 function admissionTimeoutMs(env: Record<string, unknown>): number {
   const ms = env.REQUEST_ADMISSION_TIMEOUT_MS;
@@ -461,6 +867,8 @@ const FLUSH_FAILURES_ERROR_THRESHOLD = 3;
  * more for anyone who comes back within that window.
  */
 const IDLE_EVICT_MS = 5 * 24 * 60 * 60 * 1000;
+/** The history catch-up never asks for the next housekeeping tick sooner than this. */
+const HISTORY_CATCH_UP_MIN_WAIT_MS = 60_000;
 /**
  * A stream of requests to a loaded object persists its last access at most
  * this often. The idle checks read the in-memory value as well, so what an
@@ -476,6 +884,49 @@ const ACCESS_PERSIST_INTERVAL_MS = 60 * 60_000;
 const TITLE_TIMEOUT_MS = 15_000;
 /** A new sweep of expired ambient blobs starts at most this often per instance. */
 const BLOB_SWEEP_INTERVAL_MS = 60 * 60_000;
+/**
+ * Wall time the alarm's action-card tick may spend on chain lookups (two at
+ * most, run together); an abort counts as an RPC outage (the card stays
+ * `unknown`, its attempt spent).
+ */
+const ACTION_TICK_BUDGET_MS = 15_000;
+/** The card retention sweep runs at most this often per instance. */
+const ACTION_PRUNE_INTERVAL_MS = 60 * 60_000;
+/** How long the Hub's capabilities answer is reused per object. */
+const HUB_CAPABILITIES_CACHE_MS = 60_000;
+/**
+ * A capabilities read on a turn's critical path (the chain transaction
+ * tool's types): a short timeout, and after a failed read none for this
+ * long, so a slow or failing Hub costs a turn at most this timeout once per
+ * window instead of the full Hub timeout on every turn.
+ */
+const HUB_TURN_CAPABILITIES_TIMEOUT_MS = 3_000;
+const HUB_CAPABILITIES_FAILURE_CACHE_MS = 30_000;
+/** A Hub network name as the chain-id config key it is configured under. */
+/**
+ * Whether two Hub outcomes are the same event. Receipts are compared in the
+ * 0.4.1 shape: an action prepared at protocol version 2 (runtime 0.23.0) gets
+ * its callback without the 0.5.0 bank fields (`denom`, `amountBaseUnits`),
+ * while the confirming status read (version 3) carries them.
+ */
+function sameHubOutcome(a: ActionOutcomeV1, b: ActionOutcomeV1): boolean {
+  return (
+    canonicalJson({ ...a, receipt: v1Receipt(a.receipt) }) ===
+    canonicalJson({ ...b, receipt: v1Receipt(b.receipt) })
+  );
+}
+
+const HUB_NETWORK_CHAIN = {
+  'ixo mainnet': 'mainnet',
+  'ixo testnet': 'testnet',
+  'ixo devnet': 'devnet',
+} as const;
+/** How long a `hub_action_options` answer vouches for a Gmail connection. */
+const HUB_OPTIONS_REUSE_MS = 10 * 60_000;
+/** A channel poll waits this long for Auth Hub, once per poll at most. */
+const HUB_POLL_TIMEOUT_MS = 3_000;
+/** How long a passed topic authority read is reused for the same card. */
+const TOPIC_AUTHORITY_MEMO_MS = 30_000;
 /** The Blocksync lookup of the user's homeserver is abandoned after this long (the fallback applies). */
 const HOMESERVER_LOOKUP_TIMEOUT_MS = 3_000;
 /** Set once the legacy Matrix copy has been removed (or found absent): no more lookups. */
@@ -487,6 +938,19 @@ const META_LEGACY_CLEARED = 'meta:legacyCleared';
  */
 const META_LEGACY_UNUSABLE = 'meta:legacyUnusable';
 const META_USER_DID = 'meta:userDid';
+/**
+ * Set when an evicted object keeps an alarm only for action-card draft
+ * retention; a boot clears it. The alarm then prunes on the bare object.
+ */
+const META_RETENTION_WAKE = 'meta:interactionRetentionWake';
+/**
+ * The earliest wake a plugin asked for (`ctx.requestWake`), epoch ms: the
+ * housekeeping tick calls the plugins' `onWake` once it is due. Dropped when
+ * the idle working copy is evicted.
+ */
+const META_PLUGIN_WAKE_AT = 'meta:pluginWakeAt';
+/** Longest one plugin's `onWake` may hold the alarm tick. */
+const PLUGIN_WAKE_TIMEOUT_MS = 30_000;
 
 /** KV key of a session's context-guard counters (`GET /debug/context?session=`). */
 const contextStatsKey = (sessionId: string): string => `ctxstats:${sessionId}`;
@@ -529,6 +993,14 @@ interface MatrixUserIdCache {
 }
 /** Consecutive flush failures (cleared on success). */
 const META_FLUSH_FAILURES = 'meta:flushFailures';
+/**
+ * Set when an upload failed because the user has no delegation to this
+ * oracle that reaches the owner copy (`VfsNoDelegationError`): the copy then
+ * waits for one instead of retrying every `FLUSH_RETRY_DELAY_MS`, and the
+ * next delegation (`POST /delegation`, a request's header, the room state)
+ * uploads it. Holds the reason and when the wait began.
+ */
+const META_FLUSH_WAITS_FOR_DELEGATION = 'meta:flushWaitsForDelegation';
 const META_LAST_VACUUM = 'meta:lastVacuumAt';
 /** When the last R2 page-tier eviction pass ran (see `tierTick`). */
 const META_LAST_TIER_PASS = 'meta:lastTierPassAt';
@@ -787,6 +1259,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private saver: SqliteSaver | null = null;
     private sessions: SessionsStore | null = null;
     private ownerStore: OwnerStore | null = null;
+    /** Decides and records "the legacy copy's key is provably gone" (VFS deployments only). */
+    private legacyKeyGuard: LegacyKeyMissingGuard | null = null;
     private ambient: AmbientServices | null = null;
     private ucan: WorkersUcanService | null = null;
     private secretsService: WorkersSecretsService | null = null;
@@ -800,6 +1274,19 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       super(ctx, env);
       this.adoptHibernatedSockets();
     }
+
+    /**
+     * Work the Matrix gateway hands over (a room turn, closing a status card,
+     * a group summary) starts under an alarm invocation of this object, so
+     * its calls get Cloudflare's full loop budget instead of the remains of
+     * the gateway ↔ user call chain (see fresh-invocation.ts).
+     */
+    private readonly freshInvocations = new FreshInvocationGate({
+      armNow: () => this.requestAlarm(Date.now()),
+      keepAlive: (work) => this.ctx.waitUntil(work),
+      alarmRunning: () => this.alarmsRunning > 0,
+      warn: (message) => console.warn(message),
+    });
 
     /**
      * Woken with hibernated sockets attached: build the realtime endpoint
@@ -864,8 +1351,38 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private resultStore: ResultStore | null = null;
     /** Chat delivery's artefacts; null when no bucket is bound (see `canShare` for new ones). */
     private artifacts: ArtifactStore | null = null;
+    private actionProposals: ActionProposalStore | null = null;
+    private hubActionStore: HubActionStore | null = null;
+    private hubActionClient: HubActionClient | null = null;
+    /** The Hub's capabilities for this oracle account, reused for `HUB_CAPABILITIES_CACHE_MS` (and on a turn, while a read fails). */
+    private hubCapabilities: {
+      value: ActionCapabilitiesV1;
+      at: number;
+    } | null = null;
+    /** The last failed capabilities read: a turn does not read again within `HUB_CAPABILITIES_FAILURE_CACHE_MS`. */
+    private hubCapabilitiesFailure: { error: unknown; at: number } | null =
+      null;
+    /** A turn's capabilities read in flight, shared by concurrent turns. */
+    private hubTurnCapabilitiesRead: Promise<ActionCapabilitiesV1> | null =
+      null;
+    /** The last `hub_action_options` answer for this owner (Gmail connection checks). */
+    private lastHubOptions: {
+      value: HubActionOptionsV2 | HubActionOptionsV3;
+      at: number;
+    } | null = null;
+    private topicProposals: TopicProposalStore | null = null;
+    /** `assertTopicDependenciesMemo`: card id and digest -> when it passed. */
+    private topicAuthorityMemo: Map<string, number> | undefined;
+    /** When this instance last ran the card retention sweep (at most hourly). */
+    private lastActionPruneAt: number | null = null;
     /** Text `view_attachment` extracted, per session (`attachments/view-cache.ts`). */
     private attachmentTextCache: AttachmentTextCacheStore | null = null;
+    /** The links behind the `channel:` references of each session's files. */
+    private channelAttachmentLinks: ChannelAttachmentLinkStore | null = null;
+    /** The one `POST /channels/media` read this object serves at a time. */
+    private readonly mediaReads = new ChannelMediaSlot();
+    /** Large texts of document ingestion, in memory (a few, minutes). */
+    private readonly ingestTextLru = new IngestTextLru();
     /**
      * Per-model context windows; learned limits persist in this object's KV
      * storage (`ctxwin:<model>`), so a provider's rejection is remembered
@@ -944,6 +1461,21 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private matrixLedger: MatrixTurnLedger | null = null;
     /** Room mirrors of HTTP turns, serialised per session and retried across gateway restarts (see room-mirror.ts). */
     private mirror: RoomMirror | null = null;
+    /** The oracle's plugin device, once known (see `pluginDevice`). */
+    private pluginCredentials: BotCredentials | null = null;
+    /** Its lookup in flight: concurrent callers share one gateway RPC. */
+    private pluginCredentialsLoad: Promise<BotCredentials> | null = null;
+    /**
+     * Channel requests with files whose person's text the mirror pass has
+     * queued on the session chain (value without `waiter`), or whose file
+     * events wait for that (`waiter`); see `afterChannelText`.
+     */
+    private readonly channelTextQueued = new Map<
+      string,
+      { at: number; waiter?: () => void }
+    >();
+    /** Images the recall middleware re-attached lately, kept across this instance's turns. */
+    private readonly recallCache = new RecalledImageCache();
     private channelTurns: ChannelTurns | null = null;
     /** Anonymous-feedback idempotency markers and the user's submission limit. */
     private feedbackMarkers: FeedbackMarkers | null = null;
@@ -957,6 +1489,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private reauthPrompter: ReauthPrompter | null = null;
     /** Room turns running right now, by Matrix event id: a gateway that asks again attaches instead of re-running. */
     private readonly matrixTurnRuns = new Map<string, Promise<TurnResult>>();
+    /** Room turns by event id from the moment the gateway's call arrives (see `runTurn`). */
+    private readonly roomTurnClaims = new Map<string, Promise<TurnResult>>();
 
     /** Session-history → memory-engine indexing (built lazily, see `scheduleHistoryIndexing`). */
     private historyIndexer: SessionHistoryIndexer | null = null;
@@ -1074,10 +1608,20 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
      * preferences, ambient adapter) keep working across gateway restarts.
      */
     private get gateway(): DurableObjectStub<MatrixGatewayObject> {
-      return freshStub(() =>
-        this.env.MATRIX_GATEWAY.get(
-          this.env.MATRIX_GATEWAY.idFromName(this.env.ORACLE_DID),
+      // A call the loop limit refuses is retried once from a fresh
+      // invocation (fresh-invocation.ts); the gate makes that rare.
+      return withLoopLimitRetry(
+        freshStub(() =>
+          this.env.MATRIX_GATEWAY.get(
+            this.env.MATRIX_GATEWAY.idFromName(this.env.ORACLE_DID),
+          ),
         ),
+        {
+          name: 'gateway',
+          refresh: (label) => this.freshInvocations.enter(label),
+          warn: (message) => console.warn(message),
+          retryable: retryableGatewayCall,
+        },
       );
     }
 
@@ -1243,9 +1787,24 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private async onDelegationReplaced(): Promise<void> {
       const failures =
         (await this.ctx.storage.get<number>(META_FLUSH_FAILURES)) ?? 0;
-      if (failures === 0) return;
-      await this.ctx.storage.delete(META_FLUSH_FAILURES);
-      if (!this.db) return;
+      const waiting = await this.ctx.storage.get<unknown>(
+        META_FLUSH_WAITS_FOR_DELEGATION,
+      );
+      if (failures === 0 && waiting === undefined) return;
+      await this.ctx.storage.delete([
+        META_FLUSH_FAILURES,
+        META_FLUSH_WAITS_FOR_DELEGATION,
+      ]);
+      if (waiting !== undefined)
+        console.log(
+          `[user-do] ${this.userDid ?? 'user'} has a delegation again — uploading the owner copy that waited for it`,
+        );
+      // Not booted yet (a delegation adopted before boot): the alarm boots
+      // the object and serves the upload at once.
+      if (!this.db) {
+        if (waiting !== undefined) await this.scheduleFlushRetry(Date.now());
+        return;
+      }
       if (
         !this.dirty &&
         (await this.ctx.storage.get<boolean>(META_DIRTY)) === true
@@ -1333,6 +1892,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             console.log(
               `[user-do] delegation for ${userDid} loaded from the deposited room state (${held ? 'the held copy was inside the margin' : 'header-less turn'})`,
             );
+            await this.onDelegationReplaced();
           }
           return;
         }
@@ -1375,6 +1935,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         throw new Error(`Object bound to ${stored}, not ${userDid}`);
       if (!stored) await this.ctx.storage.put(META_USER_DID, userDid);
       this.userDid = userDid;
+      await this.ctx.storage.delete(META_RETENTION_WAKE);
 
       const env = this.env;
       // The gateway lazily starts on first use; make sure it is up before the
@@ -1689,6 +2250,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               META_UPLOADED_GEN,
             ]);
             this.reloadedFromOwnerStore = true;
+            await this.legacyKeyGuard?.noteLegacyImported(legacy.etag);
             // Flush the adopted history over the empty file in the system of
             // record so the next cold boot imports it directly.
             this.markDirty();
@@ -1733,6 +2295,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         }
       }
       await this.reconcileDirtyOnBoot(liveDb, userDid);
+      await this.settleLegacyKeyRecord(liveDb);
       {
         // One line per boot so an operator can tell what a user's object
         // actually holds without a debug route: which store, how big, how
@@ -1767,6 +2330,48 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         oracleName: this.core.identity.name,
       });
       await this.saver.setup();
+      if (this.env.HUB_ACTIONS_ENABLED === 'true') {
+        try {
+          if (!this.env.AUTH_HUB_URL || !this.env.AUTH_HUB_CHANNEL_SERVICE_KEY)
+            throw new Error('Hub URL and oracle service key are required');
+          const store = new HubActionStore(liveDb);
+          await store.setup();
+          this.hubActionStore = store;
+          this.hubActionClient = new HubActionClient({
+            origin: this.env.AUTH_HUB_URL,
+            key: this.env.AUTH_HUB_CHANNEL_SERVICE_KEY,
+            fetcher: this.env.AUTH_HUB,
+          });
+        } catch (error) {
+          this.hubActionStore = null;
+          this.hubActionClient = null;
+          console.error(
+            `[hub-actions] unavailable: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      // A card store this build cannot open must not take the user's whole
+      // object down: the feature is unavailable for this user, the rest works.
+      try {
+        const actionProposals = new ActionProposalStore(liveDb);
+        await actionProposals.setup();
+        this.actionProposals = actionProposals;
+      } catch (err) {
+        this.actionProposals = null;
+        console.error(
+          `[action-proposals] store unavailable for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      try {
+        const topicProposals = new TopicProposalStore(liveDb);
+        await topicProposals.setup();
+        this.topicProposals = topicProposals;
+      } catch (err) {
+        this.topicProposals = null;
+        console.error(
+          `[topic-actions] store unavailable for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       this.sessions = new SessionsStore(liveDb);
       await this.sessions.setup();
       this.matrixLedger = new MatrixTurnLedger(liveDb);
@@ -1783,6 +2388,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       });
       await this.resultStore.setup();
       this.attachmentTextCache = new AttachmentTextCacheStore(liveDb, console);
+      this.channelAttachmentLinks = new ChannelAttachmentLinkStore(
+        liveDb,
+        console,
+      );
       // Constructing it touches no SQL. Only an observe turn records (and so
       // creates `domain_context_runs`); a session delete never creates it but
       // still removes rows an earlier observe deployment left behind.
@@ -1813,9 +2422,12 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         runAttempt: (live, resumed) => this.runAttempt(live, resumed),
         checkpointIdOf: (sessionId) => this.checkpointIdOf(sessionId),
         onRunEnded: (record, outcome) => this.onRunEnded(record, outcome),
+        // A turn's billing delegation lives as long as its run.
+        requestAtClose: requestWithoutBillingDelegation,
         beforeCreate: () => this.markRunsMaybeActive(),
       });
 
+      const channelRouting = channelRoutingConfig.parse(this.core.validatedEnv);
       this.channelTurns = new ChannelTurns(liveDb, {
         createSession: async (identity, markerTxnId) => {
           const roomId = await this.resolveMainRoomId(identity.userDid);
@@ -1870,6 +2482,44 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             );
           }
         },
+        gateTurn: async (identity, input, sessionId) => {
+          const refused = await this.gateTurn({
+            identity,
+            trigger: input.event
+              ? 'channel-event'
+              : input.notice
+                ? 'channel-notice'
+                : 'channel',
+            client: 'channel',
+            requestId: input.requestId,
+            ...(sessionId ? { sessionId } : {}),
+            channel: {
+              provider: input.provider,
+              bindingId: input.bindingId,
+              bindingRevision: input.bindingRevision,
+            },
+            hasAttachments: Boolean(input.attachments?.length),
+          });
+          if (!isGateRefusal(refused)) return platformModelsOf(refused);
+          // The refusal's status, message, code (as `reason`) and details.
+          throw channelTurnRefusedError(refused.refusal);
+        },
+        stopRuns: (runIds) => this.runs!.abortByIds(runIds),
+        describeSessions: async (sessionIds) => {
+          const found = await this.sessions!.summaries(sessionIds);
+          return new Map(
+            [...found].map(([sessionId, session]) => [
+              sessionId,
+              {
+                title: session.title,
+                createdAt: Date.parse(session.createdAt) || 0,
+                updatedAt: Date.parse(session.lastUpdatedAt) || 0,
+              },
+            ]),
+          );
+        },
+        renameSession: (sessionId, title) =>
+          this.sessions!.setTitle(sessionId, title),
         getRun: (runId) => this.runStore!.get(runId),
         getPlan: (runId) => this.runStore!.getPlan(runId),
         wasPruned: (runId) => this.runStore!.wasChannelRunPruned(runId),
@@ -1902,6 +2552,42 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         keepAlive: (work) => this.ctx.waitUntil(work),
         pruneTombstones: (before, limit) =>
           this.runStore!.pruneChannelTombstones(before, limit),
+        routing: {
+          mode: channelRouting.CHANNEL_SEMANTIC_ROUTING,
+          bindings: channelRouting.CHANNEL_SEMANTIC_ROUTING_BINDINGS.split(',')
+            .map((binding) => binding.trim())
+            .filter(Boolean),
+          minProbability:
+            channelRouting.CHANNEL_SEMANTIC_ROUTING_MIN_PROBABILITY,
+          // Before the request has a run: reported outside a turn, under the
+          // channel request's id (`metadata.request_id`, set by the caller).
+          evaluator: reportingDecisions(
+            this.core.decisions,
+            (call, options) => {
+              const meta = options?.metadata;
+              const requestId = meta?.request_id;
+              const sessionId = meta?.session_id;
+              this.outOfTurnObserver({
+                client: 'channel',
+                requestId:
+                  typeof requestId === 'string'
+                    ? requestId
+                    : crypto.randomUUID(),
+                sessionId: typeof sessionId === 'string' ? sessionId : '',
+              })?.(call);
+            },
+            () => 'routing',
+          ),
+          ownsSession: async (sessionId) => {
+            const session = await this.sessions!.getSession(sessionId);
+            const roomId = await this.resolveMainRoomId(userDid);
+            return Boolean(
+              sessionId.startsWith('$') && roomId && session?.roomId === roomId,
+            );
+          },
+          observe: (observation) =>
+            console.log(`[channel-routing] ${JSON.stringify(observation)}`),
+        },
       });
 
       const core = this.core;
@@ -1984,6 +2670,39 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         logger: console,
       });
       this.ambient = createAmbientServices({
+        ...(this.hubActionStore && this.hubActionClient
+          ? {
+              hubActions: {
+                capabilities: (opts) =>
+                  opts?.turn
+                    ? this.turnHubCapabilities()
+                    : this.cachedHubCapabilities(),
+                options: (input) => this.hubActionOptions(input),
+                request: (input: {
+                  ownerDid: string;
+                  sessionId: string;
+                  runId: string;
+                  requestId: string;
+                  provider: string;
+                  bindingId: string;
+                  bindingRevision: number;
+                  requestKey: string;
+                  operation: ActionOperationV1;
+                }) => this.requestHubAction(input),
+                chainTransaction: (input) =>
+                  this.chainTransactionHubAction(input),
+                status: (
+                  ownerDid: string,
+                  actionId: string,
+                  opts?: { timeoutMs?: number },
+                ) => this.hubActionStatusForTool(ownerDid, actionId, opts),
+              },
+            }
+          : {}),
+        actionProposals: {
+          create: (subject) => this.prepareActionProposal(subject),
+          prepareTopic: (input) => this.prepareTopicProposal(input),
+        },
         ...(this.taskScheduler ? { tasks: this.taskScheduler.surface } : {}),
         preferences: this.preferences,
         kv: new SqliteUserKv(liveDb),
@@ -2001,6 +2720,9 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         events: this.events,
         secrets: createSecretsAdapter(secretsService),
         background: (work) => this.ctx.waitUntil(work),
+        ...(core.plugins.some((plugin) => typeof plugin.onWake === 'function')
+          ? { requestWake: (at: number) => this.requestPluginWake(at) }
+          : {}),
       });
       this.capabilityRouter = createCapabilityRouter({
         evaluator: core.decisions,
@@ -2040,10 +2762,82 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         // before boot, replaced at once by `setDelegation` / `clearDelegation`.
         delegation: () => this.delegations.get(userDid)?.raw,
       });
+      this.legacyKeyGuard = new LegacyKeyMissingGuard({
+        storage: this.ctx.storage,
+        check: () => matrixStore.checkSnapshotKey(),
+        storageKey,
+        identity: {
+          // The configured network, not the VFS URL fallback above: the
+          // record and its alerts name no network rather than a guessed one.
+          network: env.NETWORK ?? null,
+          oracleDid: env.ORACLE_DID,
+          oracleName: this.core.identity.name,
+          userDid,
+          runtimeVersion: RUNTIME_VERSION,
+        },
+      });
       return new MigratingOwnerStore({
         primary: vfsStore,
         legacy: matrixStore,
+        keyMissing: this.legacyKeyGuard,
+        checkLegacyKey: () => matrixStore.checkSnapshotKey(),
       });
+    }
+
+    /**
+     * After a boot: if this user's legacy copy was found undecryptable for
+     * good (`LegacyKeyMissingGuard`), copy the recovery record into their
+     * database — it travels to their file storage with the next save — and
+     * send the Slack alert the record still owes. Neither can fail the boot:
+     * the record in Durable Object storage is the source of truth, and both
+     * are tried again on every boot until done.
+     */
+    private async settleLegacyKeyRecord(
+      liveDb: DoSqliteDatabase,
+    ): Promise<void> {
+      const guard = this.legacyKeyGuard;
+      if (!guard) return;
+      try {
+        const record = await guard.record();
+        if (!record) return;
+        if (!record.mirroredAt) {
+          await new SqliteUserKv(liveDb).set(
+            LEGACY_HISTORY_KV.namespace,
+            LEGACY_HISTORY_KV.key,
+            {
+              decision: record.decision,
+              network: record.network,
+              oracleDid: record.oracleDid,
+              current: record.current,
+              earlier: record.earlier,
+              importedAt: record.imported?.at ?? null,
+            },
+          );
+          await guard.markMirrored();
+        }
+        const owed =
+          !record.alert.deliveredAt ||
+          (record.imported !== null && !record.imported.alert.deliveredAt);
+        if (!owed) return;
+        const webhook = this.env.SLACK_ALERT_WEBHOOK_URL;
+        if (!webhook) {
+          console.error(
+            `[user-do] legacy history alert for ${record.userDid} NOT sent: SLACK_ALERT_WEBHOOK_URL is not set (the next boot tries again)`,
+          );
+          return;
+        }
+        void guard
+          .deliverAlerts((text) => postSlackAlert(webhook, text))
+          .catch((err: unknown) => {
+            console.error(
+              `[user-do] legacy history alert failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+      } catch (err) {
+        console.error(
+          `[user-do] legacy history record could not be settled (the next boot tries again): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
 
     /**
@@ -2061,7 +2855,16 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       this.runs = null;
       this.resultStore = null;
       this.artifacts = null;
+      this.actionProposals = null;
+      this.hubActionStore = null;
+      this.hubActionClient = null;
+      this.hubCapabilities = null;
+      this.hubCapabilitiesFailure = null;
+      this.hubTurnCapabilitiesRead = null;
+      this.lastHubOptions = null;
+      this.topicProposals = null;
       this.attachmentTextCache = null;
+      this.channelAttachmentLinks = null;
       this.domainContextStore = null;
       // Its store is bound to the database just dropped: a caller that sees
       // no scheduler boots again instead of reading a closed connection.
@@ -2105,6 +2908,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         META_FLUSH_AT,
         META_UPLOADED_GEN,
         META_FLUSH_FAILURES,
+        META_FLUSH_WAITS_FOR_DELEGATION,
         META_LAST_VACUUM,
       ]);
       this.flushAt = null;
@@ -2172,6 +2976,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         ]);
         this.markDirty();
         this.pendingLegacyMigration = { bytes };
+        await this.legacyKeyGuard?.noteLegacyImported(copy.etag);
         return bytes;
       }
       await this.ctx.storage.put(META_LAST_CHECKSUM, await db.checksum());
@@ -2314,14 +3119,34 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
      * due and re-arms at the earliest future deadline.
      */
     async alarm(): Promise<void> {
+      // Gateway work waiting for a fresh invocation runs under this alarm
+      // from here on (fresh-invocation.ts). First, before any await.
+      const released = this.freshInvocations.release();
+      this.alarmsRunning += 1;
+      try {
+        await this.alarmTick(released);
+      } finally {
+        this.alarmsRunning -= 1;
+      }
+    }
+
+    /** Alarm handlers in progress (the gate cannot get a new one meanwhile). */
+    private alarmsRunning = 0;
+
+    private async alarmTick(released: number): Promise<void> {
       // Realtime heartbeat first, on the bare object: a round only needs
       // the hibernated sockets and their attachments. When nothing else is
       // due yet, re-arm and return WITHOUT opening the database — that is
       // what lets a user with an open tab cost a few milliseconds every
-      // PING_INTERVAL_MS instead of a resident object.
+      // PING_INTERVAL_MS instead of a resident object. A wake for the gate
+      // only runs the round when it is due.
       const wakeAt = Date.now();
-      const nextPingAt =
-        this.ctx.getWebSockets().length > 0 ? this.realtime.pingTick() : null;
+      let nextPingAt: number | null = null;
+      if (this.ctx.getWebSockets().length > 0) {
+        const due = released > 0 ? this.realtime.nextPingAt() : null;
+        nextPingAt =
+          due !== null && due > wakeAt + 1000 ? due : this.realtime.pingTick();
+      }
       const housekeepingAt =
         await this.ctx.storage.get<number>(META_HOUSEKEEPING_AT);
       // Runs in flight in THIS instance need the keep-alive re-armed; a
@@ -2330,6 +3155,21 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       // exists once the object booted).
       const keepAliveAt = this.runs?.keepAliveDeadline(wakeAt) ?? null;
       const recoveryAt = this.runs?.nextRecoveryAt() ?? null;
+      // An evicted object (no working copy, no housekeeping deadline) with
+      // no socket is only woken for action-card draft retention: prune on
+      // the bare object instead of importing the owner copy, and re-arm.
+      if (
+        !this.db &&
+        nextPingAt === null &&
+        keepAliveAt === null &&
+        recoveryAt === null &&
+        (await this.ctx.storage.get<boolean>(META_RETENTION_WAKE)) === true
+      ) {
+        const next = await this.bareInteractionRetention();
+        if (next !== null) await this.requestAlarm(next);
+        else await this.ctx.storage.delete(META_RETENTION_WAKE);
+        return;
+      }
       if (this.runs && recoveryAt !== null && recoveryAt <= wakeAt + 1000) {
         // A store error here must not reject the alarm: the tick below (or
         // the re-arm) still has to run.
@@ -2353,6 +3193,38 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         );
         return;
       }
+      // A wake armed only to hand gateway work a fresh invocation: when
+      // nothing else is due, re-arm for what is and skip the full tick.
+      if (
+        released > 0 &&
+        housekeepingAt !== undefined &&
+        housekeepingAt > wakeAt + 1000 &&
+        (keepAliveAt === null || keepAliveAt > wakeAt + 1000) &&
+        (recoveryAt === null || recoveryAt > wakeAt + 1000) &&
+        (nextPingAt === null || nextPingAt > wakeAt + 1000)
+      ) {
+        await this.requestAlarm(
+          Math.min(
+            housekeepingAt,
+            keepAliveAt ?? Infinity,
+            recoveryAt ?? Infinity,
+            nextPingAt ?? Infinity,
+          ),
+        );
+        return;
+      }
+      // The same for a bare object (evicted or never booted, so no
+      // housekeeping deadline): the gate's wake must not boot it — the room
+      // turn boots it itself; a group summary needs no user file.
+      if (
+        released > 0 &&
+        !this.db &&
+        housekeepingAt === undefined &&
+        keepAliveAt === null &&
+        recoveryAt === null &&
+        nextPingAt === null
+      )
+        return;
 
       // A full tick from here on. Deadlines armed while it runs (the boot
       // below included) are kept by the housekeeping write at its end.
@@ -2424,6 +3296,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         flushAt: await this.ctx.storage.get<number>(META_FLUSH_AT),
         now,
         idle,
+        waitingForDelegation:
+          (await this.ctx.storage.get<unknown>(
+            META_FLUSH_WAITS_FOR_DELEGATION,
+          )) !== undefined,
       });
       if (flush.action === 'flush') {
         try {
@@ -2433,12 +3309,26 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             `[user-do] flush failed for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
           );
           // `flushOnce` arms the retry on an upload failure; anything that
-          // failed before the upload gets the same retry window here.
-          await this.scheduleFlushRetry(now + FLUSH_RETRY_DELAY_MS);
-          deadlines.push(now + FLUSH_RETRY_DELAY_MS);
+          // failed before the upload gets the same retry window here. A
+          // missing delegation is not retried: the copy waits for one.
+          if (!(err instanceof VfsNoDelegationError)) {
+            await this.scheduleFlushRetry(now + FLUSH_RETRY_DELAY_MS);
+            deadlines.push(now + FLUSH_RETRY_DELAY_MS);
+          }
         }
       } else if (flush.action === 'wait') {
         deadlines.push(Math.max(flush.at, now + 1000));
+      }
+
+      // Plugins' wakes (`onWake`): run when due. A later one is armed after
+      // the eviction decision below: it is no reason to keep an idle copy.
+      let pluginWakeAt: number | null = null;
+      try {
+        pluginWakeAt = await this.pluginWakeTick(now);
+      } catch (err) {
+        console.error(
+          `[user-do] plugin wake tick failed for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
 
       if (this.taskScheduler) {
@@ -2466,6 +3356,37 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             `[user-do] channel housekeeping failed for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
+      }
+
+      // Session history the memory engine does not have yet and no live
+      // trigger is coming for: a few sessions per tick, in the background.
+      // Before the eviction check, so a person who went quiet is uploaded
+      // before their copy goes (its deadline keeps the copy meanwhile).
+      try {
+        const historyAt = await this.historyCatchUp();
+        if (historyAt !== null) deadlines.push(Math.max(historyAt, now + 1000));
+      } catch (err) {
+        console.warn(
+          `[user-do] history catch-up failed for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      // Action cards: look up recorded transactions the chain has not
+      // confirmed yet, close cards claimed and never executed, post the
+      // receipts that are due, drop old cards. It runs after the flush and
+      // the task scheduler (a slow chain RPC must not delay a user's task)
+      // under one wall budget, and before the eviction check (its deadline
+      // keeps the copy). One bad row must not stop what follows, so the tick
+      // is guarded like its neighbours.
+      try {
+        const actionAt = await this.tickActionProposals();
+        if (actionAt !== undefined)
+          deadlines.push(Math.max(actionAt, now + 1000));
+      } catch (err) {
+        console.error(
+          `[user-do] action proposal tick failed for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        deadlines.push(now + 60_000);
       }
 
       // Legacy-blob compaction: one bounded batch per tick until the whole
@@ -2520,6 +3441,22 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         }
       }
 
+      // Action-card drafts past retention: one bounded batch per tick, so a
+      // user who stopped preparing cards still loses expired draft values.
+      // Its follow-up is no reason to keep an idle copy either.
+      if (this.userDid) {
+        try {
+          await new ActionInteractionStore(this.ctx.storage, {
+            oracleDid: this.env.ORACLE_DID,
+            userDid: this.userDid,
+          }).prune();
+        } catch (err) {
+          console.warn(
+            `[action-interactions] retention tick failed for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
       // Idle housekeeping: a user silent for five days loses the cached
       // pages — their file is safe upstream, and we stop paying to store a
       // copy. Never evict while tasks are scheduled: their runs ARE
@@ -2532,12 +3469,17 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         !this.dirty &&
         this.db &&
         deadlines.length === 0 &&
-        (this.runs?.size ?? 0) === 0
+        (this.runs?.size ?? 0) === 0 &&
+        // Gateway work released by this alarm or waiting for the next one
+        // has not booted the object yet (it records no access until then).
+        released === 0 &&
+        this.freshInvocations.pending === 0
       ) {
         const db = this.db;
         const outcome = await evictIdleWorkingCopy({
           ownerCopyIsCurrent: () => this.ownerCopyIsCurrent(db),
-          stillIdle: () => this.stillIdle(db),
+          stillIdle: async () =>
+            this.freshInvocations.pending === 0 && (await this.stillIdle(db)),
           dropHandles: () => this.dropInMemoryState(),
           wipe: () => {
             const wipe = this.wipeWorkingCopy(db);
@@ -2551,19 +3493,40 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         });
         if (outcome === 'evicted') {
           await this.ctx.storage.delete(META_HOUSEKEEPING_AT);
+          // A plugin's pending wake does not outlive the copy: its rows
+          // travel with the owner copy and its next hook resumes the work.
+          await this.ctx.storage.delete(META_PLUGIN_WAKE_AT);
+          // Action-card drafts outlive the working copy: their retention
+          // still needs a wake (handled on the bare object, see alarm()).
+          const retentionAt = await this.interactionRetentionAt();
           // An attached (idle) socket still needs its heartbeat rounds.
-          if (nextPingAt !== null) await this.requestAlarm(nextPingAt);
+          if (nextPingAt !== null)
+            await this.requestAlarm(
+              Math.min(nextPingAt, retentionAt ?? Infinity),
+            );
           // A request that waited on the wipe has booted the object afresh
           // and armed its own deadlines (a task Start's run): keep them.
-          else if (this.initPromise === null)
-            await this.ctx.storage.deleteAlarm();
+          else if (this.initPromise === null) {
+            if (retentionAt !== null) {
+              await this.ctx.storage.put(META_RETENTION_WAKE, true);
+              await this.requestAlarm(retentionAt);
+            } else await this.ctx.storage.deleteAlarm();
+          }
           return;
         }
         if (outcome === 'not-current') {
-          console.warn(
-            `[user-do] ${this.userDid} is idle but the owner copy is not verified current — keeping the working copy`,
-          );
-          deadlines.push(now + FLUSH_RETRY_DELAY_MS);
+          // Waiting for a delegation, the copy stays until one arrives (the
+          // idle horizon below still wakes the object now and then).
+          if (
+            (await this.ctx.storage.get<unknown>(
+              META_FLUSH_WAITS_FOR_DELEGATION,
+            )) === undefined
+          ) {
+            console.warn(
+              `[user-do] ${this.userDid} is idle but the owner copy is not verified current — keeping the working copy`,
+            );
+            deadlines.push(now + FLUSH_RETRY_DELAY_MS);
+          }
         } else {
           console.log(
             `[user-do] ${this.userDid} became active during the idle check — keeping the working copy`,
@@ -2584,6 +3547,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         if (next !== null) deadlines.push(next);
       }
       if (blobSweepPending) deadlines.push(now + 60_000);
+      if (pluginWakeAt !== null)
+        deadlines.push(Math.max(pluginWakeAt, now + 1000));
 
       deadlines.push(now + IDLE_EVICT_MS);
       const housekeeping = Math.min(...deadlines);
@@ -2591,6 +3556,74 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       await this.requestAlarm(
         nextPingAt === null ? housekeeping : Math.min(housekeeping, nextPingAt),
       );
+    }
+
+    /**
+     * A plugin asked to be woken at `at` (`ctx.requestWake`): keep the
+     * earliest requested wake and arm the alarm for it.
+     */
+    private async requestPluginWake(at: number): Promise<void> {
+      if (!Number.isFinite(at)) return;
+      const when = Math.max(Math.ceil(at), Date.now() + 1000);
+      const stored = await this.ctx.storage.get<number>(META_PLUGIN_WAKE_AT);
+      if (typeof stored === 'number' && stored <= when) return;
+      await this.ctx.storage.put(META_PLUGIN_WAKE_AT, when);
+      await this.requestHousekeeping(when);
+    }
+
+    /**
+     * The plugins' wake, in a full housekeeping tick: when the requested
+     * wake came due, clear it and call each plugin's `onWake` (bounded, a
+     * failure logged). Returns the wake still requested (a future one, or
+     * one a hook asked for again), or null.
+     */
+    private async pluginWakeTick(now: number): Promise<number | null> {
+      // An oracle with no `onWake` plugin never reads the key.
+      const plugins = this.core.plugins.filter(
+        (plugin) => typeof plugin.onWake === 'function',
+      );
+      if (plugins.length === 0) return null;
+      const at = await this.ctx.storage.get<number>(META_PLUGIN_WAKE_AT);
+      if (typeof at !== 'number') return null;
+      if (at > now + 1000) return at;
+      await this.ctx.storage.delete(META_PLUGIN_WAKE_AT);
+      const userDid = this.userDid;
+      if (userDid) {
+        const ctx = await this.pluginHookContext(
+          {
+            identity: { userDid },
+            message: '',
+            sessionId: '',
+            client: 'matrix',
+            requestId: crypto.randomUUID(),
+          },
+          undefined,
+          new AbortController().signal,
+        );
+        for (const plugin of ctx ? plugins : []) {
+          if (!ctx) break;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.resolve(plugin.onWake?.(ctx)),
+              new Promise((_, reject) => {
+                timer = setTimeout(
+                  () => reject(new Error('timed out')),
+                  PLUGIN_WAKE_TIMEOUT_MS,
+                );
+              }),
+            ]);
+          } catch (err) {
+            console.warn(
+              `[user-do] plugin ${plugin.name}: onWake failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      }
+      const next = await this.ctx.storage.get<number>(META_PLUGIN_WAKE_AT);
+      return typeof next === 'number' ? next : null;
     }
 
     /**
@@ -2724,6 +3757,164 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
 
     // ── RPC surface (contracts.ts UserOracleObject) ───────────────────────
 
+    private async interactionStore(
+      identity: TurnIdentity,
+      sessionId: string,
+      options: { recordAccess?: boolean } = {},
+    ) {
+      await this.ready(identity, options);
+      if (
+        this.userDid !== identity.userDid ||
+        !(await this.sessions?.getSession(sessionId))
+      )
+        throw new ActionInteractionError(404, 'not_found', 'Session not found');
+      return new ActionInteractionStore(this.ctx.storage, {
+        oracleDid: this.env.ORACLE_DID,
+        userDid: identity.userDid,
+      });
+    }
+
+    async readActionInteractionTask(
+      identity: TurnIdentity,
+      sessionId: string,
+      taskId: string,
+    ) {
+      return interactionOutcome(async () => {
+        // The task scheduler needs a booted object, but an open task card polls every 15 s:
+        // the poll is not activity, so it never keeps an idle object from being evicted.
+        await this.interactionStore(identity, sessionId, {
+          recordAccess: false,
+        });
+        const task = this.taskScheduler
+          ? await readTaskCard(this.taskScheduler.surface, taskId)
+          : null;
+        if (!task)
+          throw new ActionInteractionError(404, 'not_found', 'Task not found');
+        return JSON.stringify({ task });
+      });
+    }
+
+    /**
+     * The draft store without a boot: the object is addressed by the
+     * caller's DID, and the stored binding is checked against it.
+     */
+    private async bareInteractionStore(identity: TurnIdentity) {
+      const bound =
+        this.userDid ?? (await this.ctx.storage.get<string>(META_USER_DID));
+      if (bound && bound !== identity.userDid)
+        throw new ActionInteractionError(404, 'not_found', 'Owner not found');
+      return new ActionInteractionStore(this.ctx.storage, {
+        oracleDid: this.env.ORACLE_DID,
+        userDid: identity.userDid,
+      });
+    }
+
+    async checkDispatch(identity: TurnIdentity, input: CheckDispatch) {
+      return interactionOutcome(async () => {
+        // Runs before every bid, claim-block and approval effect: no boot, as in checkClaimDispatch.
+        const store = await this.bareInteractionStore(identity);
+        return JSON.stringify(await store.checkDispatch(input));
+      });
+    }
+
+    async checkClaimDispatch(
+      identity: TurnIdentity,
+      input: CheckClaimDispatch,
+    ) {
+      return interactionOutcome(async () => {
+        // Every Portal claim calls this, Companion user or not, so it must
+        // not boot the object (gateway, signer, SQLite, owner-copy import):
+        // it only reads and writes a few keys. The object is addressed by
+        // the caller's DID; the stored binding is checked without a boot.
+        const store = await this.bareInteractionStore(identity);
+        return JSON.stringify(await store.checkClaimDispatch(input));
+      });
+    }
+
+    /** When stored action-card drafts next need retention, if any are kept. */
+    private async interactionRetentionAt(): Promise<number | null> {
+      const userDid =
+        this.userDid ?? (await this.ctx.storage.get<string>(META_USER_DID));
+      if (!userDid) return null;
+      return new ActionInteractionStore(this.ctx.storage, {
+        oracleDid: this.env.ORACLE_DID,
+        userDid,
+      })
+        .nextRetentionAt()
+        .catch(() => null);
+    }
+
+    /** One retention pass on an un-booted object; returns the next due time. */
+    private async bareInteractionRetention(): Promise<number | null> {
+      const userDid = await this.ctx.storage.get<string>(META_USER_DID);
+      if (!userDid) return null;
+      const store = new ActionInteractionStore(this.ctx.storage, {
+        oracleDid: this.env.ORACLE_DID,
+        userDid,
+      });
+      try {
+        await store.prune();
+      } catch (err) {
+        console.warn(
+          `[action-interactions] retention on an evicted object failed for ${userDid}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return Date.now() + 60 * 60 * 1000;
+      }
+      const next = await store.nextRetentionAt().catch(() => null);
+      // A backlog larger than one pass resumes a minute later.
+      return next === null ? null : Math.max(next, Date.now() + 60_000);
+    }
+
+    /** Drafts of a deleted chat, in bounded batches. */
+    private async forgetInteractions(userDid: string, sessionId: string) {
+      const store = new ActionInteractionStore(this.ctx.storage, {
+        oracleDid: this.env.ORACLE_DID,
+        userDid,
+      });
+      while ((await store.forgetSession(sessionId)) > 0);
+    }
+
+    async actionInteraction(
+      identity: TurnIdentity,
+      command: InteractionCommand,
+    ) {
+      return interactionOutcome(async () => {
+        const store = await this.interactionStore(
+          identity,
+          command.input.sessionId,
+        );
+        if (
+          command.kind === 'prepare' &&
+          command.input.owner.kind === 'task' &&
+          !(await this.taskScheduler?.surface.get(command.input.owner.taskId))
+        )
+          throw new ActionInteractionError(404, 'not_found', 'Task not found');
+        return JSON.stringify(await store.command(command));
+      });
+    }
+
+    async readActionInteraction(
+      identity: TurnIdentity,
+      sessionId: string,
+      id?: string,
+      references = false,
+    ) {
+      return interactionOutcome(async () => {
+        // Card polls never boot the object or count as activity: they read a
+        // few keys, so an open card neither imports an evicted owner copy nor
+        // keeps an idle object alive. A deleted chat's drafts are deleted
+        // with it, so no session lookup is needed to hide them.
+        const store = await this.bareInteractionStore(identity);
+        return JSON.stringify(
+          await (id
+            ? store.read(id, sessionId)
+            : references
+              ? store.listReferences(sessionId)
+              : store.list(sessionId)),
+        );
+      });
+    }
+
     async createSession(
       identity: TurnIdentity,
       o: { roomId?: string; sessionId?: string; markerTxnId?: string } = {},
@@ -2802,61 +3993,138 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       return toSummary(row);
     }
 
+    private async readyChannel(identity: TurnIdentity): Promise<void> {
+      if (identity.ucanDelegation)
+        throw new ChannelError(
+          403,
+          'Channel grants cannot become tool authority',
+          'channel_grant_not_tool_authority',
+        );
+      // The shell (the only caller) checked the binding just before.
+      // The 900 s margin is checked by admission, for a NEW request only
+      // (and again as its run starts): a poll of a run that exists
+      // answers its status whatever the delegation's state. Before a
+      // COLD object boots, though, a delegation must be live (present,
+      // unexpired): the boot may load the owner copy under it, and a user
+      // without one must get `delegation_required`, not a boot failure.
+      // Hydration reads the stored copy, then the deposited room state
+      // (re-read when the stored copy is inside the margin).
+      if (!this.db) {
+        const live = (): boolean => {
+          const held = this.delegations.get(identity.userDid);
+          return (
+            Boolean(held?.raw) &&
+            (typeof held?.expiration !== 'number' ||
+              held.expiration > Math.floor(Date.now() / 1000))
+          );
+        };
+        if (!live())
+          await this.hydrateDelegation(identity.userDid, {
+            minRemainingSeconds: CHANNEL_DELEGATION_MIN_REMAINING_SECONDS,
+          });
+        if (!live()) throw delegationRequiredError();
+      }
+      try {
+        await this.ready(identity);
+      } catch (error) {
+        // A delegation that lacks the file-storage grant over
+        // `/.oracles` cannot load the owner copy: the user must
+        // authorize again, exactly as without a delegation. (Boot throws
+        // the failure as its RPC envelope, so it is parsed, not matched
+        // by class.)
+        if (parseOwnerCopyFailure(error)?.code === 'NO_VFS_DELEGATION')
+          throw delegationRequiredError();
+        throw error;
+      }
+    }
+
+    async channelControl(
+      identity: TurnIdentity,
+      input: ChannelControlInput,
+      requestHash: string,
+    ): Promise<ChannelControlOutcome> {
+      try {
+        await this.readyChannel(identity);
+        return {
+          ok: true,
+          result: await this.channelTurns!.control(
+            identity,
+            input,
+            requestHash,
+          ),
+        };
+      } catch (error) {
+        const refusal =
+          error instanceof ChannelError ? error : classifyChannelFailure(error);
+        if (refusal) return channelErrorOutcome(refusal);
+        throw error;
+      }
+    }
+
     async channelTurn(
       identity: TurnIdentity,
       input: ChannelTurnInput,
       requestHash: string,
     ): Promise<ChannelTurnOutcome> {
       try {
-        if (identity.ucanDelegation)
-          throw new ChannelError(
-            403,
-            'Channel grants cannot become tool authority',
-            'channel_grant_not_tool_authority',
-          );
-        // The shell (the only caller) checked the binding just before.
-        // The 900 s margin is checked by admission, for a NEW request only
-        // (and again as its run starts): a poll of a run that exists
-        // answers its status whatever the delegation's state. Before a
-        // COLD object boots, though, a delegation must be live (present,
-        // unexpired): the boot may load the owner copy under it, and a user
-        // without one must get `delegation_required`, not a boot failure.
-        // Hydration reads the stored copy, then the deposited room state
-        // (re-read when the stored copy is inside the margin).
-        if (!this.db) {
-          const live = (): boolean => {
-            const held = this.delegations.get(identity.userDid);
-            return (
-              Boolean(held?.raw) &&
-              (typeof held?.expiration !== 'number' ||
-                held.expiration > Math.floor(Date.now() / 1000))
-            );
-          };
-          if (!live())
-            await this.hydrateDelegation(identity.userDid, {
-              minRemainingSeconds: CHANNEL_DELEGATION_MIN_REMAINING_SECONDS,
-            });
-          if (!live()) throw delegationRequiredError();
-        }
-        try {
-          await this.ready(identity);
-        } catch (error) {
-          // A delegation that lacks the file-storage grant over
-          // `/.oracles` cannot load the owner copy: the user must
-          // authorize again, exactly as without a delegation. (Boot throws
-          // the failure as its RPC envelope, so it is parsed, not matched
-          // by class.)
-          if (parseOwnerCopyFailure(error)?.code === 'NO_VFS_DELEGATION')
-            throw delegationRequiredError();
-          throw error;
-        }
+        await this.readyChannel(identity);
         return {
           ok: true,
-          result: await this.channelTurns!.submit(identity, input, requestHash),
+          result: await this.withActionOutcomes(
+            identity.userDid,
+            await this.channelTurns!.submit(identity, input, requestHash),
+          ),
         };
       } catch (error) {
         // A failure retrying cannot fix (the room refused the oracle, the
         // file storage rejected it) is a final refusal, not a 503.
+        const refusal =
+          error instanceof ChannelError ? error : classifyChannelFailure(error);
+        if (refusal) return channelErrorOutcome(refusal);
+        throw error;
+      }
+    }
+
+    /**
+     * One page of a web binding's conversations (`POST /channels/history`),
+     * read from this object's SQLite only: the binding's own sessions, their
+     * messages and the Reply Plans of runs still kept. The shell verified
+     * the history grant and checked the binding with the Auth Hub. Answers
+     * the page as JSON text (a plain copy across RPC).
+     */
+    async channelHistory(
+      identity: TurnIdentity,
+      input: ChannelHistoryInput,
+    ): Promise<ChannelHistoryOutcome> {
+      try {
+        if (
+          identity.channel?.bindingId !== input.bindingId ||
+          identity.channel.bindingRevision !== input.bindingRevision ||
+          identity.channel.provider !== input.provider
+        )
+          throw new ChannelError(
+            403,
+            'Channel identity does not match this request',
+            'identity_mismatch',
+          );
+        await this.readyChannel(identity);
+        const turns = this.channelTurns!;
+        const page = await readChannelHistory(input, {
+          rows: this.saver!,
+          ownedSessions: () => turns.ownedSessions(input),
+          replies: (sessionId, messageIds) =>
+            turns.historyReplies(input.bindingId, sessionId, messageIds),
+          runs: (sessionId, requestIds) =>
+            turns.historyRuns(input.bindingId, sessionId, requestIds),
+        });
+        return {
+          ok: true,
+          json: JSON.stringify(page),
+          items: page.items.length,
+          plans: page.items.filter((item) => 'plan' in item && item.plan)
+            .length,
+        };
+      } catch (error) {
         const refusal =
           error instanceof ChannelError ? error : classifyChannelFailure(error);
         if (refusal)
@@ -2868,6 +4136,62 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           };
         throw error;
       }
+    }
+
+    /**
+     * One file the person sent, or one document the oracle made, in a web
+     * binding's history (`POST /channels/media`, `channels/media.ts`): the
+     * shell verified the grant and checked the binding with the Auth Hub.
+     * One read per object at a time: a second is `429 busy` at once, before
+     * any boot or SQL. The slot is held until the read has ended (for a
+     * file, the body's last byte, a failure, the deadline or a cancel).
+     */
+    async channelMedia(
+      identity: TurnIdentity,
+      input: ChannelMediaInput,
+    ): Promise<ChannelMediaOutcome> {
+      return serveChannelMedia(input.query, {
+        slot: this.mediaReads,
+        prepare: async () => {
+          if (
+            identity.channel?.bindingId !== input.bindingId ||
+            identity.channel.bindingRevision !== input.bindingRevision ||
+            identity.channel.provider !== input.provider
+          )
+            throw new ChannelError(
+              403,
+              'Channel identity does not match this request',
+              'identity_mismatch',
+            );
+          try {
+            await this.readyChannel(identity);
+          } catch (error) {
+            throw (
+              (error instanceof ChannelError
+                ? error
+                : classifyChannelFailure(error)) ?? error
+            );
+          }
+          const turns = this.channelTurns!;
+          const links = this.channelAttachmentLinks!;
+          const sessions = this.sessions!;
+          return {
+            ownsSession: (sessionId) =>
+              turns.bindingOwnsSession(input, sessionId),
+            fileRoomCopy: (sessionId, ref) =>
+              links.roomCopy(sessionId, ref, input.bindingId),
+            sessionRoom: async (sessionId) =>
+              (await sessions.getSession(sessionId))?.roomId ?? undefined,
+            // Only for a room copy recorded before its media info was kept:
+            // the one call on the shared gateway object, the event's JSON.
+            eventMediaInfo: (roomId, eventId, timeoutMs) =>
+              this.gateway.eventMediaInfo(roomId, eventId, { timeoutMs }),
+            openMedia: (mxc, signal) => this.openMatrixMedia(mxc, signal),
+            decryptor: (file) => createAttachmentDecryptor(file),
+            artifact: async (artifactId) => this.artifacts?.get(artifactId),
+          };
+        },
+      });
     }
 
     /**
@@ -2894,7 +4218,603 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       const result = await this.channelTurns.poll(identity, input, requestHash);
       if (!result) return null;
       await this.recordAccess();
-      return { ok: true, result };
+      return {
+        ok: true,
+        result: await this.withActionOutcomes(identity.userDid, result),
+      };
+    }
+
+    private async withActionOutcomes(
+      ownerDid: string,
+      result: ChannelTurnResponse,
+    ): Promise<ChannelTurnResponse> {
+      if (result.status !== 'finished') return result;
+      const actionOutcomes = [];
+      let attempted = false;
+      // Each store on its own: the other one failing to open must not hide
+      // this one's cards from the poll.
+      const store = this.actionProposals;
+      if (store)
+        for (const proposal of await store.forRun(
+          ownerDid,
+          result.sessionId,
+          result.runId,
+        )) {
+          const refreshed: Awaited<ReturnType<typeof refreshActionProposal>> =
+            attempted
+              ? { proposal, attempted: false }
+              : await refreshActionProposal(
+                  store,
+                  proposal,
+                  this.actionProposalRpc(proposal),
+                );
+          attempted ||= refreshed.attempted;
+          actionOutcomes.push(actionOutcome(refreshed.proposal));
+        }
+      const topics = this.topicProposals;
+      if (topics) {
+        let cards: TopicActionProposal[] = [];
+        try {
+          cards = await topics.forRun(ownerDid, result.sessionId, result.runId);
+        } catch (error) {
+          console.error(
+            `[topic-actions] cards of run ${result.runId} unreadable: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        for (const proposal of cards) {
+          let refreshed = proposal;
+          // A card whose reference row this build cannot read is reported as
+          // it stands and taken off the verification schedule; the turn
+          // result is not failed over it.
+          try {
+            const refs = await topics.references(ownerDid, proposal.id);
+            if (
+              !attempted &&
+              refs.length &&
+              (await topics.claimVerification(ownerDid, proposal.id))
+            ) {
+              attempted = true;
+              refreshed = await reconcileTopicReferences(
+                topics,
+                proposal,
+                { v: 2, references: refs },
+                this.topicVerificationContext(proposal),
+                true,
+              );
+            }
+          } catch (error) {
+            await topics.quarantineVerification(ownerDid, proposal.id, error);
+          }
+          actionOutcomes.push(topicActionOutcome(refreshed));
+        }
+      }
+      if (attempted) {
+        this.markDirty();
+        await this.requestHousekeeping(Date.now() + 1000);
+      }
+      // The gateway parses with @ixo/action-protocol 0.4.1, whose bank
+      // receipt is exact: the 0.5.0 `denom`/`amountBaseUnits` fields are
+      // dropped here (the owner-facing amount line comes from
+      // hub_action_status instead), so the emitted shape stays 0.4.1. Every
+      // other receipt goes as Auth Hub signed it, a failure's `detail`
+      // included: the gateway confirms an outcome by comparing the whole
+      // receipt with Auth Hub's copy. Only what the model sees drops it.
+      const hubActionOutcomes = (
+        await this.hubOutcomesForRun(ownerDid, result.sessionId, result.runId)
+      ).map((outcome) => ({ ...outcome, receipt: v1Receipt(outcome.receipt) }));
+      return {
+        ...result,
+        ...(actionOutcomes.length ? { actionOutcomes } : {}),
+        ...(hubActionOutcomes.length ? { hubActionOutcomes } : {}),
+      };
+    }
+
+    /** `hub_action_options` and a chain transaction's bank steps: version 3, with the owner's tokens. */
+    private async hubActionOptions(
+      input: {
+        ownerDid: string;
+        provider: string;
+        bindingId: string;
+        bindingRevision: number;
+      },
+      bindingChecked = false,
+    ): Promise<HubActionOptionsV3> {
+      const client = this.hubActionClient;
+      if (!client || input.ownerDid !== this.userDid)
+        throw new Error('Hub action options are unavailable for this owner');
+      return this.readHubOptions(input, bindingChecked, (binding) =>
+        client.options(binding),
+      );
+    }
+
+    /**
+     * Read the owner's options for the trusted binding (validated here
+     * unless the caller already validated it in this same call) and keep
+     * the read for the Gmail connection check.
+     */
+    private async readHubOptions<
+      T extends HubActionOptionsV2 | HubActionOptionsV3,
+    >(
+      input: {
+        ownerDid: string;
+        provider: string;
+        bindingId: string;
+        bindingRevision: number;
+      },
+      bindingChecked: boolean,
+      read: (binding: {
+        bindingId: string;
+        bindingRevision: number;
+      }) => Promise<T>,
+    ): Promise<T> {
+      if (!bindingChecked) await this.assertHubBinding(input);
+      const options = await read(input);
+      if (
+        options.ownerDid !== input.ownerDid ||
+        options.bindingId !== input.bindingId ||
+        options.bindingRevision !== input.bindingRevision
+      )
+        throw new Error(
+          'Hub action options do not match this owner and binding',
+        );
+      this.lastHubOptions = { value: options, at: Date.now() };
+      return options;
+    }
+
+    private async assertHubBinding(input: {
+      ownerDid: string;
+      provider: string;
+      bindingId: string;
+      bindingRevision: number;
+    }): Promise<void> {
+      await assertActiveChannelBinding(
+        {
+          userDid: input.ownerDid,
+          channel: {
+            provider: input.provider,
+            bindingId: input.bindingId,
+            bindingRevision: input.bindingRevision,
+          },
+        },
+        this.env,
+      );
+    }
+
+    /**
+     * Only a run an inbound channel message started may prepare a review:
+     * a scheduled or background run has no user asking for it. Checked
+     * before any Hub read.
+     */
+    private async assertHubTurnOrigin(input: {
+      ownerDid: string;
+      sessionId: string;
+      runId: string;
+    }): Promise<void> {
+      const record = await this.runStore?.get(input.runId);
+      const turn = record
+        ? (JSON.parse(record.request) as StoredRunRequest).turn
+        : null;
+      if (
+        !turn ||
+        turn.client !== 'channel' ||
+        !turn.channel?.remoteMessageRef ||
+        turn.identity.userDid !== input.ownerDid ||
+        turn.sessionId !== input.sessionId ||
+        turn.sessionId.startsWith(SYNTHETIC_SESSION_PREFIX)
+      )
+        throw new HubActionRefused(
+          'limit',
+          'Reviews are prepared only in reply to a message from the user.',
+        );
+    }
+
+    /**
+     * A Gmail operation that names a connection must name one the owner's
+     * options list (service, id and label), from the last
+     * `hub_action_options` read when it is recent, else a fresh one. One
+     * Gmail send in flight per mailbox: while an earlier send to the same
+     * connection or account label is authorized, submitted or unknown, a
+     * new one is refused with that action's id.
+     */
+    private async assertGmailOperationAllowed(input: {
+      ownerDid: string;
+      provider: string;
+      bindingId: string;
+      bindingRevision: number;
+      operation: ActionOperationV1;
+    }): Promise<void> {
+      const operation = input.operation;
+      if (
+        operation.kind !== 'gmail.message.send.v1' &&
+        operation.kind !== 'gmail.disconnect.v1'
+      )
+        return;
+      const cached = this.lastHubOptions ?? null;
+      const options =
+        cached &&
+        Date.now() - cached.at < HUB_OPTIONS_REUSE_MS &&
+        cached.value.ownerDid === input.ownerDid &&
+        cached.value.bindingId === input.bindingId &&
+        cached.value.bindingRevision === input.bindingRevision
+          ? cached.value
+          : await this.readHubOptions(input, true, (binding) =>
+              this.hubActionClient!.connectionOptions(binding),
+            );
+      if (
+        !options.connections.some(
+          (c) =>
+            c.service === 'gmail' &&
+            c.id === operation.connectionId &&
+            c.label === operation.accountLabel,
+        )
+      )
+        throw new HubActionRefused(
+          'refused',
+          "That Gmail connection is not one of this owner's; read hub_action_options and use a listed connection.",
+        );
+      if (operation.kind !== 'gmail.message.send.v1') return;
+      const prior = await this.hubActionStore?.gmailSendInFlight(
+        input.ownerDid,
+        operation.connectionId,
+        operation.accountLabel,
+      );
+      if (prior)
+        throw new HubActionRefused(
+          'refused',
+          `An earlier email from this mailbox (action ${prior}) is still in flight or unconfirmed; wait for its outcome, or ask the owner to check Gmail's Sent folder, before preparing another.`,
+          prior,
+        );
+    }
+
+    /** The Hub's capabilities, cached per object for `HUB_CAPABILITIES_CACHE_MS`. */
+    private async cachedHubCapabilities(
+      timeoutMs?: number,
+    ): Promise<ActionCapabilitiesV1> {
+      const client = this.hubActionClient;
+      if (!client) throw new Error('Hub actions are unavailable');
+      const now = Date.now();
+      const cached = this.hubCapabilities ?? null;
+      if (cached && now - cached.at < HUB_CAPABILITIES_CACHE_MS)
+        return cached.value;
+      try {
+        const value = await client.capabilities(timeoutMs);
+        this.hubCapabilities = { value, at: Date.now() };
+        this.hubCapabilitiesFailure = null;
+        return value;
+      } catch (error) {
+        this.hubCapabilitiesFailure = { error, at: Date.now() };
+        throw error;
+      }
+    }
+
+    /**
+     * The capabilities for a turn's tool list: the cached ones while fresh;
+     * else one read with `HUB_TURN_CAPABILITIES_TIMEOUT_MS`, shared by
+     * concurrent turns and not repeated within
+     * `HUB_CAPABILITIES_FAILURE_CACHE_MS` of a failed read. While reads
+     * fail, the last capabilities read are answered (the Hub enforces its
+     * own on every prepare); with none, the failure.
+     */
+    private async turnHubCapabilities(): Promise<ActionCapabilitiesV1> {
+      const cached = this.hubCapabilities;
+      if (cached && Date.now() - cached.at < HUB_CAPABILITIES_CACHE_MS)
+        return cached.value;
+      const failure = this.hubCapabilitiesFailure;
+      if (
+        failure &&
+        Date.now() - failure.at < HUB_CAPABILITIES_FAILURE_CACHE_MS
+      ) {
+        if (cached) return cached.value;
+        throw failure.error;
+      }
+      this.hubTurnCapabilitiesRead ??= this.cachedHubCapabilities(
+        HUB_TURN_CAPABILITIES_TIMEOUT_MS,
+      ).finally(() => {
+        this.hubTurnCapabilitiesRead = null;
+      });
+      try {
+        return await this.hubTurnCapabilitiesRead;
+      } catch (error) {
+        if (cached) return cached.value;
+        throw error;
+      }
+    }
+
+    /**
+     * `checked`: the chain-transaction path already ran the turn-origin refusal and
+     * validated the binding in this same call.
+     */
+    private async requestHubAction(
+      input: {
+        ownerDid: string;
+        sessionId: string;
+        runId: string;
+        requestId: string;
+        provider: string;
+        bindingId: string;
+        bindingRevision: number;
+        requestKey: string;
+        operation: ActionOperationV1;
+      },
+      checked = false,
+    ) {
+      const store = this.hubActionStore;
+      const client = this.hubActionClient;
+      if (!store || !client || input.ownerDid !== this.userDid)
+        throw new Error('Hub actions are unavailable for this channel');
+      if (!checked) {
+        await this.assertHubTurnOrigin(input);
+        await this.assertHubBinding(input);
+      }
+      await this.assertGmailOperationAllowed(input);
+      const reference = await prepareHubAction(
+        {
+          capabilities: () => this.cachedHubCapabilities(),
+          request: (body) => client.request(body),
+        },
+        {
+          reserve: async (origin, operation, expiresAt) => {
+            const reserved = await store.reserve(origin, operation, expiresAt);
+            this.markDirty();
+            return reserved;
+          },
+          record: (origin, reference) => store.record(origin, reference),
+          byRequestKey: (key) => store.byRequestKey(key),
+        },
+        input,
+      );
+      this.markDirty();
+      return reference;
+    }
+
+    /**
+     * One chain transaction of the model's messages. The network is the
+     * account's capability, the chain id this Worker's own for that
+     * network; the signer and the owner's identity in the messages come
+     * from the owner's DID (`chainTxOperation`). The model names none of
+     * them. Bank steps name a listed token and a display amount, stake
+     * steps an amount of IXO: with at least one of either, the owner's
+     * options are read once, fresh (the balances must be current), and each
+     * amount is converted to base units and checked against the listed
+     * balance (`chainTxAmountsInBaseUnits`). A new group proposal's coin
+     * send of another token than IXO reads them too, for the token's
+     * decimals only. No fee is sent: the Hub simulates gas and sets it.
+     */
+    private async chainTransactionHubAction(input: {
+      ownerDid: string;
+      sessionId: string;
+      runId: string;
+      requestId: string;
+      provider: string;
+      bindingId: string;
+      bindingRevision: number;
+      requestKey: string;
+      messages: ChainTxMessageInput[];
+      memo: string;
+    }) {
+      if (!this.hubActionStore || input.ownerDid !== this.userDid)
+        throw new Error('Hub actions are unavailable for this channel');
+      await this.assertHubTurnOrigin(input);
+      await this.assertHubBinding(input);
+      const capabilities = await this.cachedHubCapabilities();
+      if (
+        !capabilities.network ||
+        !capabilities.chainTx ||
+        !capabilities.operations.includes('ixo.chain.tx.v1')
+      )
+        throw new HubActionRefused(
+          'refused',
+          'Chain transactions are not enabled for this oracle account; retrying or changing the fields will not help.',
+        );
+      const chainId = chainIdsFromConfig(chainIdConfigSchema.parse(this.env))[
+        HUB_NETWORK_CHAIN[capabilities.network]
+      ];
+      const tokens = chainTxNeedsTokenList(input.messages)
+        ? ((await this.hubActionOptions(input, true)).transfer?.tokens ?? null)
+        : null;
+      const operation = chainTxOperation({
+        ownerDid: input.ownerDid,
+        chainId,
+        network: capabilities.network,
+        memo: input.memo,
+        messages: chainTxAmountsInBaseUnits(input.messages, tokens),
+      });
+      return this.requestHubAction({ ...input, operation }, true);
+    }
+
+    /**
+     * `ctx.hubActions.status` (and `hub_action_status`): Auth Hub's review
+     * and operation status, the outcome and, for a bank send, the
+     * owner-facing line (amount from the token stored at preparation). An
+     * action this object never prepared is `held: false`, without a Hub
+     * read.
+     */
+    private async hubActionStatusForTool(
+      ownerDid: string,
+      actionId: string,
+      opts: { timeoutMs?: number } = {},
+    ): Promise<HubActionStatusRead> {
+      const read = await this.statusHubAction(
+        ownerDid,
+        actionId,
+        opts.timeoutMs,
+      );
+      if (!read)
+        return {
+          held: false,
+          reviewStatus: null,
+          operationStatus: null,
+          outcome: null,
+          summary: null,
+        };
+      const token = read.outcome
+        ? await this.hubActionStore!.token(ownerDid, actionId)
+        : null;
+      return {
+        held: true,
+        reviewStatus: read.reviewStatus,
+        operationStatus: read.operationStatus,
+        outcome: read.outcome,
+        summary: read.outcome
+          ? bankReceiptSummary(read.outcome.receipt, token)
+          : null,
+      };
+    }
+
+    /**
+     * One authenticated status read of a held action (null: not held), its
+     * outcome recorded when new. An outcome for another revision than the
+     * one Auth Hub reports is not taken (`outcome: null`).
+     */
+    private async statusHubAction(
+      ownerDid: string,
+      actionId: string,
+      timeoutMs?: number,
+    ): Promise<{
+      reviewStatus: HubReviewStatus;
+      operationStatus: HubOperationStatus;
+      outcome: ActionOutcomeV1 | null;
+    } | null> {
+      const held = await this.hubActionStore?.get(ownerDid, actionId);
+      if (!held || !this.hubActionClient) return null;
+      const status = await this.hubActionClient.status(actionId, timeoutMs);
+      if (
+        status.ownerDid !== ownerDid ||
+        canonicalJson(status.reference) !== canonicalJson(held.reference)
+      )
+        throw new Error('Hub status does not match the prepared action');
+      const read = {
+        reviewStatus: status.reviewStatus,
+        operationStatus: status.operationStatus,
+      };
+      if (status.outcome) {
+        if (
+          status.revision !== status.outcome.authorizedRevision ||
+          status.digest !== status.outcome.authorizedDigest
+        )
+          return { ...read, outcome: null };
+        if (await this.hubActionStore!.recordOutcome(status.outcome))
+          this.markDirty();
+      }
+      return { ...read, outcome: status.outcome };
+    }
+
+    /**
+     * The run's Hub outcomes for a channel poll: stored outcomes first
+     * (callback-delivered ones included, so a Hub outage hides nothing
+     * already known), then at most ONE status refresh per poll, only for an
+     * action with no terminal outcome whose backoff (15 s doubling to
+     * 10 min) has passed, with a 3 s timeout. The newer outcome by
+     * sequence wins.
+     */
+    private async hubOutcomesForRun(
+      ownerDid: string,
+      sessionId: string,
+      runId: string,
+    ): Promise<ActionOutcomeV1[]> {
+      const store = this.hubActionStore;
+      if (!store) return [];
+      const now = Date.now();
+      let refreshed = false;
+      const current: ActionOutcomeV1[] = [];
+      for (const row of await store.runState(ownerDid, sessionId, runId)) {
+        let latest = row.latest;
+        if (
+          !refreshed &&
+          this.hubActionClient &&
+          !(latest && TERMINAL_HUB_STATUSES.has(latest.status)) &&
+          row.nextCheckAt <= now &&
+          row.reference.expiresAt * 1000 + HUB_CHECK_AFTER_EXPIRY_MS > now
+        ) {
+          refreshed = true;
+          // The attempt is spent before the read: a Hub that hangs is
+          // asked again only after the backoff.
+          await store.scheduleCheck(row.reference.id, row.checkAttempts);
+          // The schedule is SQLite state the owner copy must carry (else a
+          // restored copy asks the Hub again at once). Only a poll that
+          // refreshed writes it, at most one per poll.
+          this.markDirty();
+          try {
+            const fresh = (
+              await this.statusHubAction(
+                ownerDid,
+                row.reference.id,
+                HUB_POLL_TIMEOUT_MS,
+              )
+            )?.outcome;
+            if (fresh && (!latest || fresh.sequence > latest.sequence))
+              latest = fresh;
+          } catch (error) {
+            console.warn(
+              `[hub-actions] status recovery unavailable for ${row.reference.id}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+        if (latest) current.push(latest);
+      }
+      return current;
+    }
+
+    async recordHubActionOutcome(input: ActionOutcomeV1): Promise<void> {
+      if (this.env.HUB_ACTIONS_ENABLED !== 'true')
+        throw new Error('Hub actions disabled');
+      // A Hub callback is not the user: it must not count as access (that
+      // would delay idle eviction).
+      await this.ready({ userDid: input.ownerDid }, { recordAccess: false });
+      const held = await this.hubActionStore?.get(
+        input.ownerDid,
+        input.reference.id,
+      );
+      if (!held || !this.hubActionClient) throw new Error('Unknown Hub action');
+      if (canonicalJson(input.reference) !== canonicalJson(held.reference))
+        throw new Error('Hub outcome does not match the prepared action');
+      // A replay of an outcome already confirmed and stored (a Hub retry,
+      // a callback delivered twice) is acknowledged without a Hub read.
+      const stored = await this.hubActionStore!.outcomeAt(
+        input.ownerDid,
+        input.reference.id,
+        input.sequence,
+      );
+      if (stored && sameHubOutcome(stored, input)) return;
+      const remote = await this.hubActionClient.status(input.reference.id);
+      if (
+        !remote.outcome ||
+        remote.ownerDid !== input.ownerDid ||
+        canonicalJson(remote.reference) !== canonicalJson(held.reference) ||
+        remote.outcome.sequence < input.sequence ||
+        (remote.outcome.sequence === input.sequence &&
+          !sameHubOutcome(remote.outcome, input))
+      )
+        throw new Error(
+          'Hub outcome was not confirmed by authenticated status',
+        );
+      if (await this.hubActionStore!.recordOutcome(remote.outcome))
+        this.markDirty();
+    }
+
+    async ownerCallback(
+      ownerDid: string,
+      plugin: string,
+      call: { key: string; body: string },
+    ): Promise<{
+      status: 200 | 400 | 404 | 410 | 503;
+      body?: Record<string, string>;
+    }> {
+      // A callback is not the user: it must not delay idle eviction.
+      await this.ready({ userDid: ownerDid }, { recordAccess: false });
+      const handler = this.core.plugins.find(
+        (p) => p.name === plugin && typeof p.handleOwnerCallback === 'function',
+      );
+      if (!handler?.handleOwnerCallback || !this.db) return { status: 404 };
+      return handler.handleOwnerCallback(
+        { key: call.key, body: call.body },
+        {
+          ownerDid,
+          kv: new SqliteUserKv(this.db),
+          config: this.core.validatedEnv,
+          logger: console,
+        },
+      );
     }
 
     async listSessions(
@@ -2987,10 +4907,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       // now and let the background indexer read the snapshot.
       const doomed = await this.sessions!.getSession(sessionId);
       if (doomed && !sessionId.startsWith(TASK_SESSION_PREFIX)) {
-        this.historySnapshots.set(sessionId, {
-          session: doomed,
-          messages: await this.historyMessages(sessionId),
-        });
+        const messages = await this.historyMessages(sessionId);
+        // Read the row again after the transcript: a pass that moved the
+        // count meanwhile must not have its parts sent a second time.
+        const latest = (await this.sessions!.getSession(sessionId)) ?? doomed;
+        this.historySnapshots.set(sessionId, { session: latest, messages });
         this.scheduleHistoryIndexing(sessionId);
       }
       const deleted = await this.sessions!.deleteSession(sessionId);
@@ -3001,6 +4922,13 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           .catch((err: unknown) => {
             console.warn(
               `[user-do] could not delete the cached attachment text of ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+        await this.channelAttachmentLinks
+          ?.forgetSession(sessionId)
+          .catch((err: unknown) => {
+            console.warn(
+              `[user-do] could not delete the channel file links of ${sessionId}; they expire with the links: ${err instanceof Error ? err.message : String(err)}`,
             );
           });
         await this.resultStore
@@ -3026,6 +4954,15 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           });
         await this.ctx.storage.delete(contextStatsKey(sessionId));
         await this.feedbackMarkers!.forgetSession(sessionId);
+        // The chat's action-card drafts go with it; a dispatched claim keeps
+        // only the tombstones that stop a duplicate.
+        await this.forgetInteractions(identity.userDid, sessionId).catch(
+          (err: unknown) => {
+            console.warn(
+              `[action-interactions] could not delete the drafts of ${sessionId}; retention removes them later: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          },
+        );
         this.markDirty();
       }
       // A channel binding that pointed at the session opens a new one on
@@ -3035,9 +4972,645 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     }
 
     /**
-     * `GET /artifacts/:id` — the canonical copy, for its owner. `url` is
-     * present only while the share link still works.
+     * `assertTopicDependencies`, remembered per card (id and digest) for
+     * `TOPIC_AUTHORITY_MEMO_MS` after it passed (or after preparation read
+     * the same facts): prepare, claim and begin within seconds of each other
+     * read the room, history and chain once, not three times. Only a pass
+     * is remembered; a refusal re-reads.
      */
+    private async assertTopicDependenciesMemo(
+      proposal: TopicActionProposal,
+    ): Promise<void> {
+      const key = `${proposal.id}:${proposal.digest}`;
+      const now = Date.now();
+      const passed = this.topicAuthorityMemo?.get(key);
+      if (passed !== undefined && now - passed < TOPIC_AUTHORITY_MEMO_MS)
+        return;
+      await assertTopicDependencies(
+        proposal,
+        this.topicVerificationContext(proposal),
+      );
+      this.rememberTopicAuthority(key, Date.now());
+    }
+    private rememberTopicAuthority(key: string, at: number): void {
+      const memo = (this.topicAuthorityMemo ??= new Map());
+      for (const [k, t] of memo)
+        if (at - t >= TOPIC_AUTHORITY_MEMO_MS) memo.delete(k);
+      memo.set(key, at);
+    }
+
+    private topicVerificationContext(
+      proposal: TopicActionProposal,
+    ): TopicVerificationContext {
+      // The gateway's errors arrive as plain errors over the stub. Most are
+      // reads that failed (oversized state, timed-out history, a room it
+      // cannot read, an event it cannot decrypt yet); the few that describe
+      // what the homeserver returned (an event bound to another room, an
+      // event without an id) are facts about the reference.
+      const read = async <T>(run: () => Promise<T>): Promise<T> => {
+        try {
+          return await run();
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          throw GATEWAY_TOPIC_FACTS.has(message)
+            ? new ActionProposalConflict(message)
+            : new TopicReadUnavailable(message);
+        }
+      };
+      // Room state and history are lists of events; anything else from the
+      // gateway is a read that failed, not content for the contract to judge.
+      const readList = (raw: string): unknown[] => {
+        const value: unknown = JSON.parse(raw);
+        if (!Array.isArray(value))
+          throw new TopicReadUnavailable('Topic read is not a list of events');
+        return value;
+      };
+      return {
+        reader: {
+          state: async (room) =>
+            readList(await read(() => this.gateway.getTopicRoomState(room))),
+          event: async (room, id, opts) => {
+            const raw = await read(() =>
+              this.gateway.getTopicEvent(room, id, opts),
+            );
+            return raw ? JSON.parse(raw) : null;
+          },
+          history: async (room, root, opts) =>
+            readList(
+              await read(() => this.gateway.getTopicHistory(room, root, opts)),
+            ),
+        },
+        blocksync: this.env.BLOCKSYNC_GRAPHQL_URL,
+        rpc: this.actionProposalRpc(proposal),
+      };
+    }
+    private async prepareTopicProposal(input: {
+      candidate: TopicCandidate;
+      origin: TopicProposalSubject['origin'];
+      evidenceRefs: string[];
+    }): Promise<TopicActionProposal> {
+      const topics = this.topicProposals;
+      if (
+        this.env.ACTION_PROPOSALS_ENABLED !== 'true' ||
+        this.env.ACTION_TOPIC_PROPOSALS_ENABLED !== 'true' ||
+        !this.userDid ||
+        !topics
+      )
+        throw new Error('Topic preparation unavailable');
+      const record = await this.runStore!.get(input.origin.runId);
+      if (!record) throw new Error('Originating run unavailable');
+      const request = (JSON.parse(record.request) as StoredRunRequest).turn;
+      if (
+        request.identity.userDid !== this.userDid ||
+        request.sessionId !== input.origin.sessionId
+      )
+        throw new Error('Topic origin mismatch');
+      const candidateDigest = await digestTopicProposalEffect(input.candidate);
+      const prior = await topics.replayPreparation(
+        this.userDid,
+        input.origin,
+        input.candidate,
+        input.evidenceRefs,
+      );
+      if (prior) return prior;
+      const rpc = {
+        devnet: this.env.ACTION_PROPOSALS_RPC_DEVNET,
+        testnet: this.env.ACTION_PROPOSALS_RPC_TESTNET,
+        mainnet: this.env.ACTION_PROPOSALS_RPC_MAINNET,
+      }[input.candidate.network];
+      const chainId = chainIdsFromConfig(chainIdConfigSchema.parse(this.env))[
+        input.candidate.network
+      ];
+      const subject = await prepareTopicSubject(
+        input.candidate,
+        [...input.evidenceRefs, `candidate:${candidateDigest}`],
+        {
+          ownerDid: this.userDid,
+          ...input.origin,
+          blocksync: this.env.BLOCKSYNC_GRAPHQL_URL,
+          rpc,
+          chainId,
+          reader: {
+            state: async (room) =>
+              JSON.parse(await this.gateway.getTopicRoomState(room)),
+            event: async (room, id, opts) => {
+              const raw = await this.gateway.getTopicEvent(room, id, opts);
+              return raw ? JSON.parse(raw) : null;
+            },
+            history: async (room, root, opts) =>
+              JSON.parse(await this.gateway.getTopicHistory(room, root, opts)),
+          },
+        },
+      );
+      const roomId =
+        request.roomId ??
+        (await this.sessions!.getSession(request.sessionId))?.roomId;
+      const origin =
+        request.sessionId.startsWith('$') && roomId
+          ? {
+              sessionId: request.sessionId,
+              roomId,
+              client: request.client,
+              ...receiptChannel(request.channel),
+            }
+          : null;
+      const p = await topics.create(subject, origin);
+      this.markDirty();
+      // Preparation just read and sealed every fact the claim re-checks.
+      this.rememberTopicAuthority(`${p.id}:${p.digest}`, Date.now());
+      return p;
+    }
+    /** Both switches: topic cards may be claimed and their steps permitted. */
+    private topicExecutionEnabled(): boolean {
+      return (
+        this.env.ACTION_PROPOSALS_ENABLED === 'true' &&
+        this.env.ACTION_TOPIC_PROPOSALS_ENABLED === 'true'
+      );
+    }
+    async beginTopicStep(
+      identity: TurnIdentity,
+      id: string,
+      input: BeginTopicStep,
+    ): Promise<string | null> {
+      await this.ready(identity);
+      const store = this.topicProposals;
+      if (!store)
+        return JSON.stringify(
+          topicRefusal(new TopicReadUnavailable('topic store unavailable'), id),
+        );
+      try {
+        const proposal = await store.get(identity.userDid, id);
+        if (!proposal) return null;
+        // Switching the feature off stops new permits; reads, reconciliation
+        // and receipts of cards already in flight keep working.
+        if (!this.topicExecutionEnabled())
+          throw new ActionProposalConflict(
+            'Topic action execution is disabled',
+          );
+        // The local refusals first (not claimed, expired, out of order,
+        // another executor); the ten second authority read only for a step
+        // that could actually start.
+        await store.assertBeginnable(identity.userDid, id, input);
+        // A step whose reference is recorded is spoken for: no new permit,
+        // and no authority read to find that out.
+        if (await store.hasReference(identity.userDid, id, input.step))
+          return JSON.stringify({
+            ok: true,
+            result: { status: 'already_started', proposal },
+          });
+        await this.assertTopicDependenciesMemo(proposal);
+        const effect = await topicExpectedEffect(proposal, input.step);
+        const result = await store.begin(identity.userDid, id, input, effect);
+        this.markDirty();
+        return result ? JSON.stringify({ ok: true, result }) : null;
+      } catch (error) {
+        return JSON.stringify(topicRefusal(error, id));
+      }
+    }
+
+    private async prepareActionProposal(
+      subject: ActionProposalSubject,
+    ): Promise<ActionProposal> {
+      const userDid = this.userDid;
+      if (this.env.ACTION_PROPOSALS_ENABLED !== 'true' || !userDid)
+        throw new Error('Action proposal preparation unavailable');
+      const store = this.requireActionProposals();
+      // The owner object's own policy, whichever plugin prepared the card:
+      // this owner signs from their own account, off mainnet, on a chain the
+      // Worker is configured for and can verify against, stamped now, within
+      // the expiry window.
+      assertActionProposalPolicy(subject, {
+        ownerDid: userDid,
+        chainIds: chainIdsFromConfig(chainIdConfigSchema.parse(this.env)),
+        rpc: this.actionProposalRpcs(),
+        now: store.now(),
+      });
+      const record = await this.runStore!.get(subject.origin.runId);
+      if (!record) throw new Error('Action proposal origin unavailable');
+      const request = (JSON.parse(record.request) as StoredRunRequest).turn;
+      if (
+        request.identity.userDid !== subject.ownerDid ||
+        request.sessionId !== subject.origin.sessionId
+      )
+        throw new Error('Action proposal origin mismatch');
+      // A card names one person's wallet; a group room would show its link
+      // and its receipt to everyone in the room. The gateway marks every
+      // Matrix turn, so an unmarked one is refused rather than trusted.
+      if (request.client === 'matrix' && request.roomKind !== 'direct')
+        throw new ActionProposalConflict(
+          'Action cards are prepared in direct chats only',
+        );
+      let origin = null;
+      if (request.sessionId.startsWith('$')) {
+        const roomId =
+          request.roomId ??
+          this.sessionRooms.get(request.sessionId) ??
+          (await this.sessions!.getSession(request.sessionId))?.roomId ??
+          (
+            await retryGateway(() =>
+              this.gateway.resolveUserRoom(subject.ownerDid),
+            )
+          )?.roomId;
+        if (!roomId) throw new Error('Action proposal room unavailable');
+        origin = {
+          sessionId: request.sessionId,
+          roomId,
+          client: request.client,
+          ...receiptChannel(request.channel),
+        };
+      }
+      const proposal = await store.create(subject, origin);
+      this.markDirty();
+      return proposal;
+    }
+
+    /** The card store, or the one error every card route answers when boot could not open it. */
+    private requireActionProposals(): ActionProposalStore {
+      if (!this.actionProposals)
+        throw new Error('Action proposals are unavailable for this user');
+      return this.actionProposals;
+    }
+
+    /** The chain RPC per network, as configured. */
+    private actionProposalRpcs(): Record<
+      'devnet' | 'testnet' | 'mainnet',
+      string | undefined
+    > {
+      return {
+        devnet: this.env.ACTION_PROPOSALS_RPC_DEVNET,
+        testnet: this.env.ACTION_PROPOSALS_RPC_TESTNET,
+        mainnet: this.env.ACTION_PROPOSALS_RPC_MAINNET,
+      };
+    }
+
+    /**
+     * The alarm's share of action cards: at most two chain lookups (run
+     * together) for cards whose transaction is recorded but unconfirmed (so
+     * a card the user signed and walked away from still gets its receipt
+     * once the chain has indexed it), closing claimed cards whose execution
+     * window passed with no transaction, the receipts due now (posted in the
+     * background: their schedule already moved forward, so a crash cannot
+     * post one sooner), and the retention sweep, at most hourly. All of it
+     * shares `ACTION_TICK_BUDGET_MS` of wall time. Returns the earliest
+     * moment any of it is due again.
+     */
+    private async tickActionProposals(): Promise<number | undefined> {
+      if (!this.userDid) return undefined;
+      const userDid = this.userDid;
+      // Each store on its own: the other one failing to open must not stop
+      // this one's verifications, receipts or retention.
+      const store = this.actionProposals;
+      const topics = this.topicProposals;
+      const budget = new AbortController();
+      const timer = setTimeout(() => budget.abort(), ACTION_TICK_BUDGET_MS);
+      const settle = (
+        label: string,
+        results: PromiseSettledResult<unknown>[],
+      ) => {
+        for (const result of results)
+          if (result.status === 'rejected')
+            console.warn(
+              `[${label}] verification failed for ${userDid}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+            );
+      };
+      try {
+        await Promise.all([
+          (async () => {
+            if (!store) return;
+            const due = await store.dueVerifications(userDid);
+            const settled = await Promise.allSettled(
+              due.map(async (proposal) => {
+                const refreshed = await refreshActionProposal(
+                  store,
+                  proposal,
+                  this.actionProposalRpc(proposal),
+                  fetch,
+                  budget.signal,
+                );
+                if (refreshed.attempted) this.markDirty();
+              }),
+            );
+            settle('action-proposals', settled);
+          })(),
+          // Topic cards with started steps the room or chain has not
+          // confirmed yet: reconcile their recorded references on the same
+          // cooldown, under the same budget. Guarded on its own: a topic
+          // card's trouble must not hold up the transfer receipts below.
+          (async () => {
+            if (!topics) return;
+            try {
+              const due = await topics.dueVerifications(userDid);
+              const settled = await Promise.allSettled(
+                due.map(async (proposal) => {
+                  // The attempt is spent before the references are read: a
+                  // reference row this build cannot parse is quarantined,
+                  // not retried every second.
+                  if (!(await topics.claimVerification(userDid, proposal.id)))
+                    return;
+                  this.markDirty();
+                  try {
+                    const refs = await topics.references(userDid, proposal.id);
+                    if (refs.length)
+                      await reconcileTopicReferences(
+                        topics,
+                        proposal,
+                        { v: 2, references: refs },
+                        {
+                          ...this.topicVerificationContext(proposal),
+                          signal: budget.signal,
+                        },
+                        true,
+                      );
+                  } catch (error) {
+                    await topics.quarantineVerification(
+                      userDid,
+                      proposal.id,
+                      error,
+                    );
+                  }
+                }),
+              );
+              settle('topic-actions', settled);
+            } catch (err) {
+              console.error(
+                `[topic-actions] tick failed for ${userDid}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          })(),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (store && (await store.closeUnexecuted(userDid)) > 0) this.markDirty();
+      const now = store?.now() ?? Date.now();
+      const lastPruneAt = this.lastActionPruneAt ?? null;
+      if (
+        lastPruneAt === null ||
+        now - lastPruneAt >= ACTION_PRUNE_INTERVAL_MS
+      ) {
+        this.lastActionPruneAt = now;
+        if (store && (await store.prune(userDid)) > 0) this.markDirty();
+        try {
+          if (topics && (await topics.prune(userDid)) > 0) this.markDirty();
+        } catch (err) {
+          console.error(
+            `[topic-actions] prune failed for ${userDid}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        // Hub action rows (requests, references, outcomes) 30 days after
+        // their review expired.
+        try {
+          if (this.hubActionStore && (await this.hubActionStore.prune()) > 0)
+            this.markDirty();
+        } catch (err) {
+          console.error(
+            `[hub-actions] prune failed for ${userDid}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      const receiptAt = await this.mirrorActionReceipts(true);
+      const next = [
+        receiptAt,
+        store ? await store.nextVerificationAt(userDid) : undefined,
+        store ? await store.nextUnexecutedCloseAt(userDid) : undefined,
+        topics ? await topics.nextVerificationAt(userDid) : undefined,
+      ].filter((at): at is number => at !== undefined);
+      return next.length ? Math.min(...next) : undefined;
+    }
+
+    /**
+     * Take the receipts due now (both card stores) and post them. `detach`
+     * hands the posts to `ctx.waitUntil` (the alarm does not wait on a slow
+     * room); otherwise they are awaited.
+     */
+    private async mirrorActionReceipts(
+      detach = false,
+    ): Promise<number | undefined> {
+      if (!this.userDid) return undefined;
+      const store = this.actionProposals;
+      const topics = this.topicProposals;
+      const receipts = store ? await store.takeReceipts(this.userDid) : [];
+      const topicReceipts = topics
+        ? await topics.takeReceipts(this.userDid)
+        : [];
+      if (receipts.length || topicReceipts.length) this.markDirty();
+      const posting = Promise.all([
+        store ? this.postActionReceipts(store, receipts) : undefined,
+        topics ? this.postTopicReceipts(topics, topicReceipts) : undefined,
+      ]).then(() => undefined);
+      if (detach) this.ctx.waitUntil(posting);
+      else await posting;
+      const due = store
+        ? await store.nextReceiptAttempt(this.userDid)
+        : undefined;
+      const topicDue = topics
+        ? await topics.nextReceiptAttempt(this.userDid)
+        : undefined;
+      return due === undefined
+        ? topicDue
+        : topicDue === undefined
+          ? due
+          : Math.min(due, topicDue);
+    }
+
+    private async postActionReceipts(
+      store: ActionProposalStore,
+      receipts: Awaited<ReturnType<ActionProposalStore['takeReceipts']>>,
+    ): Promise<void> {
+      for (const { proposal, origin } of receipts) {
+        try {
+          if (
+            proposal.lifecycle.status !== 'succeeded' &&
+            proposal.lifecycle.status !== 'failed'
+          )
+            continue;
+          const status =
+            proposal.lifecycle.status === 'succeeded'
+              ? 'confirmed on chain'
+              : 'failed on chain';
+          const text = `${proposal.title} ${status}. Transaction ${proposal.lifecycle.transactionHash}. Block ${proposal.lifecycle.height}. Code ${proposal.lifecycle.code}.`;
+          await this.replayToRoom(
+            {
+              ...origin,
+              identity: { userDid: proposal.ownerDid },
+              message: '',
+              requestId: `action-receipt:${proposal.id}:${proposal.digest}`,
+            },
+            text,
+            'oracle',
+            true,
+          );
+          await store.receiptMirrored(proposal.ownerDid, proposal.id);
+          this.markDirty();
+        } catch (error) {
+          console.warn(
+            '[action-proposals] receipt mirror pending',
+            error instanceof Error ? error.message : 'mirror failed',
+          );
+        }
+      }
+    }
+
+    private async postTopicReceipts(
+      topics: TopicProposalStore,
+      receipts: Awaited<ReturnType<TopicProposalStore['takeReceipts']>>,
+    ): Promise<void> {
+      for (const { proposal, origin } of receipts) {
+        try {
+          const receipt = proposal.lifecycle.receipt;
+          if (!receipt) continue;
+          const text =
+            receipt.kind === 'topic-created'
+              ? `${proposal.title} created. Room ${receipt.roomId}. Topic ${receipt.topicId}. Root ${receipt.rootEventId}.`
+              : `${proposal.title} ${receipt.kind === 'topic-access-granted' ? 'confirmed' : 'failed'} on chain. Transaction ${receipt.transactionHash}. Block ${receipt.height}. Code ${receipt.code}.`;
+          await this.replayToRoom(
+            {
+              ...origin,
+              identity: { userDid: proposal.ownerDid },
+              message: '',
+              requestId: `action-receipt:${proposal.id}:${proposal.digest}`,
+            },
+            text,
+            'oracle',
+            true,
+          );
+          await topics.receiptMirrored(proposal.ownerDid, proposal.id);
+          this.markDirty();
+        } catch (error) {
+          console.warn(
+            '[topic-actions] receipt mirror pending',
+            error instanceof Error ? error.message : 'mirror failed',
+          );
+        }
+      }
+    }
+
+    private actionProposalRpc(
+      proposal: ActionProposalWire,
+    ): string | undefined {
+      return this.actionProposalRpcs()[proposal.action.network];
+    }
+    async actionProposal(
+      identity: TurnIdentity,
+      id: string,
+      command?:
+        | ProposalCommand
+        | { kind: 'topic-reconcile'; input: TopicReceiptReferences },
+    ): Promise<string | null> {
+      await this.ready(identity);
+      const topics = this.topicProposals;
+      const topic = topics ? await topics.get(identity.userDid, id) : null;
+      if (topics && topic) {
+        try {
+          let result = topic;
+          let topicAttempted = false;
+          const verification = {
+            ...this.topicVerificationContext(topic),
+            onAttempt: () => {
+              topicAttempted = true;
+            },
+          };
+          if (command?.kind === 'topic-reconcile')
+            result = await reconcileTopicReferences(
+              topics,
+              topic,
+              command.input,
+              verification,
+            );
+          else if (command) {
+            if (command.kind === 'reconcile')
+              throw new ActionProposalConflict(
+                'Topic reconciliation requires references',
+              );
+            if (command.kind === 'claim') {
+              if (!this.topicExecutionEnabled())
+                throw new ActionProposalConflict(
+                  'Topic action execution is disabled',
+                );
+              // The local refusals first (already consumed, changed,
+              // expired): the remote authority read only for a claim that
+              // could succeed.
+              await topics.assertClaimable(
+                identity.userDid,
+                id,
+                command.digest,
+              );
+              await this.assertTopicDependenciesMemo(topic);
+            }
+            const next = await topics.transition(
+              identity.userDid,
+              id,
+              command.kind,
+              command.digest,
+            );
+            if (!next) return null;
+            result = next;
+          } else {
+            const refs = await topics.references(identity.userDid, id);
+            if (refs.length)
+              result = await reconcileTopicReferences(
+                topics,
+                topic,
+                { v: 2, references: refs },
+                verification,
+              );
+          }
+          if (command || topicAttempted) {
+            this.markDirty();
+            await this.requestHousekeeping(Date.now() + 1000);
+          }
+          return JSON.stringify({ ok: true, proposal: result });
+        } catch (error) {
+          return JSON.stringify(topicRefusal(error, id));
+        }
+      }
+      // Without the topic store an id the transfer store does not know may
+      // be a topic card: the Portal is told to retry, not that the card is
+      // gone. Without the transfer store, the same for the other side.
+      const unknownCard = () =>
+        topics
+          ? null
+          : JSON.stringify(
+              topicRefusal(
+                new TopicReadUnavailable('topic store unavailable'),
+                id,
+              ),
+            );
+      if (command?.kind === 'topic-reconcile') return unknownCard();
+      const store = this.actionProposals;
+      if (!store) return JSON.stringify(storeUnavailable(id));
+      try {
+        let result = command
+          ? await store.transition(identity.userDid, id, command)
+          : await store.get(identity.userDid, id);
+        if (command && result) this.markDirty();
+        if (command?.kind === 'reconcile' && result) {
+          const refreshed = await refreshActionProposal(
+            store,
+            result,
+            this.actionProposalRpc(result),
+          );
+          result = refreshed.proposal;
+          if (refreshed.attempted) {
+            this.markDirty();
+            await this.requestHousekeeping(Date.now() + 1000);
+          }
+        }
+        return result
+          ? JSON.stringify({ ok: true, proposal: result })
+          : unknownCard();
+      } catch (error) {
+        if (error instanceof ActionProposalConflict)
+          return JSON.stringify({
+            ok: false,
+            kind: 'conflict',
+            error: error.message,
+          });
+        throw error;
+      }
+    }
+
     async artifact(
       identity: TurnIdentity,
       artifactId: string,
@@ -3078,35 +5651,153 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       const messages = await this.saver!.listThreadMessages(sessionId);
       return messages
         .filter(
-          (m) => !isSummarizationMessage(m) && !isAttachmentViewMessage(m),
+          (m) =>
+            !isSummarizationMessage(m) &&
+            !isAttachmentViewMessage(m) &&
+            !isDeliveryNoticeMessage(m),
         )
-        .map((m) => ({ type: m.type, content: visibleText(m) }));
+        .map(conversationReader());
+    }
+
+    /**
+     * The indexer's tail read: transcript rows after the message `after`
+     * names (its id, re-resolved per read because rowids move when a
+     * checkpoint rewrites the thread), paged so only the unindexed tail is
+     * deserialized. The same messages as `historyMessages`, in its order;
+     * null when `after` is no longer in the thread.
+     */
+    private async historyPage(
+      sessionId: string,
+      after: string | null,
+      limit: number,
+    ): Promise<HistoryPage | null> {
+      const saver = this.saver!;
+      let anchor = null;
+      if (after !== null) {
+        anchor = await saver.findThreadMessageAnchor(sessionId, after);
+        if (!anchor) return null;
+      }
+      const pageRows = Math.max(1, limit);
+      const entries: HistoryEntry[] = [];
+      const read = conversationReader();
+      for (;;) {
+        const rows = await saver.listThreadMessageRows(sessionId, {
+          direction: 'newer',
+          anchor,
+          limit: pageRows,
+        });
+        for (const row of rows) {
+          anchor = row.anchor;
+          const m = row.message;
+          if (
+            isSummarizationMessage(m) ||
+            isAttachmentViewMessage(m) ||
+            isDeliveryNoticeMessage(m)
+          )
+            continue;
+          entries.push({
+            message: read(m),
+            cursor: row.messageId,
+          });
+        }
+        if (rows.length < pageRows) return { entries, more: false };
+        if (entries.length >= limit) return { entries, more: true };
+      }
     }
 
     /**
      * Fire-and-forget session-history indexing (`SessionHistoryIndexer`).
-     * The watermark lives in this object's storage (`history:processed:<id>`),
-     * seeded from the row's `lastProcessedCount` for files migrated from Node;
-     * `touchSession` is not used because it bumps `last_updated_at` and
-     * would reorder the session list.
+     * The watermark is the session row's `last_processed_count` (the column
+     * the Node runtime keeps, so a migrated file continues where it left
+     * off); `touchSession` is not used because it bumps `last_updated_at`
+     * and would reorder the session list. `afterQuietMs` defers the pass
+     * until the session has been quiet that long (a finished channel run);
+     * every other trigger indexes at once.
      *
      * Task-run sessions (`task:<id>`) are never indexed: a run's transcript
      * is the task's instructions and its result, not something the user
      * said, and a supplied-context task's source text must not become
      * long-term memory that ordinary, tool-enabled turns can retrieve.
      */
-    private scheduleHistoryIndexing(sessionId: string): void {
+    private scheduleHistoryIndexing(
+      sessionId: string,
+      opts: { afterQuietMs?: number } = {},
+    ): void {
       if (sessionId.startsWith(TASK_SESSION_PREFIX)) return;
+      const indexer = this.ensureHistoryIndexer();
+      if (!indexer) return;
+      // On the durable record before the pass starts, so the housekeeping
+      // catch-up uploads the session if the pass never happens or fails (a
+      // deleted session's snapshot is gone after this pass: not recorded).
+      const noted =
+        indexer.active && !this.historySnapshots.has(sessionId)
+          ? this.historyBacklog
+              .note(
+                sessionId,
+                Date.now() +
+                  (opts.afterQuietMs ?? 0) +
+                  HISTORY_BACKLOG_FIRST_DELAY_MS,
+              )
+              .catch((err: unknown) => {
+                console.warn(
+                  `[user-do] could not record session ${sessionId} for the history catch-up: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              })
+          : Promise.resolve();
+      // A deleted session's snapshot is its transcript's last chance: it is
+      // indexed even while the session backs off after a failure.
+      const work = noted.then(async (): Promise<void> => {
+        if (opts.afterQuietMs !== undefined)
+          await indexer.processAfterQuiet(sessionId, opts.afterQuietMs);
+        else if (this.historySnapshots.has(sessionId))
+          await indexer.process(sessionId, { ignoreBackoff: true });
+        else await indexer.process(sessionId);
+      });
+      this.ctx.waitUntil(
+        work
+          .catch((err: unknown) => {
+            console.error(
+              `[user-do] session-history indexing failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          })
+          .finally(() => {
+            if (this.historySnapshots.has(sessionId)) {
+              this.historySnapshots.delete(sessionId);
+            }
+          }),
+      );
+    }
+
+    private historyBacklogStore: HistoryBacklog | null = null;
+
+    /** Sessions with history the memory engine may not have yet (memory/history-backlog.ts). */
+    private get historyBacklog(): HistoryBacklog {
+      this.historyBacklogStore ??= new HistoryBacklog(
+        this.ctx.storage,
+        console,
+      );
+      return this.historyBacklogStore;
+    }
+
+    /**
+     * The session-history indexer, built on first use; null before the
+     * object has booted (no identity, no session store).
+     */
+    private ensureHistoryIndexer(): SessionHistoryIndexer | null {
+      if (this.historyIndexer) return this.historyIndexer;
       const ambient = this.ambient;
       const userDid = this.userDid;
-      if (!ambient || !this.sessions || !userDid) return;
+      if (!ambient || !this.sessions || !userDid) return null;
       // The store/saver are looked up per call, not captured: a working-copy
       // reset re-opens the database while a run is in flight.
-      this.historyIndexer ??= new SessionHistoryIndexer({
+      this.historyIndexer = new SessionHistoryIndexer({
         memoryEngineUrl: (() => {
           const v = this.core.validatedEnv['MEMORY_ENGINE_URL'];
           return typeof v === 'string' && v.length > 0 ? v : undefined;
         })(),
+        // The configured entity only: `identity.entityDid` falls back to
+        // `ORACLE_DID`, which the engine refuses as a space key.
+        entityDid: memoryEntityDid(this.core.validatedEnv['ORACLE_ENTITY_DID']),
         getSession: async (id) => {
           const snapshot = this.historySnapshots.get(id);
           const row =
@@ -3120,13 +5811,42 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             lastProcessedCount: row.lastProcessedCount ?? 0,
           };
         },
-        listMessages: async (id) =>
-          this.historySnapshots.get(id)?.messages ??
-          (await this.historyMessages(id)),
+        readMessages: async (id, after, limit) => {
+          const snapshot = this.historySnapshots.get(id);
+          return snapshot
+            ? pageOfMessages(snapshot.messages, after, limit)
+            : this.historyPage(id, after, limit);
+        },
         setProcessedCount: async (id, count) => {
-          if (this.historySnapshots.has(id)) return; // deleted: nothing to advance
-          await this.sessions?.setLastProcessedCount(id, count);
+          const snapshot = this.historySnapshots.get(id);
+          if (snapshot) {
+            // Deleted: no row to advance, but a retry within the pass must
+            // resume after what the engine already took.
+            snapshot.session = {
+              ...snapshot.session,
+              lastProcessedCount: count,
+            };
+            return;
+          }
+          // During a working-copy reset there is no store: fail the attempt
+          // rather than let the indexer believe the count moved.
+          const sessions = this.sessions;
+          if (!sessions)
+            throw new Error(
+              'the session store is not open (working-copy reset)',
+            );
+          await sessions.setLastProcessedCount(id, count);
           this.markDirty();
+        },
+        onPassEnd: async (id, end) => {
+          if (this.historySnapshots.has(id)) {
+            await this.historyBacklog.forget(id);
+            return;
+          }
+          const at = await this.historyBacklog.record(id, end);
+          // Wake the housekeeping catch-up for it (a few times at most: the
+          // record drops a session that keeps failing without progress).
+          if (at !== null) await this.requestHousekeeping(at);
         },
         resolveUserRoom: () =>
           this.gateway.resolveUserRoom(userDid).catch(() => null),
@@ -3153,21 +5873,81 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         },
         logger: console,
       });
-      const indexer = this.historyIndexer;
-      this.ctx.waitUntil(
-        indexer
-          .process(sessionId)
+      return this.historyIndexer;
+    }
+
+    /** The catch-up's background run, while one is going (one at a time). */
+    private historyCatchUpRun: Promise<void> | null = null;
+
+    /**
+     * Housekeeping catch-up of session history (memory/history-backlog.ts):
+     * starts one background run over up to `HISTORY_BACKLOG_PER_TICK`
+     * recorded sessions that are due and returns when the record is next due
+     * (a deadline, at least a minute out: it keeps the working copy until the
+     * record is empty). The run is in the background so the alarm handler
+     * ends at once — a running handler keeps the fresh-invocation gate from
+     * getting its alarm — and a tick while it runs starts nothing. Called
+     * from a full tick only, i.e. on a booted object; an evicted object is
+     * never woken for it.
+     */
+    private async historyCatchUp(): Promise<number | null> {
+      const now = Date.now();
+      if (this.historyCatchUpRun) return now + HISTORY_CATCH_UP_MIN_WAIT_MS;
+      const indexer = this.ensureHistoryIndexer();
+      if (!indexer || !this.sessions) return null;
+      const backlog = this.historyBacklog;
+      if (!indexer.active) {
+        await backlog.clear();
+        return null;
+      }
+      if (!(await backlog.seeded())) {
+        const { sessions } = await this.sessions.listSessions(
+          undefined,
+          HISTORY_BACKLOG_SEED_SESSIONS,
+          0,
+          TASK_SESSION_PREFIX,
+        );
+        const added = await backlog.seed(
+          sessions.map((s) => ({
+            sessionId: s.sessionId,
+            lastUpdatedAt: Date.parse(s.lastUpdatedAt),
+          })),
+        );
+        if (added > 0)
+          console.log(
+            `[history-indexer] ${this.userDid}: looking at the ${added} most recent conversations once for history the memory engine does not have yet`,
+          );
+      }
+      const { taken, next } = await backlog.takeDue(
+        HISTORY_BACKLOG_PER_TICK,
+        (id) => this.runs?.activeForSession(id) !== undefined,
+      );
+      if (taken.length > 0) {
+        const run = (async () => {
+          for (const id of taken) {
+            if (id.startsWith(TASK_SESSION_PREFIX)) {
+              await backlog.forget(id);
+              continue;
+            }
+            // The record's own schedule applies, not the in-memory backoff
+            // of live triggers. Never rejects.
+            await indexer.process(id, { ignoreBackoff: true });
+          }
+        })()
           .catch((err: unknown) => {
-            console.error(
-              `[user-do] session-history indexing failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+            console.warn(
+              `[user-do] history catch-up run failed for ${this.userDid}: ${err instanceof Error ? err.message : String(err)}`,
             );
           })
           .finally(() => {
-            if (this.historySnapshots.has(sessionId)) {
-              this.historySnapshots.delete(sessionId);
-            }
-          }),
-      );
+            this.historyCatchUpRun = null;
+          });
+        this.historyCatchUpRun = run;
+        this.ctx.waitUntil(run);
+      }
+      return next === null
+        ? null
+        : Math.max(next, now + HISTORY_CATCH_UP_MIN_WAIT_MS);
     }
 
     /**
@@ -3195,7 +5975,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       this.userContextFetcher ??= new UserContextFetcher(
         {
           memoryEngineUrl: settings.engineUrl,
-          oracleDid: this.env.ORACLE_DID,
+          // The configured entity only: `identity.entityDid` falls back to
+          // `ORACLE_DID`, which the engine refuses as a space key.
+          entityDid: memoryEntityDid(
+            this.core.validatedEnv['ORACLE_ENTITY_DID'],
+          ),
           // Looked up per call, not captured: a working-copy reset replaces
           // the ambient services while a gather may still be running.
           ucan: {
@@ -3226,11 +6010,13 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
 
     /**
      * Start a turn's user-context prefetch — stale-while-revalidate, as the
-     * Node AgentBuilder does it. A thread's context is fixed on first
-     * contact: a thread whose checkpoint already holds a gathered context
-     * never waits and never takes a newer answer; it only refreshes the
-     * room's cache in the background (a no-op while the cache is fresh), so
-     * the NEXT session in the room starts from it. First contact — including
+     * Node AgentBuilder does it. A thread whose checkpoint already holds a
+     * gathered context never waits; it refreshes the room's cache in the
+     * background (a no-op while the cache is fresh), so the NEXT session in
+     * the room starts from it. A channel thread also takes the cached answer
+     * when the cache is warm (indexed channel history invalidates it, so a
+     * later turn picks up the refresh); other clients never take a newer
+     * answer (first-contact policy). First contact — including
      * a thread whose earlier first turn got nothing (timeout, failure, skip)
      * — waits for the gather, at most the cap. Returns the step the build
      * awaits right before the agent is built, or null where this turn
@@ -3245,6 +6031,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       prior: unknown;
       client: TurnRequest['client'];
       roomKind: TurnRequest['roomKind'];
+      /** The provider's cache has expired, so the prompt may change. */
+      coldTurn: boolean;
     }): UserContextSettle | null {
       // A first contact that fetches nothing still prints the one
       // first-contact line (see the settle step below), with its reason, so
@@ -3295,8 +6083,21 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           }),
         );
       if (hasUserContext(input.prior)) {
+        // A channel session is one long conversation, so it takes a newer
+        // room answer — but only one already in the cache: an upload that
+        // just invalidated the room must not make the next message wait for
+        // a gather. On a miss the thread keeps its context and the
+        // (single-flight) refresh warms the cache for a later turn. The
+        // answer sits in the system prompt, so it waits for a cold turn: a
+        // change there re-reads the whole request at the uncached price.
+        const warm =
+          input.client === 'channel' && input.coldTurn
+            ? fetcher.readCached(input.roomId)
+            : undefined;
         keepGathering();
-        return null;
+        if (!warm) return null;
+        const context = withEverySlot(warm.context);
+        return async () => context;
       }
       const pending = fetcher
         .fetch(params)
@@ -3501,9 +6302,26 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       requestId: string,
       phase: 'done' | 'superseded',
     ): Promise<void> {
-      this.workStatus?.finish(requestId, phase);
+      // The gateway calls this at the end of every room turn and waits for
+      // it, holding one of its turn slots: answer at once. The card's
+      // closing post goes back to the gateway, so it is made from a fresh
+      // invocation (fresh-invocation.ts), in the background.
       for (const [sessionId, inFlight] of this.matrixTurns)
         if (inFlight === requestId) this.matrixTurns.delete(sessionId);
+      const card = this.workStatus;
+      if (!card?.has(requestId)) return;
+      this.ctx.waitUntil(
+        (async () => {
+          const lease = await this.freshInvocations.enter(
+            `status card ${requestId}`,
+          );
+          try {
+            await card.finish(requestId, phase);
+          } finally {
+            lease.end();
+          }
+        })(),
+      );
     }
 
     /**
@@ -3644,10 +6462,52 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
      * always run.
      */
     async runTurn(req: TurnRequest): Promise<TurnResult> {
+      // A room turn comes from the gateway (task turns carry no event id and
+      // start from this object's own alarm): start it from a fresh
+      // invocation before its first call out (fresh-invocation.ts).
+      if (req.client !== 'matrix' || !req.eventId)
+        return this.runTurnInPlace(req);
+      const eventId = req.eventId;
+      // Claimed before the first await: a second dispatch of the same event
+      // (a gateway replay after a reset) while this one waits for its alarm
+      // must attach, not pass the ledger check alongside it.
+      const claimed = this.roomTurnClaims.get(eventId);
+      if (claimed) {
+        console.log(
+          `[user-do] turn for ${eventId} is already claimed; the gateway asked again and attaches to it`,
+        );
+        return claimed;
+      }
+      const turn = (async (): Promise<TurnResult> => {
+        const lease = await this.freshInvocations.enter(
+          `room turn ${req.requestId}`,
+        );
+        try {
+          return await this.runTurnInPlace(req);
+        } finally {
+          lease.end();
+        }
+      })();
+      this.roomTurnClaims.set(eventId, turn);
+      void turn
+        .finally(() => {
+          if (this.roomTurnClaims.get(eventId) === turn)
+            this.roomTurnClaims.delete(eventId);
+        })
+        .catch(() => undefined);
+      return turn;
+    }
+
+    private async runTurnInPlace(req: TurnRequest): Promise<TurnResult> {
       await this.ready(req.identity);
       const eventId = req.client === 'matrix' ? req.eventId : undefined;
       const ledger = this.matrixLedger;
-      if (!eventId || !ledger) return this.runTurnOnce(req);
+      if (!eventId || !ledger) {
+        const verdict = await this.gateHeaderlessTurn(req);
+        return isGateRefusal(verdict)
+          ? refusedTurnResult(req, verdict.refusal)
+          : this.runTurnOnce(admittedTurn(req, verdict));
+      }
 
       const running = this.matrixTurnRuns.get(eventId);
       if (running) {
@@ -3683,14 +6543,20 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         case 'run':
           break;
       }
+      // Before the ledger records the event: a refused message leaves no
+      // trace, and the gateway's replay of it asks the gate again.
+      const verdict = await this.gateHeaderlessTurn(req);
+      if (isGateRefusal(verdict))
+        return refusedTurnResult(req, verdict.refusal);
       await ledger.start(eventId, req.sessionId, req.requestId);
-      const run = this.runTurnOnce(req)
+      const run = this.runTurnOnce(admittedTurn(req, verdict))
         .then(async (result) => {
           await ledger.answer(eventId, result.text, result.plan);
           return result;
         })
         .finally(() => {
-          this.matrixTurnRuns.delete(eventId);
+          if (this.matrixTurnRuns.get(eventId) === run)
+            this.matrixTurnRuns.delete(eventId);
         });
       this.matrixTurnRuns.set(eventId, run);
       // The turn's I/O belongs to this RPC's request context. If the gateway
@@ -3704,6 +6570,17 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       return run;
     }
 
+    /**
+     * The gate for a turn that comes through `runTurn` (Matrix rooms, task
+     * runs). A Portal request was gated by `fetch` already (the non-streamed
+     * turn reaches `runTurn` after it).
+     */
+    private gateHeaderlessTurn(req: TurnRequest): Promise<TurnGateVerdict> {
+      return req.client === 'portal'
+        ? Promise.resolve(null)
+        : this.gateTurn(this.gateScopeOf(req));
+    }
+
     private async runTurnOnce(req: TurnRequest): Promise<TurnResult> {
       // Matrix turns drive a `work_status` card in the user's thread; a newer
       // message on the same session supersedes the previous card (the
@@ -3715,7 +6592,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       if (card && req.roomId && req.eventId) {
         const previous = this.matrixTurns.get(req.sessionId);
         if (previous && previous !== req.requestId)
-          card.finish(previous, 'superseded');
+          void card.finish(previous, 'superseded');
         this.matrixTurns.set(req.sessionId, req.requestId);
         card.beginTurn({
           requestId: req.requestId,
@@ -3749,6 +6626,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             : outcome.error !== undefined
               ? String(outcome.error)
               : `turn ${outcome.status}`;
+        if (outcome.status === 'failed' && mentionsLoopLimit(outcome.error))
+          console.warn(
+            `[loop-limit] turn ${req.requestId} (${req.client}) failed: Cloudflare's loop limit refused one of its calls — ${reason}`,
+          );
         throw new Error(reason);
       }
       card?.emit(req.requestId, 'delivering');
@@ -3866,6 +6747,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         await postSlackAlert(
           webhook,
           storageAlertText({
+            network: this.env.NETWORK,
             oracleName: this.core.identity.name,
             oracleDid: this.env.ORACLE_DID,
             userDid,
@@ -3963,8 +6845,29 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           const failures =
             ((await this.ctx.storage.get<number>(META_FLUSH_FAILURES)) ?? 0) +
             1;
-          await this.ctx.storage.put(META_FLUSH_FAILURES, failures);
           const detail = err instanceof Error ? err.message : String(err);
+          if (err instanceof VfsNoDelegationError) {
+            // Nothing to retry until the user deposits a delegation that
+            // reaches the owner copy: say so once, drop the deadline, and
+            // let the next delegation (or the next turn's daily deadline)
+            // upload it.
+            const already = await this.ctx.storage.get<unknown>(
+              META_FLUSH_WAITS_FOR_DELEGATION,
+            );
+            if (already === undefined) {
+              await this.ctx.storage.put(META_FLUSH_WAITS_FOR_DELEGATION, {
+                reason: detail,
+                since: Date.now(),
+              });
+              console.warn(
+                `[user-do] owner copy for ${this.userDid} waits for a delegation — working copy kept, no retry until one arrives: ${detail}`,
+              );
+            }
+            this.flushAt = null;
+            await this.ctx.storage.delete(META_FLUSH_AT);
+            throw err;
+          }
+          await this.ctx.storage.put(META_FLUSH_FAILURES, failures);
           const line = `[user-do] owner-store flush failed (${failures} in a row) for ${this.userDid} — working copy kept dirty, retrying in ${FLUSH_RETRY_DELAY_MS / 60_000} min: ${detail}`;
           if (failures >= FLUSH_FAILURES_ERROR_THRESHOLD) console.error(line);
           else console.warn(line);
@@ -3975,7 +6878,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         await this.ctx.storage.put(META_LAST_CHECKSUM, checksum);
         await this.ctx.storage.put(META_LAST_FLUSH, Date.now());
         await this.ctx.storage.put(META_UPLOADED_GEN, snapshot.generation);
-        await this.ctx.storage.delete(META_FLUSH_FAILURES);
+        await this.ctx.storage.delete([
+          META_FLUSH_FAILURES,
+          META_FLUSH_WAITS_FOR_DELEGATION,
+        ]);
         await this.clearDirty();
         console.log(
           `[user-do] flushed ${snapshot.size} bytes (${saved.bytes} sent) to ${store.kind} for ${this.userDid} (${saved.etag})`,
@@ -4149,6 +7055,15 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       if (!ambient || typeof url !== 'string' || url.length === 0) {
         return { error: 'MEMORY_MCP_URL is not configured' };
       }
+      const entityDid = memoryEntityDid(
+        this.core.validatedEnv['ORACLE_ENTITY_DID'],
+      );
+      if (!entityDid) {
+        return {
+          error:
+            'ORACLE_ENTITY_DID is not a domain entity DID (did:ixo:entity:<32 hex>)',
+        };
+      }
       const memoryDid = await ambient.ucan.resolveServiceDid(url);
       if (!memoryDid)
         return { error: 'memory engine DID could not be resolved' };
@@ -4166,6 +7081,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         Authorization: `Bearer ${invocation}`,
         'X-Auth-Type': 'ucan',
         'User-Agent': 'LangChain-MCP-Client/1.0',
+        [MEMORY_ENTITY_HEADER]: entityDid,
         ...(room?.roomId ? { 'x-room-id': room.roomId } : {}),
       };
       try {
@@ -4203,6 +7119,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         lastChecksum: await this.ctx.storage.get<string>(META_LAST_CHECKSUM),
         flushFailures:
           (await this.ctx.storage.get<number>(META_FLUSH_FAILURES)) ?? 0,
+        flushWaitsForDelegation:
+          (await this.ctx.storage.get<{ reason: string; since: number }>(
+            META_FLUSH_WAITS_FOR_DELEGATION,
+          )) ?? null,
         lastVacuumAt: await this.ctx.storage.get<number>(META_LAST_VACUUM),
         legacyCleared:
           (await this.ctx.storage.get<boolean>(META_LEGACY_CLEARED)) === true,
@@ -4470,6 +7390,22 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         );
       }
       const body = parsed.body;
+      // This turn's billing delegation, validated by the shell. It rides on
+      // the turn request only: `ready` below stores `identity`'s delegation,
+      // never this one.
+      const billing = forwardedBillingDelegation(
+        request.headers.get(TURN_BILLING_DELEGATION_HEADER),
+        identity.userDid,
+      );
+      if (!billing.ok)
+        return Response.json(
+          {
+            statusCode: 400,
+            code: BILLING_DELEGATION_INVALID,
+            message: 'Invalid billing delegation',
+          },
+          { status: 400 },
+        );
       try {
         await this.ready(identity);
       } catch (err) {
@@ -4504,7 +7440,18 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         model: body.model,
         metadata: body.metadata ? JSON.stringify(body.metadata) : undefined,
         ...(attachments.length > 0 ? { attachments } : {}),
+        ...(billing.json ? { billingDelegation: billing.json } : {}),
       };
+      // The plugins' pre-turn gate: a refusal is the HTTP answer, before the
+      // message is mirrored, a run recorded or anything streamed. A
+      // restriction rides on the request (and the run stored from it).
+      const verdict = await this.gateTurn(
+        this.gateScopeOf(req),
+        request.signal,
+      );
+      if (isGateRefusal(verdict))
+        return turnRefusalResponse(verdict.refusal, requestId);
+      if (platformModelsOf(verdict) === 'deny') req.platformModels = 'deny';
       const stream = body.stream !== false;
       if (!stream) {
         void this.replayToRoom(req, body.message, 'user');
@@ -4654,6 +7601,16 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
      * input whatever its disposition.
      */
     private runRequestJson(req: TurnRequest, stored: StoredRunRequest): string {
+      if (req.client === 'channel' && req.channel?.routingClarification)
+        return JSON.stringify({
+          ...stored,
+          disposition: {
+            kind: 'direct-read',
+            text: req.channel.routingClarification,
+            title: 'Conversation clarification',
+            messageId: `direct:${req.sessionId}:${req.requestId}:ai`,
+          },
+        });
       const admissible =
         admissionApplies(req) &&
         this.core.plugins.some((plugin) => plugin.getRequestAdmission);
@@ -4675,7 +7632,49 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     ): Promise<RunOutcome> {
       const stored = JSON.parse(live.record.request) as StoredRunRequest;
       const req = stored.turn;
+      // Every model call of this attempt (a plugin deciding an event turn,
+      // the build, the agent, its title) is reported to `onModelCall` and
+      // collected here; the attempt's `onTurnUsage` follows once it ended:
+      // always when it got as far as building the agent, otherwise when it
+      // made at least one call (an event turn a plugin decided, a build
+      // that failed after reading a file).
+      const usage: AttemptUsage = {
+        calls: new TurnModelCalls(),
+        status: 'failed',
+        built: false,
+      };
+      try {
+        const outcome = await this.runAttemptTurn(live, resumed, stored, usage);
+        usage.status = outcome.status;
+        return outcome;
+      } finally {
+        if (usage.built || usage.calls.size > 0)
+          this.reportTurnUsage(req, live.runId, usage.calls, usage.status);
+      }
+    }
+
+    private async runAttemptTurn(
+      live: LiveRun,
+      resumed: boolean,
+      stored: StoredRunRequest,
+      usage: AttemptUsage,
+    ): Promise<RunOutcome> {
+      const req = stored.turn;
+      const reportCall = this.modelCallObserver(
+        req,
+        live.runId,
+        live.abort.signal,
+        usage.calls,
+      );
       if (req.client === 'channel') {
+        if (
+          req.channel &&
+          (await this.channelTurns!.isCancelled({
+            bindingId: req.channel.bindingId,
+            requestId: req.requestId,
+          }))
+        )
+          return { status: 'aborted', text: '' };
         await this.ctx.storage.sync();
         // The binding was checked as the request was admitted; a queued or
         // recovered attempt starts later and checks it again.
@@ -4701,6 +7700,33 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           requestId: req.requestId,
         });
       };
+      // An event turn: the plugins decide what is said, once, and the
+      // decision is stored with the run (a restart reads the same).
+      if (
+        req.client === 'channel' &&
+        req.channel?.channelEvent &&
+        req.channel.eventNote === undefined
+      ) {
+        const decided = await this.decideChannelEvent(req, live, reportCall);
+        if (decided.kind === 'ignore') {
+          announce();
+          live.buffer.push('done', { runId: live.runId });
+          return { status: 'finished', text: '', toolCalls: [] };
+        }
+        req.channel.eventNote = decided.note;
+        stored.disposition =
+          decided.kind === 'reply'
+            ? {
+                kind: 'direct-read',
+                text: decided.text,
+                title: 'Update',
+                messageId: `direct:${req.sessionId}:${req.requestId}:ai`,
+              }
+            : { kind: 'agent' };
+        const request = JSON.stringify(stored);
+        await this.runStore!.update(live.runId, { request });
+        live.record.request = request;
+      }
       if (!stored.disposition && !resumed) {
         stored.disposition = { kind: 'admitting' };
         const request = JSON.stringify(stored);
@@ -4718,6 +7744,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                   did: req.identity.userDid,
                   matrixUserId: req.identity.matrixUserId ?? '',
                   ucanDelegation: { raw: req.identity.ucanDelegation ?? '' },
+                  ...billingUserFields(req.billingDelegation),
                   timezone: req.identity.timezone,
                   currentTime: new Date().toISOString(),
                 },
@@ -4731,6 +7758,21 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                   ...(req.roomKind ? { roomKind: req.roomKind } : {}),
                   ...(req.eventId ? { eventId: req.eventId } : {}),
                   ...(req.threadId ? { threadId: req.threadId } : {}),
+                  // A channel turn's binding and ad entry point, so a plugin
+                  // can record the ad even when it answers the turn itself
+                  // (a direct read builds no agent). Plugin code only.
+                  ...(req.channel?.bindingRevision
+                    ? {
+                        channel: {
+                          provider: req.channel.provider,
+                          bindingId: req.channel.bindingId,
+                          bindingRevision: req.channel.bindingRevision,
+                          ...(req.channel.entryPoint
+                            ? { entryPoint: req.channel.entryPoint }
+                            : {}),
+                        },
+                      }
+                    : {}),
                 },
                 message: req.message,
                 metadata: admissionMetadata(req.metadata),
@@ -4779,8 +7821,9 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         byoProvider,
         toolOutputCapChars,
         delivery,
-        usage,
+        usage: budgetUsage,
         domainContext,
+        modelCalls,
       } = await this.prepareTurn(
         req,
         {
@@ -4797,6 +7840,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           resumed: !freshInput,
           continuation: freshInput ? null : live.continuation,
           ...(stored.domainPins ? { domainPins: stored.domainPins } : {}),
+          modelCalls: usage.calls,
+          reportCall,
           // The Portal shows `router.update` steps (as it shows "Queued…");
           // chat surfaces have no place for one.
           ...(req.client === 'portal'
@@ -4814,6 +7859,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             : {}),
         },
       );
+      usage.built = true;
       const sessionId = req.sessionId;
       // The anchors this run read are pinned on its row, so a resumed
       // attempt reads the same document revisions.
@@ -4853,12 +7899,41 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             sessionId,
             requestId: req.requestId,
           });
-        const events = agent.streamEvents(freshInput ? stateInput : null, {
-          ...config,
-          version: 'v2',
-        });
+        // A channel turn whose reply came out empty (no text, no rich
+        // part) asks the model once more, on the same thread, before the
+        // turn ends (channels/busy-reply.ts).
+        const retryEmpty = req.client === 'channel' && delivery.kind === 'chat';
+        let nudged = false;
+        const streamTurn = async function* (
+          this: void,
+        ): AsyncIterable<unknown> {
+          yield* tapMessages(
+            agent.streamEvents(freshInput ? stateInput : null, {
+              ...config,
+              version: 'v2',
+            }),
+            capture,
+          );
+          if (
+            !retryEmpty ||
+            live.abort.signal.aborted ||
+            hasDeliverableReply(capture, delivery.limits, live.continuation)
+          )
+            return;
+          nudged = true;
+          console.warn(
+            `[channels] run ${live.runId}: the model's reply was empty (${EMPTY_REPLY_KIND}); asking it once more`,
+          );
+          yield* tapMessages(
+            agent.streamEvents(
+              { messages: [emptyReplyNudge()] },
+              { ...config, version: 'v2' },
+            ),
+            capture,
+          );
+        };
         const outcome = await runTurnFrames({
-          events: tapMessages(events, capture),
+          events: streamTurn(),
           sink: live.buffer,
           sessionId,
           requestId: req.requestId,
@@ -4881,6 +7956,13 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               capture,
               { kind: 'agent' },
               live.abort.signal,
+              {
+                observe: reportCall,
+                calls: modelCalls,
+                // No title on a turn restricted to the person's provider:
+                // the title model is the platform's.
+                title: req.platformModels !== 'deny',
+              },
             );
           },
           onError: (err) => {
@@ -4901,27 +7983,52 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         // model's own text on every surface: stored results (task runs, the
         // run record, the Matrix ledger) never hold a chat rendering whose
         // links expire.
-        const plan =
+        const built =
           completed && delivery.kind === 'chat'
             ? await this.replyPlanOf(live, req, capture, delivery)
             : undefined;
+        // Still empty after the retry: the oracle's short line, never
+        // silence (channels/busy-reply.ts).
+        const plan =
+          built && built.parts.length === 0 && retryEmpty
+            ? await this.emptyReplyPlan(live, req, nudged)
+            : built;
+        // `send_file` always needs another model step, which can fail. A
+        // gateway reads a plan only off a `finished` run, so a run that failed
+        // after sending files finishes with them; the row keeps the error.
+        const filesPlan =
+          outcome.status === 'failed' && delivery.kind === 'chat'
+            ? await this.filesOfFailedRun(live, sessionId, delivery)
+            : null;
+        // A channel turn the model could not answer gets one short message
+        // instead of silence (channels/busy-reply.ts); the row keeps the
+        // error.
+        const busyPlan =
+          outcome.status === 'failed' &&
+          !filesPlan &&
+          delivery.kind === 'chat' &&
+          req.client === 'channel'
+            ? await this.busyReplyPlan(live, req, outcome.error)
+            : null;
         const text =
           (live.continuation ?? '') +
           (completed ? lastAiText(capture) : outcome.fullText);
         return {
           status:
-            outcome.status === 'completed'
+            outcome.status === 'completed' || filesPlan || busyPlan
               ? 'finished'
               : outcome.status === 'aborted'
                 ? 'aborted'
                 : 'failed',
           text,
           ...(plan ? { plan } : {}),
+          ...(filesPlan ? { plan: filesPlan } : {}),
+          ...(busyPlan ? { plan: busyPlan } : {}),
           ...(messageId ? { messageId } : {}),
           toolCalls,
           ...(outcome.status === 'failed' ? { error: outcome.error } : {}),
           // Written with the terminal status: one row update per run.
-          usage: usage(),
+          usage: budgetUsage(),
         };
       } finally {
         this.events.unregister(sessionId, sink);
@@ -4944,10 +8051,16 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       delivery: Extract<DeliveryProfile, { kind: 'chat' }>,
     ): Promise<ReplyPlan> {
       const artifacts = this.artifacts?.canShare ? this.artifacts : null;
-      const { steps, toolResults } = turnSteps(capture);
+      const { steps, toolResults, toolArtifacts } = turnSteps(capture);
+      const withheld = steps.filter((step) => step.withheld).length;
+      if (withheld > 0)
+        console.warn(
+          `[delivery] run ${live.runId}: ${withheld} model step(s) not delivered: their text quoted a tool result verbatim (reasoning, not a reply)`,
+        );
       const draft = draftReplyPlan({
         steps,
         toolResults,
+        toolArtifacts,
         continuation: live.continuation,
         limits: delivery.limits,
         canSpill: artifacts !== null,
@@ -4971,10 +8084,583 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           ),
       });
       await this.runStore!.setPlan(live.runId, JSON.stringify(plan));
+      // The choices it offers, so a tap on one can be checked later.
+      if (this.channelTurns)
+        await this.channelTurns.choices
+          .record(req.sessionId, plan)
+          .catch((error: unknown) =>
+            console.warn(
+              `[delivery] run ${live.runId}: could not keep the offered choices; a tap will read as text: ${error instanceof Error ? error.message : String(error)}`,
+            ),
+          );
+      const rich = plan.parts.filter(
+        (p) =>
+          p.kind === 'choices' ||
+          p.kind === 'link_button' ||
+          p.kind === 'cards',
+      );
       console.log(
-        `[delivery] run ${live.runId}: ${delivery.surface} reply in ${plan.parts.length} parts (${plan.parts.filter((p) => p.kind === 'artifact').length} artefacts)`,
+        `[delivery] run ${live.runId}: ${delivery.surface} reply in ${plan.parts.length} parts (${plan.parts.filter((p) => p.kind === 'artifact').length} artefacts, ${plan.parts.filter((p) => p.kind === 'file').length} files, ${rich.length} rich${rich.length ? `: ${rich.map((p) => (p.kind === 'choices' ? `choices/${p.choices.style}` : p.kind)).join(',')}` : ''}; render ${delivery.render ? `on [${delivery.render.kinds.join(',')}]` : 'off'})`,
       );
       return plan;
+    }
+
+    /**
+     * The plan of a chat run that failed after sending files, or null. It
+     * reads the checkpoint, not `capture`: without the graph's own end,
+     * `capture` is whatever node ended last with messages, and nothing when
+     * an attempt failed early, which would lose an earlier attempt's files.
+     * A read failure leaves the run failed, as it was.
+     */
+    private async filesOfFailedRun(
+      live: LiveRun,
+      sessionId: string,
+      delivery: Extract<DeliveryProfile, { kind: 'chat' }>,
+    ): Promise<ReplyPlan | null> {
+      try {
+        const tuple = await this.saver!.getTuple({
+          configurable: { thread_id: sessionId },
+        });
+        const channel: unknown = tuple?.checkpoint.channel_values.messages;
+        const marks = await this.runStore!.listMarks(live.runId);
+        const plan = await failedRunFiles(
+          Array.isArray(channel) ? channel.filter(isBaseMessage) : [],
+          new Set(marks.map((mark) => mark.toolCallId)),
+          delivery.limits,
+        );
+        if (plan) {
+          await this.runStore!.setPlan(live.runId, JSON.stringify(plan));
+          console.warn(
+            `[delivery] run ${live.runId}: failed after sending ${plan.parts.filter((p) => p.kind === 'file').length} files; delivering them`,
+          );
+        }
+        return plan;
+      } catch (error) {
+        console.warn(
+          `[delivery] run ${live.runId}: could not read the files of a failed run: ${error instanceof Error ? error.name : 'unknown'}`,
+        );
+        return null;
+      }
+    }
+
+    /**
+     * The plugins' pre-turn gate (`OraclePlugin.gateTurn`, `core/turn-gate.ts`)
+     * for a turn about to start: the refusal, or null when it may run. Called
+     * by every entry before it records, stores or mirrors anything; costs
+     * nothing when no plugin gates. A refusal is the entry's to answer.
+     */
+    private async gateTurn(
+      scope: {
+        identity: TurnIdentity;
+        trigger: TurnTrigger;
+        client: TurnRequest['client'];
+        requestId: string;
+        sessionId?: string;
+        roomId?: string;
+        roomKind?: 'direct' | 'group';
+        taskRunId?: string;
+        channel?: {
+          provider: string;
+          bindingId: string;
+          bindingRevision?: number;
+        };
+        model?: string;
+        hasAttachments: boolean;
+        /** The turn's own billing delegation (Portal turns that sent one). */
+        billingDelegation?: BillingDelegation;
+      },
+      signal?: AbortSignal,
+    ): Promise<TurnGateVerdict> {
+      const gated = turnGatePlugins(this.core.plugins);
+      if (gated.length === 0) return null;
+      const ambient = this.ambient;
+      if (!ambient) throw new Error('turn gate asked before the object booted');
+      const userDid = scope.identity.userDid;
+      const matrixUserId = scope.identity.matrixUserId ?? '';
+      const ucanDelegation = await this.turnDelegation(scope.identity);
+      // The UCAN helpers exactly as a turn's runtime context binds them.
+      const { ucan } = buildRuntimeContext(
+        {
+          context: {
+            user: { did: userDid, matrixUserId, ucanDelegation },
+            session: {
+              id: scope.sessionId ?? '',
+              client: scope.client,
+              requestId: scope.requestId,
+            },
+          },
+        },
+        ambient,
+        { messages: [], loadedPlugins: new Set() },
+      );
+      const byo = this.byo;
+      return runTurnGates(
+        gated,
+        {
+          trigger: scope.trigger,
+          user: {
+            did: userDid,
+            matrixUserId,
+            ucanDelegation,
+            ...(scope.billingDelegation
+              ? { billingDelegation: scope.billingDelegation }
+              : {}),
+          },
+          session: {
+            client: scope.client,
+            requestId: scope.requestId,
+            ...(scope.sessionId ? { id: scope.sessionId } : {}),
+            ...(scope.roomId ? { roomId: scope.roomId } : {}),
+            ...(scope.roomKind ? { roomKind: scope.roomKind } : {}),
+            ...(scope.taskRunId ? { taskRunId: scope.taskRunId } : {}),
+            ...(scope.channel ? { channel: scope.channel } : {}),
+          },
+          ...(scope.model ? { model: scope.model } : {}),
+          hasAttachments: scope.hasAttachments,
+          config: ambient.config,
+          ...(ambient.kv ? { kv: ambient.kv } : {}),
+          ucan,
+          hasByoCredentials: () =>
+            byo ? byo.hasCredentials(userDid) : Promise.resolve(false),
+          logger: ambient.logger,
+          background: (work) => this.ctx.waitUntil(work),
+        },
+        {
+          requestId: scope.requestId,
+          ...(signal ? { signal } : {}),
+          log: (level, line) =>
+            level === 'warn' ? console.warn(line) : console.log(line),
+        },
+      );
+    }
+
+    /** The gate's view of a turn request. */
+    private gateScopeOf(req: TurnRequest): Parameters<typeof this.gateTurn>[0] {
+      return {
+        identity: req.identity,
+        trigger: turnTriggerOf(req),
+        client: req.client,
+        requestId: req.requestId,
+        sessionId: req.sessionId,
+        ...(req.roomId ? { roomId: req.roomId } : {}),
+        ...(req.roomKind ? { roomKind: req.roomKind } : {}),
+        ...(req.taskRunId ? { taskRunId: req.taskRunId } : {}),
+        ...(req.model ? { model: req.model } : {}),
+        hasAttachments: Boolean(
+          req.attachments?.length || req.channel?.attachments?.length,
+        ),
+        ...billingUserFields(req.billingDelegation),
+      };
+    }
+
+    /**
+     * The runtime context a plugin hook outside the agent gets for a turn
+     * (`onModelCall`, `channelFailureReply`): the turn's user and session,
+     * the person's kv, the ambient services.
+     */
+    private async pluginHookContext(
+      req: TurnRequest,
+      runId: string | undefined,
+      signal: AbortSignal,
+    ) {
+      const ambient = this.ambient;
+      if (!ambient) return undefined;
+      return buildRuntimeContext(
+        {
+          context: {
+            user: {
+              did: req.identity.userDid,
+              matrixUserId: req.identity.matrixUserId ?? '',
+              ucanDelegation: await this.turnDelegation(req.identity),
+              ...billingUserFields(req.billingDelegation),
+              timezone: req.identity.timezone,
+              currentTime: new Date().toISOString(),
+            },
+            session: {
+              id: req.sessionId,
+              client: req.client,
+              requestId: req.requestId,
+              ...(runId ? { runId } : {}),
+              ...(req.channel?.bindingRevision
+                ? {
+                    channel: {
+                      provider: req.channel.provider,
+                      bindingId: req.channel.bindingId,
+                      bindingRevision: req.channel.bindingRevision,
+                    },
+                  }
+                : {}),
+            },
+          },
+          signal,
+        },
+        ambient,
+        { messages: [], loadedPlugins: new Set() },
+      );
+    }
+
+    /**
+     * What happens with each model call's report, after the call, in the
+     * background: after a fallback or a failure, OpenRouter's record of every
+     * provider it tried is logged (`[llm-call-attempts] {…}`); then each
+     * plugin's `onModelCall` gets it with `req`'s context. Inside a turn
+     * `calls` collects the attempt's reports and tracks their delivery for
+     * `onTurnUsage`; a call outside a turn passes a `req` of its own and no
+     * run.
+     */
+    private modelCallObserver(
+      req: TurnRequest,
+      runId: string | undefined,
+      signal: AbortSignal,
+      calls?: TurnModelCalls,
+    ): (call: ModelCallReport) => void {
+      let hookContext: ReturnType<typeof this.pluginHookContext> | undefined;
+      const observers = this.core.plugins.filter(
+        (plugin) => typeof plugin.onModelCall === 'function',
+      );
+      return (call) => {
+        calls?.add(call);
+        const work: Promise<unknown>[] = [];
+        const { providerConfig } = this.core.llm;
+        if (
+          call.generationId?.startsWith('gen-') &&
+          (call.fallback || !call.ok) &&
+          providerConfig.apiKey
+        )
+          work.push(
+            fetchGenerationAttempts({
+              apiKey: providerConfig.apiKey,
+              baseURL: providerConfig.baseURL,
+              generationId: call.generationId,
+            })
+              .then((attempts) =>
+                console.log(
+                  `[llm-call-attempts] ${JSON.stringify({
+                    generationId: call.generationId,
+                    role: call.role,
+                    requestedModel: call.requestedModel,
+                    ...(call.servedModel
+                      ? { servedModel: call.servedModel }
+                      : {}),
+                    ok: call.ok,
+                    attempts: attempts ?? null,
+                  })}`,
+                ),
+              )
+              .catch((error: unknown) =>
+                console.warn(
+                  `[llm-call-attempts] ${call.generationId}: could not read the generation record: ${error instanceof Error ? error.message : String(error)}`,
+                ),
+              ),
+          );
+        if (observers.length > 0) {
+          hookContext ??= this.pluginHookContext(req, runId, signal);
+          const context = hookContext;
+          work.push(
+            (async () => {
+              const ctx = await context;
+              if (!ctx) return;
+              for (const plugin of observers) {
+                try {
+                  await plugin.onModelCall?.(call, ctx);
+                } catch (error) {
+                  console.warn(
+                    `[llm-call] plugin ${plugin.name}: onModelCall failed: ${error instanceof Error ? error.message : String(error)}`,
+                  );
+                }
+              }
+            })().catch((error: unknown) =>
+              console.warn(
+                `[llm-call] model-call hooks skipped: ${error instanceof Error ? error.message : String(error)}`,
+              ),
+            ),
+          );
+        }
+        if (work.length > 0) {
+          const all = Promise.all(work);
+          calls?.track(all);
+          this.ctx.waitUntil(all);
+        }
+      };
+    }
+
+    /**
+     * The report of one turn attempt's model calls (`onTurnUsage`), in the
+     * background once every call of the attempt went through `onModelCall`.
+     * Costs nothing when no plugin listens.
+     */
+    private reportTurnUsage(
+      req: TurnRequest,
+      runId: string,
+      calls: TurnModelCalls,
+      status: TurnModelUsage['status'],
+    ): void {
+      const listeners = this.core.plugins.filter(
+        (plugin) => typeof plugin.onTurnUsage === 'function',
+      );
+      if (listeners.length === 0) return;
+      this.ctx.waitUntil(
+        (async () => {
+          const settled = await calls.settled(TURN_USAGE_SETTLE_MS);
+          if (settled.timedOut)
+            console.warn(
+              `[llm-call] turn ${req.requestId}: model-call deliveries still running after ${TURN_USAGE_SETTLE_MS} ms; reporting the turn's usage without waiting`,
+            );
+          const ctx = await this.pluginHookContext(
+            req,
+            runId,
+            new AbortController().signal,
+          );
+          if (!ctx) return;
+          const usage: TurnModelUsage = {
+            requestId: req.requestId,
+            runId,
+            sessionId: req.sessionId,
+            status,
+            calls: settled.calls,
+            ...turnModelUsageTotals(settled.calls),
+          };
+          for (const plugin of listeners) {
+            try {
+              await plugin.onTurnUsage?.(usage, ctx);
+            } catch (error) {
+              console.warn(
+                `[llm-call] plugin ${plugin.name}: onTurnUsage failed: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          }
+        })().catch((error: unknown) =>
+          console.warn(
+            `[llm-call] turn usage hooks skipped: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        ),
+      );
+    }
+
+    /**
+     * The observer of model calls made for the person this object serves
+     * outside a turn: `scope` names the request the hooks see (a request id
+     * of the call's own when no turn has one). Undefined before boot.
+     */
+    private outOfTurnObserver(
+      scope: Pick<TurnRequest, 'sessionId' | 'client' | 'requestId'> &
+        Partial<Pick<TurnRequest, 'roomId'>>,
+    ): ((call: ModelCallReport) => void) | undefined {
+      const userDid = this.userDid;
+      if (!userDid) return undefined;
+      return this.modelCallObserver(
+        { identity: { userDid }, message: '', ...scope },
+        undefined,
+        new AbortController().signal,
+      );
+    }
+
+    /** `adapter` with its calls reported as `purpose` outside a turn. */
+    private outOfTurnLlm(
+      adapter: LlmAdapter,
+      purpose: Parameters<typeof reportingLlm>[2],
+      scope: Parameters<typeof this.outOfTurnObserver>[0],
+    ): LlmAdapter {
+      const observe = this.outOfTurnObserver(scope);
+      return observe
+        ? reportingLlm(
+            adapter,
+            new ModelCallReporter(observe, console),
+            purpose,
+          )
+        : adapter;
+    }
+
+    /**
+     * The plan of a channel run the model could not answer: the busy reply,
+     * an empty plan when one already went to this chat within the cooldown,
+     * or null when the failure was not the model's (channels/busy-reply.ts).
+     */
+    private async busyReplyPlan(
+      live: LiveRun,
+      req: TurnRequest,
+      error: unknown,
+    ): Promise<ReplyPlan | null> {
+      const failure = modelFailureOf(error);
+      const bindingId = req.channel?.bindingId;
+      if (!failure || !bindingId) return null;
+      const cause = `${failure.kind}${failure.status !== undefined ? ` ${failure.status}` : ''}`;
+      try {
+        const key = busyReplyKey(bindingId);
+        const now = Date.now();
+        const last = await this.ctx.storage.get<number>(key);
+        if (!busyReplyDue(last, now)) {
+          console.warn(
+            `[channels] run ${live.runId}: the model could not answer (${cause}); a busy reply went to this chat ${Math.round((now - (last ?? now)) / 1000)} s ago, so nothing is sent`,
+          );
+          const empty: ReplyPlan = { v: 1, parts: [] };
+          await this.runStore!.setPlan(live.runId, JSON.stringify(empty));
+          return empty;
+        }
+        const plugins = this.core.plugins.filter(
+          (plugin) => typeof plugin.channelFailureReply === 'function',
+        );
+        const ctx =
+          plugins.length > 0
+            ? await this.pluginHookContext(
+                req,
+                live.runId,
+                AbortSignal.timeout(5_000),
+              )
+            : undefined;
+        const text = await busyReplyText(
+          ctx
+            ? plugins.map(
+                (plugin) => () => plugin.channelFailureReply?.(ctx, failure),
+              )
+            : [],
+          typeof this.core.validatedEnv.CHANNEL_BUSY_REPLY === 'string'
+            ? this.core.validatedEnv.CHANNEL_BUSY_REPLY
+            : undefined,
+          (message) => console.warn(message),
+        );
+        const plan: ReplyPlan = {
+          v: 1,
+          parts: [{ partId: 'busy_reply', kind: 'text', text }],
+        };
+        await this.runStore!.setPlan(live.runId, JSON.stringify(plan));
+        await this.ctx.storage.put(key, now);
+        console.warn(
+          `[channels] run ${live.runId}: the model could not answer (${cause}); sent the busy reply`,
+        );
+        return plan;
+      } catch (storeError) {
+        console.warn(
+          `[channels] run ${live.runId}: could not prepare the busy reply: ${storeError instanceof Error ? storeError.message : String(storeError)}`,
+        );
+        return null;
+      }
+    }
+
+    /**
+     * The plan of a channel run whose reply stayed empty: the oracle's short
+     * line (a plugin's `channelFailureReply`, told `empty_reply`, else
+     * `CHANNEL_BUSY_REPLY`, else `CHANNEL_EMPTY_REPLY_DEFAULT`). Logged with
+     * its own code, so an empty reply is never read as a model outage.
+     */
+    private async emptyReplyPlan(
+      live: LiveRun,
+      req: TurnRequest,
+      nudged: boolean,
+    ): Promise<ReplyPlan> {
+      const failure: ChannelFailureInfo = { kind: EMPTY_REPLY_KIND };
+      const plugins = this.core.plugins.filter(
+        (plugin) => typeof plugin.channelFailureReply === 'function',
+      );
+      let text = CHANNEL_EMPTY_REPLY_DEFAULT;
+      try {
+        const ctx =
+          plugins.length > 0
+            ? await this.pluginHookContext(
+                req,
+                live.runId,
+                AbortSignal.timeout(5_000),
+              )
+            : undefined;
+        text = await busyReplyText(
+          ctx
+            ? plugins.map(
+                (plugin) => () => plugin.channelFailureReply?.(ctx, failure),
+              )
+            : [],
+          typeof this.core.validatedEnv.CHANNEL_BUSY_REPLY === 'string'
+            ? this.core.validatedEnv.CHANNEL_BUSY_REPLY
+            : undefined,
+          (message) => console.warn(message),
+          CHANNEL_EMPTY_REPLY_DEFAULT,
+        );
+      } catch (error) {
+        console.warn(
+          `[channels] run ${live.runId}: could not read the fallback line; sending the default: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      const plan: ReplyPlan = {
+        v: 1,
+        parts: [{ partId: EMPTY_REPLY_KIND, kind: 'text', text }],
+      };
+      try {
+        await this.runStore!.setPlan(live.runId, JSON.stringify(plan));
+      } catch (error) {
+        console.warn(
+          `[channels] run ${live.runId}: could not store the fallback plan: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      console.warn(
+        `[channels] run ${live.runId}: the model's reply was empty${nudged ? ' after a retry' : ''} (${EMPTY_REPLY_KIND}); sent the fallback line`,
+      );
+      return plan;
+    }
+
+    /**
+     * Hand an event turn (a permission card's answer, an identity check's
+     * change) to the plugins (`OraclePlugin.handleChannelEvent`) with the
+     * turn's runtime context: the person's kv, the oracle's signer, the
+     * channel binding. A plugin reads the card at the Auth Hub, or the link
+     * at Self, before it says anything.
+     */
+    private async decideChannelEvent(
+      req: TurnRequest,
+      live: LiveRun,
+      reportCall: (call: ModelCallReport) => void,
+    ): Promise<ChannelEventDecision> {
+      const event = req.channel?.channelEvent;
+      const ambient = this.ambient;
+      if (!event || !ambient || !req.channel?.bindingRevision)
+        return { kind: 'ignore' };
+      const ctx = buildRuntimeContext(
+        {
+          context: {
+            user: {
+              did: req.identity.userDid,
+              matrixUserId: req.identity.matrixUserId ?? '',
+              ucanDelegation: await this.turnDelegation(req.identity),
+              timezone: req.identity.timezone,
+              currentTime: new Date().toISOString(),
+            },
+            session: {
+              id: req.sessionId,
+              client: req.client,
+              requestId: req.requestId,
+              runId: live.runId,
+              channel: {
+                provider: req.channel.provider,
+                bindingId: req.channel.bindingId,
+                bindingRevision: req.channel.bindingRevision,
+              },
+            },
+          },
+          signal: live.abort.signal,
+        },
+        // A plugin's own model calls here are the attempt's, like in a tool
+        // (and in its `onTurnUsage`). A restricted turn's plugin gets the
+        // denied adapter: event decisions run on the platform key.
+        {
+          ...ambient,
+          llm:
+            req.platformModels === 'deny'
+              ? deniedPlatformLlm()
+              : reportingLlm(
+                  ambient.llm,
+                  new ModelCallReporter(reportCall, console),
+                  'plugin',
+                ),
+          ...(req.platformModels === 'deny'
+            ? { decisions: deniedDecisions() }
+            : {}),
+        },
+        { messages: [], loadedPlugins: new Set() },
+      );
+      return routeChannelEvent(
+        this.core.plugins,
+        { ...event, requestId: req.requestId },
+        ctx,
+        (m) => console.warn(`[user-do] ${m}`),
+      );
     }
 
     private async runDirectRead(
@@ -5002,6 +8688,15 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         timestamp: new Date().toISOString(),
         oracleName: this.core.identity.name,
         msgFromMatrixRoom: req.client === 'matrix',
+        ...(req.client === 'channel' && req.channel
+          ? {
+              'org.ixo.qi.origin': channelOrigin(req.channel),
+              ...(req.channel.replyTo
+                ? { 'org.ixo.qi.reply': req.channel.replyTo }
+                : {}),
+              [CHANNEL_REQUEST_ID_KWARG]: req.requestId,
+            }
+          : {}),
         ...(req.client === 'matrix'
           ? {
               senderDid: req.identity.userDid,
@@ -5012,11 +8707,15 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             }
           : {}),
       };
+      // An event's note stands where the person's words would be,
+      // hidden like a delivery notice (`isDeliveryNoticeMessage`).
+      const eventNote = req.channel?.eventNote;
       const messages = [
         new HumanMessage({
           id: `direct:${req.sessionId}:${req.requestId}:human`,
-          content:
-            req.client === 'matrix' && req.roomKind === 'group'
+          content: eventNote
+            ? eventNote
+            : req.client === 'matrix' && req.roomKind === 'group'
               ? prefixSpeaker(
                   req.message,
                   req.senderDisplayName ??
@@ -5024,7 +8723,9 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                     req.identity.userDid,
                 )
               : req.message,
-          additional_kwargs: kwargs,
+          additional_kwargs: eventNote
+            ? { ...kwargs, [CHANNEL_DELIVERY_NOTICE_KWARG]: eventNote }
+            : kwargs,
         }),
         new AIMessage({
           id: disposition.messageId,
@@ -5124,7 +8825,15 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       // into the user's oracle room in the background: never awaited here, so
       // the session's next queued run starts at once. Without the handle (a
       // reset dropped it mid-run) the next poll or alarm mirrors it.
-      if (record.client === 'channel') this.channelTurns?.deliverReply();
+      if (record.client === 'channel') {
+        this.channelTurns?.deliverReply();
+        // Indexed once the session has been quiet for a while, not per turn:
+        // each upload invalidates the room's prefetch cache.
+        if (outcome.status === 'finished')
+          this.scheduleHistoryIndexing(record.sessionId, {
+            afterQuietMs: channelHistoryIndexDebounceMs(this.core.validatedEnv),
+          });
+      }
       if (!record.taskRunId || !this.taskScheduler) return;
       if (this.taskScheduler.isRunActive(record.taskRunId)) return;
       if (outcome.status === 'finished')
@@ -5272,13 +8981,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       sessionId: string,
     ): Promise<SessionContextStatus | null> {
       if (!(await this.sessions!.getSession(sessionId))) return null;
-      const tuple = await this.saver!.getTuple({
-        configurable: { thread_id: sessionId },
-      });
-      const channel: unknown = tuple?.checkpoint.channel_values.messages;
-      const context: BaseMessage[] = Array.isArray(channel)
-        ? channel.filter(isBaseMessage)
-        : [];
+      const context = await this.contextMessages(sessionId);
       const thread = await this.saver!.listThreadMessages(sessionId);
       const stats = await this.ctx.storage.get<SessionContextCounters>(
         contextStatsKey(sessionId),
@@ -5296,6 +8999,15 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         }),
         ...(stats ?? EMPTY_CONTEXT_COUNTERS),
       };
+    }
+
+    /** The messages the session's model calls start from (a summary, then the kept tail, once condensed). */
+    private async contextMessages(sessionId: string): Promise<BaseMessage[]> {
+      const tuple = await this.saver!.getTuple({
+        configurable: { thread_id: sessionId },
+      });
+      const channel: unknown = tuple?.checkpoint.channel_values.messages;
+      return Array.isArray(channel) ? channel.filter(isBaseMessage) : [];
     }
 
     /** Fold a guard event into the session's stored counters (ordered, never throws). */
@@ -5316,7 +9028,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           switch (event.kind) {
             case 'prune':
               next.prunes += 1;
-              if (event.stage !== 'soft') next.hardPrunes += 1;
+              if (event.stage === 'hard' || event.stage === 'overflow')
+                next.hardPrunes += 1;
               next.prunedResults += event.pruned;
               break;
             case 'overflow-retry':
@@ -5377,50 +9090,79 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     // ── turn plumbing ──────────────────────────────────────────────────────
 
     /**
-     * Matrix media access for the attachments pipeline, through the gateway.
-     * Both transfers stream across the object boundary and are cut off at
-     * the attachment cap; an encrypted attachment is decrypted HERE, not in
-     * the gateway (its whole-buffer download grew the crypto WASM heap for
-     * good, and a hash mismatch on the far side of the RPC would only reach
-     * this object as a disconnect).
-     *
-     * The gateway bounds each transfer to the attachment download deadline,
-     * from opening it to the last byte. An `AbortSignal` cannot cross the
-     * Durable Object RPC, so the turn's abort acts on this side instead:
-     * `readBytesCapped` cancels the stream it reads, and the cancel travels
-     * back over the RPC stream to stop the gateway's download.
+     * Matrix media access for the attachments pipeline. The gateway is asked
+     * only for the media event's small JSON (`eventMediaInfo`: it alone holds
+     * the room keys); the bytes come straight from the homeserver on the
+     * plugin device's token (`openMatrixMedia`) and an encrypted attachment
+     * is decrypted HERE, so no media byte crosses the shared gateway object.
+     * Each transfer is bounded by the attachment download deadline (and the
+     * caller's signal), from opening it to the last byte, and cut off at
+     * `maxBytes`.
      */
     private matrixMediaSource(): MatrixMediaSource {
-      const deadline = { timeoutMs: DOWNLOAD_TIMEOUT_MS };
-      return {
-        downloadMxc: async (mxc, maxBytes = MAX_FILE_SIZE, signal) =>
-          readBytesCapped(
-            await this.gateway.downloadMxcMediaStream(mxc, deadline),
-            maxBytes,
-            signal,
-          ),
-        downloadEvent: async (
-          roomId,
-          eventId,
-          maxBytes = MAX_FILE_SIZE,
+      const bounded = async <T>(
+        signal: AbortSignal | undefined,
+        work: (signal: AbortSignal) => Promise<T>,
+      ): Promise<T> => {
+        const bound = boundedSignal(
           signal,
-        ) => {
-          const media = await this.gateway.downloadEventMediaStream(
-            roomId,
-            eventId,
-            deadline,
-          );
-          if (!media) return null;
-          const plain = media.file
-            ? media.stream.pipeThrough(createAttachmentDecryptor(media.file))
-            : media.stream;
-          return {
-            bytes: await readBytesCapped(plain, maxBytes, signal),
-            ...(media.mimetype ? { mimetype: media.mimetype } : {}),
-            ...(media.filename ? { filename: media.filename } : {}),
-          };
-        },
+          DOWNLOAD_TIMEOUT_MS,
+          'Matrix media download',
+        );
+        try {
+          return await untilAborted(work(bound.signal), bound.signal);
+        } finally {
+          bound.release();
+        }
       };
+      return {
+        downloadMxc: (mxc, maxBytes = MAX_FILE_SIZE, signal) =>
+          bounded(signal, async (bound) =>
+            readBytesCapped(
+              await this.openMatrixMedia(mxc, bound),
+              maxBytes,
+              bound,
+            ),
+          ),
+        downloadEvent: (roomId, eventId, maxBytes = MAX_FILE_SIZE, signal) =>
+          bounded(signal, async (bound) => {
+            const info = await this.gateway.eventMediaInfo(roomId, eventId, {
+              timeoutMs: DOWNLOAD_TIMEOUT_MS,
+            });
+            if (!info) return null;
+            const stream = await this.openMatrixMedia(info.mxc, bound);
+            const plain = info.file
+              ? stream.pipeThrough(createAttachmentDecryptor(info.file))
+              : stream;
+            return {
+              bytes: await readBytesCapped(plain, maxBytes, bound),
+              ...(info.mimetype ? { mimetype: info.mimetype } : {}),
+              ...(info.filename ? { filename: info.filename } : {}),
+            };
+          }),
+      };
+    }
+
+    /**
+     * The media behind `mxc`, opened on the homeserver with the plugin
+     * device's token; a 401 asks the gateway for fresh credentials
+     * (`botCredentials({ rejected })`) and tries once more.
+     */
+    private async openMatrixMedia(
+      mxc: string,
+      signal: AbortSignal,
+    ): Promise<ReadableStream<Uint8Array>> {
+      const device = await untilAborted(this.pluginDevice(), signal);
+      try {
+        return await openHomeserverMedia(mxc, device, { signal });
+      } catch (error) {
+        if (!(error instanceof HomeserverUnauthorizedError)) throw error;
+        const fresh = await untilAborted(
+          this.pluginDevice({ rejected: device.accessToken }),
+          signal,
+        );
+        return openHomeserverMedia(mxc, fresh, { signal });
+      }
     }
 
     /**
@@ -5435,97 +9177,126 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       model: string;
       ambientLlm: LlmAdapter;
       platform: OpenRouterLlmAdapter;
+      /** Receives the report of each extraction call. */
+      onModelCall: (call: ModelCallReport) => void;
+      /** The turn may not use platform models: files are not read by a model. */
+      platformDenied: boolean;
       signal: AbortSignal;
+      /** Attachments of the turn now running (not necessarily persisted yet). */
+      turnMetas: readonly AttachmentMeta[];
+      /** The links of this turn's channel files (earlier ones come from the store). */
+      channelLinks: ReturnType<typeof channelTurnLinks>;
     }): Promise<AttachmentViewSurface> {
       const saver = this.saver!;
       const offloaded = await saver.hasThreadMessageMatching(input.sessionId, {
         messageType: 'human',
         contentContains: ATTACHMENT_PLACEHOLDER_PREFIX,
       });
-      const findMeta = async (ref: string) => {
-        // The placeholder quotes the ref, so a cheap pre-filter usually
-        // finds the message; a still-inline attachment needs the full scan.
-        const candidates = await saver.listThreadMessagesMatching(
-          input.sessionId,
-          { messageType: 'human', contentContains: ref },
-        );
-        const scan =
-          candidates.length > 0
-            ? candidates
-            : await saver.listThreadMessages(input.sessionId);
-        return scan
-          .filter((m) => m.type === 'human')
-          .flatMap((m) => attachmentMetas(m))
-          .find((meta) => attachmentRef(meta) === ref);
-      };
-      return {
+      const findMeta = (ref: string) =>
+        findPersistedAttachmentMeta(saver, input.sessionId, ref);
+      const viewDeps = (): ViewAttachmentDeps => ({
+        source: this.matrixMediaSource(),
+        ...(this.env.IMAGES ? { images: this.env.IMAGES } : {}),
+        channel: turnChannelMediaSource({
+          sessionId: input.sessionId,
+          turnLinks: input.channelLinks,
+          store: this.channelAttachmentLinks,
+          channelServiceDid: this.env.CHANNEL_SERVICE_DID,
+        }),
+        extraction: this.extractionProvider(
+          input.ambientLlm,
+          input.platform,
+          input.onModelCall,
+          input.platformDenied,
+        ),
+        caps: getModelCapabilities(input.model),
+        roomId: input.roomId,
+        signal: input.signal,
+        logger: console,
+        ...(this.attachmentTextCache
+          ? { cache: this.attachmentTextCache.forSession(input.sessionId) }
+          : {}),
+        ingestCache: this.ingestTextLru.forSession(input.sessionId),
+      });
+      return createAttachmentViewSurface({
         offloaded,
-        view: async (ref) => {
-          const meta = await findMeta(ref);
-          if (!meta) {
-            throw new Error(
-              `no attachment with ref "${ref}" in this conversation`,
-            );
-          }
-          const view = await viewAttachment(meta, {
-            source: this.matrixMediaSource(),
-            extraction: this.extractionProvider(
-              input.ambientLlm,
-              input.platform,
-            ),
-            caps: getModelCapabilities(input.model),
-            roomId: input.roomId,
-            signal: input.signal,
-            logger: console,
-            ...(this.attachmentTextCache
-              ? { cache: this.attachmentTextCache.forSession(input.sessionId) }
-              : {}),
-          });
-          return { meta, view };
-        },
-      };
+        turnMetas: input.turnMetas,
+        findPersisted: findMeta,
+        deps: viewDeps,
+      });
     }
 
     /**
-     * Attachment payload retention (`src/attachments/retention.ts`), run
-     * once a turn has completed and its checkpoints are written: inline
-     * payloads older than the newest `ATTACHMENT_PAYLOAD_TURNS` user turns
-     * are rewritten in place in the messages table — the rows the next turn
-     * loads, so the model sees the placeholder and the bytes leave the
-     * database. Rows the graph state no longer references (summarised away)
-     * are older than any retained turn and are rewritten too. Idempotent:
-     * a rewritten row holds no inline block and is never selected again.
+     * Image fetch for the attachment recall middleware
+     * (`core/middlewares/attachment-recall.ts`): one image of this session,
+     * read through the same sources as the turn pipeline (Matrix media from
+     * the homeserver, the session's channel links or their room copies,
+     * http(s)), cut off at the middleware's `maxBytes` (null then), refused
+     * unless the bytes are an image, downscaled for the model when the
+     * oracle binds Cloudflare Images, as base64. An image the resize step
+     * drops resolves null: its original never goes to the model.
      */
-    private async retainAttachmentPayloads(
-      sessionId: string,
-      stateMessages: BaseMessage[],
-    ): Promise<void> {
-      // Nothing captured (an interrupted stream): never offload blindly.
-      if (stateMessages.length === 0) return;
-      const saver = this.saver!;
-      const { retainedIds, rewrites } = applyAttachmentRetention(
-        stateMessages,
-        ATTACHMENT_PAYLOAD_TURNS,
-      );
-      const pending = new Set(rewrites.map((m) => m.id));
-      const stale = await saver.listThreadMessagesMatching(sessionId, {
-        messageType: 'human',
-        contentContains: INLINE_PAYLOAD_NEEDLE,
-      });
-      for (const row of stale) {
-        if (!row.id || retainedIds.has(row.id) || pending.has(row.id)) continue;
-        const rewritten = offloadInlinePayloads(row);
-        if (rewritten) rewrites.push(rewritten);
-      }
-      let replaced = 0;
-      for (const message of rewrites) {
-        if (await saver.replaceThreadMessage(sessionId, message)) replaced += 1;
-      }
-      if (replaced > 0) {
-        console.log(
-          `[user-do] attachments: offloaded the inline payload of ${replaced} message(s) in ${sessionId}`,
-        );
-      }
+    private recallImageLoader(input: {
+      sessionId: string;
+      roomId: string | undefined;
+      /** The links of this turn's channel files (earlier ones come from the store). */
+      channelLinks: ReturnType<typeof channelTurnLinks>;
+    }): RecallImageLoader {
+      return async (meta, { signal, maxBytes }) => {
+        const attachment: AttachmentInput = {
+          filename: meta.filename,
+          mimetype: meta.mimetype,
+          ...(meta.size !== undefined ? { size: meta.size } : {}),
+          ...(meta.mxcUri ? { mxcUri: meta.mxcUri } : {}),
+          ...(meta.eventId ? { eventId: meta.eventId } : {}),
+          ...(meta.channelRef ? { channelRef: meta.channelRef } : {}),
+        };
+        const name = sanitizeAttachmentFilename(attachment.filename);
+        const channel = turnChannelMediaSource({
+          sessionId: input.sessionId,
+          turnLinks: input.channelLinks,
+          store: this.channelAttachmentLinks,
+          channelServiceDid: this.env.CHANNEL_SERVICE_DID,
+        });
+        let loaded: Awaited<ReturnType<typeof loadAttachmentBytes>>;
+        try {
+          loaded = await loadAttachmentBytes(
+            attachment,
+            input.roomId,
+            this.matrixMediaSource(),
+            { signal, maxBytes, channel },
+          );
+        } catch (error) {
+          if (!(error instanceof AttachmentTooLargeError)) throw error;
+          console.warn(
+            `[attachments] recall: "${name}" is over the ${maxBytes}-byte recall limit`,
+          );
+          return null;
+        }
+        const { bytes, mimetype, sniffed } = loaded;
+        // Bytes that are not an image never go back as an image block.
+        const kind = classifyAttachment({
+          mimetype,
+          filename: sniffed ? '' : attachment.filename,
+        });
+        if (kind !== 'image')
+          throw new Error(`content is ${mimetype}, not an image`);
+        const sent = await resizeForModel(bytes, mimetype, this.env.IMAGES, {
+          logger: console,
+        });
+        if (sent.dropped) {
+          console.warn(
+            `[attachments] recall: "${name}" not re-attached: ${sent.dropped}`,
+          );
+          return null;
+        }
+        return {
+          kind: 'image',
+          mimeType: sent.mimetype,
+          base64: bytesToBase64(sent.bytes),
+          filename: name,
+        };
+      };
     }
 
     /**
@@ -5536,17 +9307,22 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private extractionProvider(
       ambientLlm: LlmAdapter,
       platform: OpenRouterLlmAdapter,
-    ): {
-      baseURL: string;
-      apiKey: string;
-      headers: Record<string, string>;
-      model: string;
-    } | null {
+      onModelCall: (call: ModelCallReport) => void,
+      /** The turn may not use platform models: every request is refused. */
+      platformDenied = false,
+    ): ExtractionProvider | null {
       const adapter = isProviderAdapter(ambientLlm) ? ambientLlm : platform;
       if (!adapter.providerConfig.apiKey) return null;
       return {
         ...adapter.providerConfig,
         model: adapter.modelForRole('vision'),
+        onModelCall,
+        ...(platformDenied
+          ? {
+              deniedReason: new PlatformModelsDeniedError('Reading this file')
+                .message,
+            }
+          : {}),
       };
     }
 
@@ -5682,6 +9458,19 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           `[user-do] BYO turn — provider=${byoTurn.provider}, model=${byoTurn.mainModelId}, did=${req.identity.userDid}`,
         );
       }
+      // A gate restricted the turn to the person's own provider
+      // (`TurnRequest.platformModels`): a turn that would not run on it
+      // fails here, before any model is called; on a BYO turn every role the
+      // provider does not serve is denied, a refused BYO model is not
+      // answered by the platform, and the platform-only work around the
+      // turn (title, file reading, routing, Decisions) is skipped below.
+      const platformDenied = req.platformModels === 'deny';
+      if (platformDenied && !byoTurn)
+        throw new PlatformModelsDeniedError(
+          requestedModel !== undefined
+            ? `The model "${requestedModel}"`
+            : 'This message',
+        );
       // On a BYO turn the swapped adapter serves every role the provider
       // covers, so the whole turn runs on the user's credential; the
       // credential lives only in the adapter's closure.
@@ -5689,12 +9478,13 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         ? {
             ...baseAmbient,
             llm: createByoLlmAdapter(
-              baseAmbient.llm,
+              platformDenied ? deniedPlatformLlm() : baseAmbient.llm,
               {
                 credential: byoTurn.credential,
                 mainModelId: byoTurn.mainModelId,
                 chatGptBackend: byoTurn.chatGptBackend,
                 streamLiveness: streamLivenessFromEnv(core.validatedEnv, 'byo'),
+                ...(platformDenied ? { platformFallback: false } : {}),
               },
               console,
             ),
@@ -5736,6 +9526,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       // is the run's own.
       const abortController = run.abortController;
       this.aborts.set(req.sessionId, abortController);
+      // Every model call of this attempt, wherever it is made (the agent,
+      // its files, its Decisions, its title), reported once each to
+      // `onModelCall` and collected for the attempt's `onTurnUsage`.
+      const { modelCalls, reportCall } = run;
 
       // Every turn runs inside the user's oracle room, like the Node
       // runtime's request preparer: plugins key per-room state on it and the
@@ -5766,6 +9560,13 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         configurable: { thread_id: req.sessionId },
       });
       const priorState = existing?.checkpoint.channel_values ?? {};
+      // A new thread, or quiet for longer than the provider's cache lives:
+      // this turn pays a miss whatever it sends, so it is the one to change
+      // the prefix on.
+      const coldTurn =
+        !existing ||
+        turnAt.getTime() - Date.parse(existing.checkpoint.ts) >=
+          contextBudget.cacheColdMs;
       // What the memory engine knows about the user, for the prompt's
       // context block: started now so the round-trip overlaps the rest of
       // the build, settled right before the agent is built.
@@ -5779,6 +9580,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             prior: priorState.userContext,
             client: req.client,
             roomKind: req.roomKind,
+            coldTurn,
           });
 
       // A Matrix turn with no usable delegation: ask the web app to open its
@@ -5810,41 +9612,81 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       // native capabilities, send images/files inline when it reads them,
       // otherwise the `vision` role turns them into text on the platform key;
       // originals are archived to the user's sandbox when one is reachable.
-      const attachmentInputs = parseAttachmentInputs(
-        body.attachments ?? req.attachments,
-      );
+      // A channel turn's files are read by their `channel:` reference; their
+      // links stay on the server (the run request and the session's link
+      // store), out of every message and note.
       const attachmentModel =
         effectiveModel && isAllowedModel(effectiveModel)
           ? effectiveModel
           : getDefaultModelId(core.validatedEnv);
-      const prepared =
-        attachmentInputs.length > 0
-          ? await prepareAttachments(
-              {
-                text: body.message,
-                attachments: attachmentInputs,
-                roomId: sessionRoomId,
-                model: attachmentModel,
-                caps: getModelCapabilities(attachmentModel),
-              },
-              {
-                source: this.matrixMediaSource(),
-                extraction: this.extractionProvider(baseAmbient.llm, core.llm),
-                sandbox: await this.sandboxArchiveConfig(req.identity.userDid),
-                signal: abortController.signal,
-                logger: console,
-              },
+      const turnLinks = channelTurnLinks(req);
+      const channelMedia = turnLinks.length
+        ? turnChannelMediaSource({
+            sessionId: req.sessionId,
+            turnLinks,
+            store: this.channelAttachmentLinks,
+            channelServiceDid: this.env.CHANNEL_SERVICE_DID,
+          })
+        : undefined;
+      if (turnLinks.length && !run.resumed)
+        await this.channelAttachmentLinks?.put(req.sessionId, turnLinks);
+      // A channel turn's files are also posted to the session thread as
+      // encrypted media events (attachments/room-media.ts), in the
+      // background: the run names each by its `channel:` reference, and the
+      // copies read on the way reach the pipeline instead of a second
+      // download. A resumed attempt posts nothing.
+      const threadCopies =
+        turnLinks.length && sessionRoomId
+          ? this.postChannelFilesToThread(
+              req,
+              sessionRoomId,
+              abortController.signal,
+              run.resumed,
             )
           : null;
+      const attachmentInputs = turnAttachmentInputs(req, body.attachments);
+      const { prepared, metas: turnMetas } = await prepareTurnAttachments({
+        inputs: attachmentInputs,
+        resumed: run.resumed,
+        prepare: async () =>
+          prepareAttachments(
+            {
+              text: body.message,
+              attachments: attachmentInputs,
+              roomId: sessionRoomId,
+              model: attachmentModel,
+              caps: getModelCapabilities(attachmentModel),
+            },
+            {
+              source: this.matrixMediaSource(),
+              ...(channelMedia ? { channel: channelMedia } : {}),
+              ...(threadCopies ? { preloaded: threadCopies } : {}),
+              extraction: this.extractionProvider(
+                baseAmbient.llm,
+                core.llm,
+                reportCall,
+                platformDenied,
+              ),
+              sandbox: await this.sandboxArchiveConfig(req.identity.userDid),
+              ...(this.env.IMAGES ? { images: this.env.IMAGES } : {}),
+              signal: abortController.signal,
+              logger: console,
+            },
+          ),
+      });
+      // Copies the pipeline did not take (a file it refused) go now, not
+      // with the turn.
+      threadCopies?.clear();
       if (prepared) {
         console.log(
           `[user-do] attachments: ${attachmentInputs.length} attached, ${prepared.extracted.length} extracted, ${Array.isArray(prepared.content) ? prepared.content.length - 1 : 0} native`,
         );
       }
 
-      // `view_attachment` for this session: payloads older than the newest
-      // `ATTACHMENT_PAYLOAD_TURNS` user turns are placeholders by now (see
-      // `retainAttachmentPayloads`); the tool fetches one again on demand.
+      // `view_attachment` for this session: attachment bytes are never
+      // stored with the conversation (the checkpointer keeps a placeholder,
+      // `src/sqlite/inline-payloads.ts`); the tool fetches one again on
+      // demand.
       // Cleanups registered by tools for THIS turn (MCP clients …): run once
       // the turn ends, however it ends — see `RuntimeContext.onTurnEnd`.
       abortController.signal.addEventListener('abort', () => {
@@ -5858,7 +9700,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             model: attachmentModel,
             ambientLlm: baseAmbient.llm,
             platform: core.llm,
+            onModelCall: reportCall,
+            platformDenied,
             signal: abortController.signal,
+            turnMetas,
+            channelLinks: turnLinks,
           });
 
       // Request metadata (editor room, space, session run, entity) → state,
@@ -5870,11 +9716,6 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         suppliedContextOnly ? {} : priorState,
       );
 
-      // Capability router: predict the on-demand plugin this message needs
-      // and preload it for THIS turn only. `on` is awaited here, ahead of the
-      // first model call; `shadow` returns at once and logs its verdict when
-      // it lands. The preload never enters `stateInput` — the checkpointed
-      // `loadedPlugins` channel is written by `load_capability` alone.
       const priorLoaded: ReadonlySet<string> = new Set(
         priorMeta.loadedPlugins ?? [],
       );
@@ -5886,52 +9727,103 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       // switch or per-DID allowlist — see `resolveLangsmithTracing`).
       // A supplied-context turn is never traced: its source and output stay
       // off third-party services whatever the tracing switches say.
+      const langsmithEnv = langsmithEnvFromWorkerEnv(this.env);
       const tracing: LangsmithTracingDecision = suppliedContextOnly
         ? { metadata: {} }
         : resolveLangsmithTracing({
             userDid: req.identity.userDid,
             client: req.client,
-            env: langsmithEnvFromWorkerEnv(this.env),
+            env: langsmithEnv,
+            // This object's own tracing client: one shared across the
+            // isolate's objects uploads with another object's I/O.
+            owner: this,
           });
-      const preloadedPlugins =
-        !suppliedContextOnly && this.capabilityRouter
-          ? await this.capabilityRouter({
-              mode: capabilityRouterMode(core.validatedEnv.CAPABILITY_ROUTER),
-              manifests: core.registries.manifests.collect(),
-              loaded: priorLoaded,
-              hidden: () =>
-                bootHiddenPlugins({
-                  registries: core.registries,
-                  buildCtx: core.buildCtx(),
-                  has: (resource, action) =>
-                    ambient.ucan.hasCapability(
-                      ucanDelegation,
-                      resource,
-                      action,
-                    ),
-                }),
-              hasCapability: (resource, action) =>
-                ambient.ucan.hasCapability(ucanDelegation, resource, action),
-              text: body.message,
+      // IXO Traces: on when the Worker has a traces key and an endpoint or
+      // binding (`tracesConfigFromEnv`), for the users LangSmith's rule
+      // selects unless `TRACES_TRACED_DIDS` says otherwise
+      // (`turnTracesUsersFromEnv`). It sends the turn once, after the reply
+      // (`finish` in the turn's cleanups), and never a supplied-context
+      // turn. A user it does not trace gets no tracer at all: no marker, no
+      // payload, no request.
+      const tracesConfig = suppliedContextOnly
+        ? undefined
+        : tracesConfigFromEnv(this.env, console);
+      const turnTracer =
+        tracesConfig &&
+        isTracedUser(
+          turnTracesUsersFromEnv(this.env, langsmithEnv, console),
+          req.identity.userDid,
+        )
+          ? new TurnTracer({
+              config: tracesConfig,
+              waitUntil: (work) => this.ctx.waitUntil(work),
+              logger: console,
+              owner: this,
+              threadId: req.sessionId,
+              userId: req.identity.userDid,
+              userText: body.message,
+              oracleDid: this.env.ORACLE_DID,
+              // The env schema's default.
+              network: this.env.NETWORK ?? 'mainnet',
+              channel: req.channel?.provider ?? req.client,
               requestId: req.requestId,
               signal: abortController.signal,
-              trace: {
-                ...(tracing.callbacks && { callbacks: tracing.callbacks }),
-                // `thread_id` matches the graph run's, so LangSmith's thread
-                // view groups the router span with the turn.
-                metadata: {
-                  ...tracing.metadata,
-                  thread_id: req.sessionId,
-                  request_id: req.requestId,
-                },
-              },
-              onShadowVerdict: (wouldPreload) =>
-                this.shadowRoutes.set(req.sessionId, {
-                  requestId: req.requestId,
-                  priorLoaded,
-                  wouldPreload,
-                }),
+              // The calls it did not see as runs (the router's Decision,
+              // attachment extraction, middleware hooks' models) count too.
+              modelCalls: () => modelCalls.snapshot(),
             })
+          : undefined;
+      if (turnTracer) turnDisposables.add(() => turnTracer.finish());
+      // Capability router: from what is left to load this turn (the build
+      // works that out from the turn's tools), the plugins this message needs.
+      // `on` is awaited in the build, ahead of the first model call, and the
+      // plugins load on the thread like any other; `shadow` returns at once
+      // and logs its verdict when it lands. A resumed attempt keeps what the
+      // run started with.
+      const router = this.capabilityRouter;
+      const routeCapabilities =
+        !suppliedContextOnly && !run.resumed && router
+          ? (candidates: readonly RegisteredManifest[]) =>
+              router({
+                mode: capabilityRouterMode(core.validatedEnv.CAPABILITY_ROUTER),
+                candidates,
+                ...preloadThreshold(coldTurn, core.validatedEnv),
+                text: body.message,
+                recentTurns: async () =>
+                  recentTurnTexts(
+                    await saver.listRecentThreadMessages(
+                      req.sessionId,
+                      ROUTER_RECENT_ROWS,
+                    ),
+                    ROUTER_RECENT_TURNS,
+                    ROUTER_RECENT_TURN_CHARS,
+                  ),
+                requestId: req.requestId,
+                evaluator: platformDenied
+                  ? deniedDecisions()
+                  : reportingDecisions(
+                      core.decisions,
+                      reportCall,
+                      () => 'routing',
+                    ),
+                signal: abortController.signal,
+                trace: {
+                  ...(tracing.callbacks && { callbacks: tracing.callbacks }),
+                  // `thread_id` matches the graph run's, so LangSmith's thread
+                  // view groups the router span with the turn.
+                  metadata: {
+                    ...tracing.metadata,
+                    thread_id: req.sessionId,
+                    request_id: req.requestId,
+                  },
+                },
+                onShadowVerdict: (wouldPreload) =>
+                  this.shadowRoutes.set(req.sessionId, {
+                    requestId: req.requestId,
+                    priorLoaded,
+                    wouldPreload,
+                  }),
+              })
           : undefined;
 
       // Host page-context / safety-guardrail hooks, resolved against this
@@ -5997,6 +9889,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         outputReserveTokens: contextBudget.outputReserveTokens,
         signal: abortController.signal,
         logger: console,
+        onModelCall: reportCall,
       });
       const deadline = setTimeout(() => {
         if (abortController.signal.aborted) return;
@@ -6075,22 +9968,29 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         delivery.kind === 'chat' && this.artifacts?.canShare
           ? this.artifacts
           : null;
-      const turnTools = artifacts
-        ? [
-            {
-              tool: buildCreateArtifactTool(async (input) =>
-                artifacts.create({
-                  artifactId: await artifactIdFor(run.runId, input.source),
-                  sessionId: req.sessionId,
-                  runId: run.runId,
-                  title: input.title,
-                  content: input.content,
-                }),
-              ),
-              returnDirect: true,
-            },
-          ]
-        : [];
+      const turnTools = [
+        ...(artifacts
+          ? [
+              {
+                tool: buildCreateArtifactTool(async (input) =>
+                  artifacts.create({
+                    artifactId: await artifactIdFor(run.runId, input.source),
+                    sessionId: req.sessionId,
+                    runId: run.runId,
+                    title: input.title,
+                    content: input.content,
+                  }),
+                ),
+                returnDirect: true,
+              },
+            ]
+          : []),
+        // Buttons, lists, link buttons and cards: only on a turn whose
+        // gateway said what it can show (`render`).
+        ...(delivery.kind === 'chat' && delivery.render
+          ? buildRichMessageTools(delivery.render, delivery.surface)
+          : []),
+      ];
 
       // The prefetched user context on first contact (bounded by the cap and
       // the turn's abort); a wait past the grace tells a Portal client what
@@ -6102,13 +10002,44 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           )
         : undefined;
 
+      // On a cold turn the thread's history shows which capabilities it has
+      // moved on from. The messages are read only then, and only for a
+      // thread with something to unload; the editor stays while its context
+      // is active, and a resumed attempt keeps what the run started with.
+      const unloadable = (priorMeta.loadedPlugins ?? []).filter(
+        (plugin) =>
+          plugin !== EDITOR_PLUGIN_NAME ||
+          !editorContextActive(meta, priorMeta),
+      );
+      const capabilityExpiry =
+        coldTurn &&
+        !run.resumed &&
+        contextBudget.pluginIdleTurns > 0 &&
+        unloadable.length > 0
+          ? {
+              loaded: unloadable,
+              maxIdleTurns: contextBudget.pluginIdleTurns,
+              messages: await this.contextMessages(req.sessionId),
+            }
+          : undefined;
+
       const built = await createMainAgent({
         executionProfile: req.executionProfile,
+        ...(capabilityExpiry ? { capabilityExpiry } : {}),
         registries: core.registries,
         identity: core.identity,
         config: core.validatedEnv,
         availablePlugins: core.availablePlugins,
-        preloadedPlugins,
+        ...(routeCapabilities ? { routeCapabilities } : {}),
+        promptCache: {
+          cold: coldTurn && !run.resumed,
+          ...(priorMeta.promptGuides
+            ? { promptGuides: priorMeta.promptGuides }
+            : {}),
+          ...(priorMeta.capabilityUsage
+            ? { capabilityUsage: priorMeta.capabilityUsage }
+            : {}),
+        },
         byoProvider: byoTurn?.provider,
         contextBudget,
         turnBudget: budget,
@@ -6128,6 +10059,13 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         ambient: {
           ...ambient,
           llm: meteredLlm,
+          ...(platformDenied
+            ? { decisions: deniedDecisions() }
+            : ambient.decisions
+              ? {
+                  decisions: reportingDecisions(ambient.decisions, reportCall),
+                }
+              : {}),
           attachments: attachmentAccess,
           onTurnEnd: (dispose) => turnDisposables.add(dispose),
           markDispatched,
@@ -6165,10 +10103,33 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           ...(hostRoomTitle
             ? {
                 getRoomTitle: (roomId: string) =>
-                  hostRoomTitle(roomId, ambient),
+                  hostRoomTitle(roomId, { ...ambient, llm: meteredLlm }),
               }
             : {}),
-          ...(hostSafetyModel ? { safetyModel: hostSafetyModel(ambient) } : {}),
+          ...(hostSafetyModel
+            ? {
+                safetyModel: hostSafetyModel({
+                  ...ambient,
+                  llm: purposeLlm(meteredLlm, 'safety'),
+                }),
+              }
+            : {}),
+          // The images of the newest user turns, back in each model request
+          // (their bytes are not stored with the conversation).
+          ...(suppliedContextOnly
+            ? {}
+            : {
+                attachmentRecall: {
+                  loadImage: this.recallImageLoader({
+                    sessionId: req.sessionId,
+                    roomId: sessionRoomId,
+                    channelLinks: turnLinks,
+                  }),
+                  imageInput: getModelCapabilities(attachmentModel).image,
+                  signal: abortController.signal,
+                  cache: this.recallCache,
+                },
+              }),
         },
         requestCtx: {
           user: {
@@ -6178,6 +10139,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
               (await this.resolveMatrixUserId(req.identity.userDid)) ??
               '',
             ucanDelegation,
+            ...billingUserFields(req.billingDelegation),
             timezone: req.identity.timezone,
             currentTime: turnAt.toISOString(),
           },
@@ -6185,7 +10147,33 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             id: req.sessionId,
             client: req.client,
             requestId: req.requestId,
+            runId: run.runId,
+            ...(req.channel?.bindingRevision
+              ? {
+                  channel: {
+                    provider: req.channel.provider,
+                    bindingId: req.channel.bindingId,
+                    bindingRevision: req.channel.bindingRevision,
+                    ...(req.channel.attachments?.length
+                      ? { attachments: req.channel.attachments }
+                      : {}),
+                    ...(req.channel.providerSentAt !== undefined
+                      ? { providerSentAt: req.channel.providerSentAt }
+                      : {}),
+                    // Plugin code only: unlike `providerSentAt`, never on
+                    // the human message (content or kwargs) or in a log.
+                    ...(req.channel.entryPoint
+                      ? { entryPoint: req.channel.entryPoint }
+                      : {}),
+                  },
+                }
+              : {}),
             roomId: sessionRoomId,
+            // The app's own panel speaks HTTP: a room or channel message
+            // carries no client metadata.
+            ...(req.client === 'portal' && meta.hostApp
+              ? { hostApp: meta.hostApp }
+              : {}),
           },
           model: effectiveModel,
         },
@@ -6203,7 +10191,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         checkpointer: saver,
         abortSignal: abortController.signal,
       });
-      const { agent, context } = built;
+      const { agent, context, guideNote } = built;
       for (const [name, effect] of built.toolEffects)
         toolEffects.set(name, effect);
       for (const [name, surface] of built.toolSurfaces)
@@ -6245,43 +10233,80 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       const timeNote = suppliedContextOnly
         ? undefined
         : renderTurnTimeNote(turnAt, req.identity.timezone);
-      const content = timeNote ? withTurnTimeNote(spoken, timeNote) : spoken;
+      // A delivery notice, or an event's note, stands where the
+      // person's words would be (the message is empty): readers take it off
+      // with `userContent` and hide the message (`isDeliveryNoticeMessage`).
+      const noticeNote =
+        channelDeliveryNote(req.channel?.notice) ?? req.channel?.eventNote;
+      const noticed = noticeNote
+        ? withTurnTimeNote(spoken, noticeNote)
+        : spoken;
+      const choiceNote = channelChoiceNote(req.channel?.choice);
+      const tapped = choiceNote
+        ? withTurnTimeNote(noticed, choiceNote)
+        : noticed;
+      const replyNote = channelReplyNote(
+        req.channel?.replyContext,
+        channelSurfaceLabel(req.channel?.provider),
+      );
+      const referenced = replyNote
+        ? withTurnTimeNote(tapped, replyNote)
+        : tapped;
+      const guided = guideNote
+        ? withTurnTimeNote(referenced, guideNote.text)
+        : referenced;
+      const content = timeNote ? withTurnTimeNote(guided, timeNote) : guided;
+      const human = new HumanMessage({
+        content,
+        additional_kwargs: {
+          timestamp: turnAt.toISOString(),
+          ...(timeNote ? { [TURN_TIME_NOTE_KWARG]: timeNote } : {}),
+          ...(replyNote ? { [CHANNEL_REPLY_NOTE_KWARG]: replyNote } : {}),
+          ...(choiceNote ? { [CHANNEL_CHOICE_NOTE_KWARG]: choiceNote } : {}),
+          ...(req.channel?.providerSentAt !== undefined
+            ? { [CHANNEL_PROVIDER_SENT_AT_KWARG]: req.channel.providerSentAt }
+            : {}),
+          ...(req.channel ? { [CHANNEL_REQUEST_ID_KWARG]: req.requestId } : {}),
+          ...(noticeNote
+            ? { [CHANNEL_DELIVERY_NOTICE_KWARG]: noticeNote }
+            : {}),
+          ...(guideNote
+            ? {
+                [TURN_GUIDE_NOTE_KWARG]: guideNote.text,
+                [USAGE_CARRIED_KWARG]: guideNote.plugins,
+              }
+            : {}),
+          oracleName: core.identity.name,
+          msgFromMatrixRoom: req.client === 'matrix',
+          ...speakerKwargs,
+          ...(req.channel
+            ? {
+                'org.ixo.qi.origin': channelOrigin(req.channel),
+                ...(req.channel.replyTo
+                  ? { 'org.ixo.qi.reply': req.channel.replyTo }
+                  : {}),
+              }
+            : {}),
+          ...attachmentKwargs,
+        },
+      });
       const stateInput = {
-        messages: [
-          new HumanMessage({
-            content,
-            additional_kwargs: {
-              timestamp: turnAt.toISOString(),
-              ...(timeNote ? { [TURN_TIME_NOTE_KWARG]: timeNote } : {}),
-              oracleName: core.identity.name,
-              msgFromMatrixRoom: req.client === 'matrix',
-              ...speakerKwargs,
-              ...(req.channel
-                ? { 'org.ixo.qi.origin': channelOrigin(req.channel) }
-                : {}),
-              ...attachmentKwargs,
-            },
-          }),
-          // Extraction-lane text rides as hidden context messages (the
-          // transcript hides AI messages that carry an `attachment`), as on Node.
-          ...(prepared?.extracted ?? []).map(
-            (item) =>
-              new AIMessage({
-                content: item.text,
-                additional_kwargs: {
-                  msgFromMatrixRoom: req.client === 'matrix',
-                  timestamp: new Date().toISOString(),
-                  attachment: item.meta,
-                },
-              }),
-          ),
-        ],
+        // Hidden attachment context (the transcript hides AI messages that
+        // carry an `attachment`): native-lane notes precede the person's
+        // message, extraction-lane text follows it, as on Node.
+        messages: assembleTurnMessages({
+          human,
+          extracted: prepared?.extracted ?? [],
+          nativeNotes: prepared?.nativeNotes ?? [],
+          matrixRoom: req.client === 'matrix',
+        }),
         config: { did: req.identity.userDid },
         client: req.client,
         // First contact's gathered context is checkpointed with the turn,
         // every slot present; later turns write nothing and keep it.
         ...(userContext ? { userContext } : {}),
         ...metadataGraphInput(meta, priorMeta),
+        ...built.stateUpdate,
         ...surface.input,
       };
       const config = {
@@ -6290,7 +10315,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         signal: abortController.signal,
         recursionLimit: turnRecursionLimit(this.env),
         metadata: tracing.metadata,
-        callbacks: [meteredLlm.callback, ...(tracing.callbacks ?? [])],
+        callbacks: [
+          meteredLlm.callback,
+          ...(tracing.callbacks ?? []),
+          ...(turnTracer ? [turnTracer] : []),
+        ],
       };
       return {
         agent,
@@ -6305,6 +10334,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         usage: (): string => JSON.stringify(budget.snapshot()),
         delivery,
         domainContext: built.domainContext,
+        modelCalls,
+        reportCall,
       };
     }
 
@@ -6342,8 +10373,21 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       req: TurnRequest,
       text: string,
       who: 'user' | 'oracle',
+      receipt = false,
     ): Promise<void> {
-      if (req.client === 'matrix') return Promise.resolve();
+      const queued = this.queueReplay(req, text, who, receipt);
+      // The turn's file events follow the person's text on the chain.
+      if (who === 'user') this.noteChannelTextQueued(req);
+      return queued;
+    }
+
+    private queueReplay(
+      req: TurnRequest,
+      text: string,
+      who: 'user' | 'oracle',
+      receipt: boolean,
+    ): Promise<void> {
+      if (req.client === 'matrix' && !receipt) return Promise.resolve();
       if (req.sessionId.startsWith(SYNTHETIC_SESSION_PREFIX))
         return Promise.resolve();
       // A local session id has no marker event to thread on: the user had
@@ -6358,6 +10402,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         req.sessionId,
         async () => {
           const roomId =
+            (receipt ? req.roomId : undefined) ??
             this.sessionRooms.get(req.sessionId) ??
             req.roomId ??
             (await this.sessions?.getSession(req.sessionId))?.roomId ??
@@ -6381,11 +10426,22 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             txnId: req.channel
               ? `channel-${await channelRequestHash(JSON.stringify([req.identity.userDid, req.channel.bindingId, req.requestId, who]))}`
               : mirrorTxnId(req.sessionId, req.requestId, who),
-            ...(req.channel ? { origin: req.channel } : {}),
+            ...(req.channel
+              ? {
+                  origin: {
+                    provider: req.channel.provider,
+                    bindingId: req.channel.bindingId,
+                    remoteMessageRef: req.channel.remoteMessageRef,
+                    ...(who === 'user' && req.channel.replyTo
+                      ? { replyTo: req.channel.replyTo }
+                      : {}),
+                  },
+                }
+              : {}),
           };
         },
         label,
-        req.client === 'channel',
+        req.client === 'channel' || receipt,
       );
     }
 
@@ -6397,7 +10453,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                 send.roomId,
                 'm.room.message',
                 JSON.stringify(mirrorEventContent(send)),
-                { txnId: send.txnId },
+                { txnId: send.txnId, priority: 'background' },
               )
             : this.gateway.sendText(send.roomId, send.body, {
                 threadId: send.threadId,
@@ -6407,6 +10463,11 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                 priority: 'background',
                 txnId: send.txnId,
               }),
+        sendEvent: (roomId, content, txnId) =>
+          this.gateway.sendEvent(roomId, 'm.room.message', content, {
+            txnId,
+            priority: 'background',
+          }),
         keepAlive: (work) => this.ctx.waitUntil(work),
         log: (message) => console.log(message),
         warn: (message) => console.warn(message),
@@ -6414,21 +10475,296 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       return this.mirror;
     }
 
+    /**
+     * The oracle's plugin device (`botCredentials`): what channel files are
+     * uploaded and Matrix media downloaded with. One gateway RPC per
+     * instance, shared by concurrent callers. A caller the homeserver
+     * answered 401 passes the token it used as `rejected`: the cache is
+     * dropped only when it still holds that token, and the gateway
+     * re-validates its device (or logs it in again) once for everyone.
+     */
+    private pluginDevice(
+      opts: { rejected?: string } = {},
+    ): Promise<BotCredentials> {
+      if (
+        opts.rejected &&
+        this.pluginCredentials?.accessToken === opts.rejected
+      )
+        this.pluginCredentials = null;
+      if (this.pluginCredentials)
+        return Promise.resolve(this.pluginCredentials);
+      this.pluginCredentialsLoad ??= this.gateway
+        .botCredentials(opts.rejected ? { rejected: opts.rejected } : {})
+        .then((credentials) => {
+          this.pluginCredentials = credentials;
+          return credentials;
+        })
+        .finally(() => {
+          this.pluginCredentialsLoad = null;
+        });
+      return this.pluginCredentialsLoad;
+    }
+
+    /**
+     * The mirror pass has queued the person's text of channel request
+     * `req` on the session chain (or found none to queue): release the
+     * request's file events waiting for it, or remember it for a turn that
+     * has not asked yet. Only requests with files are tracked; entries older
+     * than the wait are dropped.
+     */
+    private noteChannelTextQueued(req: TurnRequest): void {
+      if (req.client !== 'channel' || !req.channel?.attachments?.length) return;
+      const entry = this.channelTextQueued.get(req.requestId);
+      if (entry?.waiter) {
+        this.channelTextQueued.delete(req.requestId);
+        entry.waiter();
+        return;
+      }
+      const now = Date.now();
+      for (const [requestId, noted] of this.channelTextQueued)
+        if (!noted.waiter && now - noted.at > CHANNEL_MEDIA_TEXT_WAIT_MS)
+          this.channelTextQueued.delete(requestId);
+      this.channelTextQueued.set(req.requestId, { at: now });
+    }
+
+    /**
+     * `queued` resolves once the person's text of `requestId` is queued on
+     * the session chain (true), after `CHANNEL_MEDIA_TEXT_WAIT_MS` (false),
+     * or with null when `cancel` is called first (nothing left to post).
+     */
+    private afterChannelText(requestId: string): {
+      queued: Promise<boolean | null>;
+      cancel: () => void;
+    } {
+      const noted = this.channelTextQueued.get(requestId);
+      if (noted && !noted.waiter) {
+        this.channelTextQueued.delete(requestId);
+        return { queued: Promise.resolve(true), cancel: () => undefined };
+      }
+      let settle: (value: boolean | null) => void = () => undefined;
+      const queued = new Promise<boolean | null>((resolve) => {
+        settle = resolve;
+      });
+      const finish = (value: boolean | null): void => {
+        clearTimeout(timer);
+        if (this.channelTextQueued.get(requestId)?.waiter === waiter)
+          this.channelTextQueued.delete(requestId);
+        settle(value);
+      };
+      const waiter = (): void => finish(true);
+      const timer = setTimeout(() => finish(false), CHANNEL_MEDIA_TEXT_WAIT_MS);
+      this.channelTextQueued.set(requestId, { at: Date.now(), waiter });
+      return { queued, cancel: () => finish(null) };
+    }
+
+    /**
+     * Post a channel turn's files as encrypted media events in the session
+     * thread (`attachments/room-media.ts`), off the turn's critical path.
+     * Returns at once: per file the turn may read directly
+     * (`channelFilesToKeep`), a promise of its verified plaintext, resolved
+     * as soon as the read passes its check, or null when no copy comes (the
+     * pipeline then reads the gateway as before). In the background:
+     *
+     * - the encryption check and the plugin device, bounded with the uploads'
+     *   reads by `CHANNEL_MEDIA_TURN_TIMEOUT_MS` from now and by the run's
+     *   signal; on a failure (or a room that is not Megolm-encrypted) one
+     *   line is logged and nothing is posted;
+     * - the uploads (`startChannelFileUploads`), kept alive by `waitUntil`;
+     * - one event per file on the session's mirror chain, queued in message
+     *   order right after the person's text (`afterChannelText`) at
+     *   background priority, each within `CHANNEL_MEDIA_SEND_TIMEOUT_MS`;
+     *   their event ids (with each event's media info) then go to the link
+     *   store (`setEventIds`), whose room
+     *   copies serve the files once their links expire.
+     *
+     * A resumed attempt posts nothing: its first attempt did, or lost the
+     * uploads with the object, and the person's message is in the
+     * checkpoint already.
+     */
+    private postChannelFilesToThread(
+      req: TurnRequest,
+      roomId: string,
+      runSignal: AbortSignal,
+      resumed: boolean,
+    ): Map<string, Promise<ThreadFileCopy | null>> {
+      const copies = new Map<string, Promise<ThreadFileCopy | null>>();
+      const files = channelThreadFiles(req);
+      const channel = req.channel;
+      // A channel session is always a thread under its marker event.
+      if (
+        resumed ||
+        !files.length ||
+        !channel ||
+        !req.sessionId.startsWith('$')
+      )
+        return copies;
+      const keep = channelFilesToKeep(files);
+      const pending = new Map<
+        string,
+        (copy: Promise<ThreadFileCopy | null> | null) => void
+      >();
+      for (const ref of keep)
+        copies.set(
+          ref,
+          new Promise((resolve) => {
+            pending.set(ref, resolve);
+          }),
+        );
+      const textOrder = this.afterChannelText(req.requestId);
+      const deadline = Date.now() + CHANNEL_MEDIA_TURN_TIMEOUT_MS;
+
+      const started = (async (): Promise<ChannelFileUpload[]> => {
+        const setup = boundedSignal(
+          runSignal,
+          CHANNEL_MEDIA_TURN_TIMEOUT_MS,
+          'Preparing the channel file posts',
+        );
+        try {
+          const [encrypted, device] = await untilAborted(
+            Promise.all([this.roomIsEncrypted(roomId), this.pluginDevice()]),
+            setup.signal,
+          );
+          if (!encrypted) {
+            console.warn(
+              `[attachments] channel files of ${req.sessionId} not posted to its thread: the room is not end-to-end encrypted`,
+            );
+            return [];
+          }
+          const run = startChannelFileUploads({
+            files,
+            sessionId: req.sessionId,
+            deps: {
+              origins: channelGatewayOrigins(this.env.CHANNEL_SERVICE_DID),
+              homeserver: {
+                baseUrl: device.baseUrl,
+                accessToken: device.accessToken,
+              },
+              keep,
+              turnTimeoutMs: Math.max(0, deadline - Date.now()),
+              onUnauthorized: (token) => {
+                void this.pluginDevice({ rejected: token }).catch(
+                  () => undefined,
+                );
+              },
+              log: console,
+            },
+          });
+          this.ctx.waitUntil(run.done);
+          for (const upload of run.uploads)
+            pending.get(upload.file.ref)?.(upload.copy);
+          return run.uploads;
+        } catch (error) {
+          console.warn(
+            `[attachments] channel files of ${req.sessionId} not posted to its thread; the turn reads them from the channel gateway: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return [];
+        } finally {
+          setup.release();
+          // A copy not handed over by now never comes (a resolved one stays).
+          for (const resolve of pending.values()) resolve(null);
+        }
+      })();
+
+      const origin = {
+        provider: channel.provider,
+        bindingId: channel.bindingId,
+        remoteMessageRef: channel.remoteMessageRef,
+      };
+      // Nothing to post: the events need not wait for the text.
+      void started.then((uploads) => {
+        if (uploads.length === 0) textOrder.cancel();
+      });
+      const posted = textOrder.queued.then(async (afterText) => {
+        if (afterText === null) return;
+        if (!afterText)
+          console.warn(
+            `[attachments] the text of ${req.requestId} was not queued within ${CHANNEL_MEDIA_TEXT_WAIT_MS} ms; its files are queued without it`,
+          );
+        // Queued synchronously, one after the other: the chain keeps the
+        // message order whichever upload ends first.
+        // What a later `/channels/media` read needs of each posted event
+        // (its mxc, `EncryptedFile` fields, type, name, size), kept with
+        // the link row so that read never asks the shared gateway object.
+        const postedMedia = new Map<string, EventMediaInfo>();
+        const sent = await Promise.all(
+          files.map(async (file): Promise<[string, string] | null> => {
+            const bound = boundedSignal(
+              undefined,
+              CHANNEL_MEDIA_SEND_TIMEOUT_MS,
+              'Posting the channel file',
+            );
+            try {
+              const eventId = await this.roomMirror().sendMedia(
+                req.sessionId,
+                async () => {
+                  const upload = (await started).find(
+                    (entry) => entry.file.ref === file.ref,
+                  );
+                  // A failed upload is logged by `startChannelFileUploads`.
+                  const media = await upload?.uploaded.catch(() => null);
+                  if (!media) return null;
+                  postedMedia.set(file.ref, roomCopyMediaInfo(media));
+                  return {
+                    roomId,
+                    threadId: req.sessionId,
+                    txnId: await channelMediaTxnId({
+                      userDid: req.identity.userDid,
+                      bindingId: channel.bindingId,
+                      requestId: req.requestId,
+                      index: file.index,
+                    }),
+                    origin,
+                    media,
+                  };
+                },
+                'channel file',
+                bound.signal,
+              );
+              return eventId ? [file.ref, eventId] : null;
+            } catch (error) {
+              console.warn(
+                `[attachments] channel file ${file.ref} not posted to thread ${req.sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+              return null;
+            } finally {
+              bound.release();
+            }
+          }),
+        );
+        const eventIds = new Map(
+          sent.filter((entry): entry is [string, string] => entry !== null),
+        );
+        await this.channelAttachmentLinks?.setEventIds(
+          req.sessionId,
+          eventIds,
+          postedMedia,
+        );
+      });
+      this.ctx.waitUntil(
+        posted.catch((error: unknown) => {
+          console.warn(
+            `[attachments] channel file posts of ${req.sessionId} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }),
+      );
+      return copies;
+    }
+
     private async afterTurn(
       sessionId: string,
       messages: BaseMessage[],
       disposition: RequestDisposition = { kind: 'agent' },
       signal?: AbortSignal,
+      /** The turn's model-call reporting, for the title's call. */
+      reporting?: {
+        observe: (call: ModelCallReport) => void;
+        calls: TurnModelCalls;
+        /** false: no generated title (the turn may not use platform models). */
+        title?: boolean;
+      },
     ): Promise<void> {
       const sessions = this.sessions!;
       await sessions.touchSession(sessionId);
-      await this.retainAttachmentPayloads(sessionId, messages).catch(
-        (err: unknown) => {
-          console.warn(
-            `[user-do] attachment payload retention failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        },
-      );
       if (disposition.kind === 'agent')
         await this.compareShadowRoute(sessionId);
       const row = await sessions.getSession(sessionId);
@@ -6441,13 +10777,24 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       if (
         row &&
         (!row.title || row.title === UNTITLED_SESSION) &&
+        reporting?.title !== false &&
         !(await this.isRestrictedTaskSession(sessionId))
       ) {
         if (disposition.kind === 'direct-read')
           await sessions.setTitle(sessionId, disposition.title, {
             onlyIfUntitled: true,
           });
-        else this.ctx.waitUntil(this.titleSession(sessionId, messages, signal));
+        else {
+          const titled = this.titleSession(
+            sessionId,
+            messages,
+            signal,
+            reporting?.observe,
+          );
+          // The title's call belongs to the turn's usage report.
+          reporting?.calls.track(titled);
+          this.ctx.waitUntil(titled);
+        }
       }
       this.markDirty();
       // Which chunks this turn touched, for the page tier's eviction policy
@@ -6515,15 +10862,25 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     async summarizeGroupMessages(messages: JsonString): Promise<string | null> {
       const parsed: unknown = JSON.parse(messages);
       if (!Array.isArray(parsed) || parsed.length === 0) return null;
-      const model = (this.ambient?.llm ?? this.core.llm).get('session-title', {
-        temperature: 0.2,
-        maxTokens: 800,
-      });
-      return summarizeObservedMessages(
-        model,
-        parsed as ObservedMessage[],
-        console,
-      );
+      // Called by the gateway; the model call goes out from a fresh
+      // invocation (fresh-invocation.ts).
+      const lease = await this.freshInvocations.enter('group summary');
+      try {
+        // Reported for the person whose object summarizes (the room's
+        // latest speaker), under a request id of its own.
+        const model = this.outOfTurnLlm(
+          this.ambient?.llm ?? this.core.llm,
+          'group-summary',
+          { client: 'matrix', requestId: crypto.randomUUID(), sessionId: '' },
+        ).get('session-title', { temperature: 0.2, maxTokens: 800 });
+        return await summarizeObservedMessages(
+          model,
+          parsed as ObservedMessage[],
+          console,
+        );
+      } finally {
+        lease.end();
+      }
     }
 
     /**
@@ -6535,6 +10892,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       sessionId: string,
       messages: BaseMessage[],
       turnSignal: AbortSignal | undefined,
+      observe?: (call: ModelCallReport) => void,
     ): Promise<void> {
       const bound = new AbortController();
       const onAbort = (): void => bound.abort(turnSignal?.reason);
@@ -6548,7 +10906,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         TITLE_TIMEOUT_MS,
       );
       try {
-        const title = await this.generateTitle(messages, bound.signal);
+        const title = await this.generateTitle(messages, bound.signal, observe);
         // A session deleted (or reset away) meanwhile is not titled.
         const sessions = this.sessions;
         if (!title || !sessions || bound.signal.aborted) return;
@@ -6567,13 +10925,22 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private async generateTitle(
       messages: BaseMessage[],
       signal: AbortSignal,
+      observe?: (call: ModelCallReport) => void,
     ): Promise<string | null> {
       const human = messages.find((m) => m.type === 'human');
       const ai = [...messages].reverse().find((m) => m.type === 'ai');
-      if (!human) return null;
+      // A delivery notice is the gateway's text, not an exchange to name
+      // the session after: it stays untitled until the person's next turn.
+      if (!human || isDeliveryNoticeMessage(human)) return null;
       // The ambient adapter honours LLM_PROVIDER; fall back to the core's
       // OpenRouter adapter if boot has not built the ambient bag yet.
-      const model = (this.ambient?.llm ?? this.core.llm).get('session-title');
+      const base = this.ambient?.llm ?? this.core.llm;
+      // Reported with the turn that asked for it (purpose `title`).
+      const model = (
+        observe
+          ? reportingLlm(base, new ModelCallReporter(observe, console), 'title')
+          : base
+      ).get('session-title');
       const prompt =
         'Write a 3–6 word title for this conversation. Reply with the title only, no quotes.\n\n' +
         `User: ${visibleText(human).slice(0, 500)}\n` +

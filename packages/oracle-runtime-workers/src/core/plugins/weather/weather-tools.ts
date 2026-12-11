@@ -1,7 +1,12 @@
 import { z } from 'zod';
 import { tool } from '../../../plugin-api/tool-helper';
 import type { PluginTool, RuntimeContext } from '../../../plugin-api/types';
-import { getCurrentWeather, getForecast, type Units } from './weather-client';
+import {
+  getCurrentWeather,
+  getForecast,
+  type Forecast,
+  type Units,
+} from './weather-client';
 
 export interface LastWeatherQuery {
   city: string;
@@ -54,50 +59,50 @@ export function buildCurrentWeatherTool(
   );
 }
 
-/** Per-request tool — reads the user's timezone off `rtCtx`. */
+export const forecastTool = {
+  name: 'get_weather_forecast',
+  description:
+    'Get a daily weather forecast for a city (up to 7 days). Returns max/min temp + conditions per day. Uses the user timezone when available, else auto-detects.',
+  schema: z.object({
+    city: z.string().min(1).describe('City name.'),
+    days: z
+      .number()
+      .int()
+      .min(1)
+      .max(7)
+      .optional()
+      .describe('Forecast horizon in days (1-7). Defaults to 3.'),
+  }),
+};
+
+export async function readForecast(
+  rawArgs: unknown,
+  units: Units,
+  timezone: string,
+  signal?: AbortSignal,
+  onForecast?: (result: Forecast) => void,
+): Promise<string> {
+  const { city, days } = forecastTool.schema.parse(rawArgs);
+  const result = await getForecast(city, days ?? 3, units, timezone, signal);
+  if (!result)
+    return `Could not find a forecast for "${city}". Try a more specific city name.`;
+  onForecast?.(result);
+  return JSON.stringify(result);
+}
+
 export function buildForecastTool(
   defaultUnits: Units,
   store: LastQueryStore,
 ): PluginTool {
   return tool(
-    async (rawArgs, ctx: RuntimeContext) => {
-      const { city, days } = z
-        .object({
-          city: z.string().min(1),
-          days: z.number().int().min(1).max(7).optional(),
-        })
-        .parse(rawArgs);
-      const tz =
-        ctx.user.timezone && ctx.user.timezone.length > 0
-          ? ctx.user.timezone
-          : 'auto';
-      const result = await getForecast(
-        city,
-        days ?? 3,
+    (args, ctx) =>
+      readForecast(
+        args,
         defaultUnits,
-        tz,
+        ctx.user.timezone || 'auto',
         ctx.abortSignal,
-      );
-      if (!result) {
-        return `Could not find a forecast for "${city}". Try a more specific city name.`;
-      }
-      recordLast(store, ctx.session.id, result);
-      return JSON.stringify(result);
-    },
-    {
-      name: 'get_weather_forecast',
-      description:
-        'Get a daily weather forecast for a city (up to 7 days). Returns max/min temp + conditions per day. Uses the user timezone when available, else auto-detects.',
-      schema: z.object({
-        city: z.string().min(1).describe('City name.'),
-        days: z
-          .number()
-          .int()
-          .min(1)
-          .max(7)
-          .optional()
-          .describe('Forecast horizon in days (1-7). Defaults to 3.'),
-      }),
-    },
+        (forecast) => recordLast(store, ctx.session.id, forecast),
+      ),
+    forecastTool,
   );
 }

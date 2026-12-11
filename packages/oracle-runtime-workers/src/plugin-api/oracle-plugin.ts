@@ -1,13 +1,24 @@
+import type { BundledSkills, PublicMcpReadTool } from '../mcp/types';
 import type { DecisionRegistration } from '@ixo/common/ai/decisions';
 import type {
   RequestAdmissionContext,
   RequestAdmissionResult,
 } from './request-admission';
+import type { ChannelEventResult, OracleChannelEvent } from './channel-events';
+import type { ModelCallReport, TurnModelUsage } from '../llm/model-call';
+import type {
+  TurnGateContext,
+  TurnGatePolicy,
+  TurnGateResult,
+} from './turn-gate';
 import type { z } from 'zod';
 import type { PluginRoute } from '../shell/app';
 import type {
   AgentMiddleware,
   AuthExcludedRoute,
+  OwnerCallback,
+  OwnerCallbackContext,
+  OwnerCallbackResult,
   PluginContext,
   PluginManifest,
   PluginSubAgent,
@@ -36,6 +47,18 @@ export type { PluginRoute };
 /** HTTP methods a plugin route can be mounted on. */
 export type PluginRouteMethod = PluginRoute['method'];
 
+/** Why a channel turn failed, as `channelFailureReply` is told. */
+export interface ChannelFailureInfo {
+  /**
+   * The failure's class: `rate_limit`, `billing`, `auth`, `timeout`,
+   * `server`, `network` or `unknown` when the model could not be reached;
+   * `empty_reply` when the model answered, twice, with nothing to send.
+   */
+  kind: string;
+  /** The provider's HTTP status, when there was one. */
+  status?: number;
+}
+
 /**
  * Base class every plugin implements. Identical to the Node runtime's contract
  * except for two Workers-driven changes:
@@ -63,13 +86,18 @@ export abstract class OraclePlugin {
    * plugin's working rules, as plain text (markdown, starting at a `###`
    * heading). Never part of the manifest, the Tier-1 capability block or
    * `list_capabilities`, so it costs nothing on turns that do not use the
-   * plugin. `load_capability` returns it (once per turn) when it loads the
-   * plugin or the capability router preloaded it for the turn, and the
-   * system prompt carries it on every turn that starts with the plugin
-   * loaded on the thread (or `always` visible) and usable by the user's
-   * delegation.
+   * plugin. The model has it when it first uses the plugin's tools: in the
+   * load result or on the turn's message when the plugin loads on a warm
+   * turn, in the system prompt from the next cold turn on, and always there
+   * for an `always` plugin the user's delegation can use.
    */
   readonly operatingGuide?: string;
+
+  /** Optional portable skill directories supplied with this plugin. */
+  readonly skills?: BundledSkills;
+
+  /** Reads the host may select for anonymous MCP publication. */
+  getPublicMcpTools?(ctx: PluginContext): PublicMcpReadTool[];
 
   /** Hard dependencies — boot fails if any is missing. */
   readonly dependsOn?: string[];
@@ -140,10 +168,121 @@ export abstract class OraclePlugin {
     ctx: RuntimeContext,
   ): AgentMiddleware[] | Promise<AgentMiddleware[]>;
 
+  /**
+   * Decide whether a turn may start at all, before anything of it exists:
+   * asked on every way a turn starts (`ctx.trigger`: Portal, a Matrix direct
+   * or group room, a scheduled task, a channel message, notice or event),
+   * after authentication, before the run is recorded, the message stored or
+   * mirrored, a file read or a model called. Return `{ refuse }` to refuse
+   * it: a Portal request is answered with the refusal's status and a JSON
+   * body (`{ statusCode, message, code?, details?, requestId }`), a Matrix
+   * room gets `message` (and `details.action` as a link) as one notice, at
+   * most once per person and `code` in 10 minutes, a channel request a
+   * `turn_refused` refusal carrying `message`, `code` as `reason`,
+   * `retryAfterSeconds` and `action`, and a task run is skipped with the
+   * reason recorded on the run (`docs/usage-metering.md` has the table). Return
+   * `{ allow: true }` or nothing to let it run.
+   *
+   * Keep it cheap: it is on every turn's path. Answer from `ctx.kv`; a
+   * network call is the plugin's choice and counts against its time limit
+   * (`turnGate`). Gates of several plugins run concurrently and the first
+   * refusal in plugin order wins. Unlike `getRequestAdmission` it cannot
+   * answer the turn, only refuse it, and it runs where admission does not
+   * (group rooms, task runs, turns with files).
+   */
+  gateTurn?(
+    ctx: TurnGateContext,
+  ): TurnGateResult | undefined | Promise<TurnGateResult | undefined>;
+
+  /** Time limit of `gateTurn` and what its failure means (default: 1 s, fail open). */
+  readonly turnGate?: TurnGatePolicy;
+
   /** Runs before agent preparation. Only authorized deterministic reads may be handled. */
   getRequestAdmission?(
     ctx: RequestAdmissionContext,
   ): RequestAdmissionResult | Promise<RequestAdmissionResult>;
+
+  /**
+   * An event turn from the channel gateway: the person answered a
+   * permission card in their wallet (`permission_answered`), or an identity
+   * check at Self went into review, passed or failed
+   * (`identity_check_updated`). The runtime asks each plugin in order, in
+   * the person's own object when the event's run starts (after any turn
+   * already running), with the turn's channel binding in
+   * `ctx.session.channel`; the first answer that is not `pass` decides, and
+   * an event no plugin claims is ignored. Claim only a card or link this
+   * plugin asked for (kept in `ctx.kv`), and read it at the Auth Hub or Self
+   * before acting: the event itself proves nothing. A plugin that throws
+   * counts as `ignore`. See `src/plugins/credentials/README.md#channel-events`.
+   */
+  handleChannelEvent?(
+    event: OracleChannelEvent,
+    ctx: RuntimeContext,
+  ): Promise<ChannelEventResult>;
+
+  /**
+   * Every model call the runtime makes for a person, once it ended or
+   * failed, exactly once per call: the turn's reply, its summary, a
+   * sub-agent, a plugin's own `ctx.llm` call, reading an attachment, the
+   * session title, a group room's summary, the capability router, channel
+   * routing, a `ctx.decisions` evaluation. `call.purpose` says which,
+   * `call.paidBy` whose key it ran on (`user` for a bring-your-own-LLM
+   * call, which the person pays their provider for), `call.callId` is its
+   * idempotency key; then requested and served model, provider, whether a
+   * fallback answered, tokens, the provider-reported cost, start, duration
+   * and the error's class. The record holds no message content, tool
+   * arguments or user ids. Called in the background after the call, never
+   * delaying the turn; a hook that throws is logged and ignored.
+   * `ctx.user` / `ctx.session` are the turn's (outside a turn: the person
+   * the call was for, and a request id of its own). Do not call a model
+   * here: a model call made in this hook is not reported.
+   */
+  onModelCall?(
+    call: ModelCallReport,
+    ctx: RuntimeContext,
+  ): void | Promise<void>;
+
+  /**
+   * Once per attempt of a turn that ran the agent, after the attempt ended
+   * and each of its calls has been through `onModelCall` (the session title
+   * included): the turn's calls and totals, for one usage event per turn.
+   * In the background, never delaying the reply; a hook that throws is
+   * logged and ignored. Calls made outside a turn (a group room's summary,
+   * channel routing before a run exists) reach `onModelCall` only.
+   */
+  onTurnUsage?(
+    usage: TurnModelUsage,
+    ctx: RuntimeContext,
+  ): void | Promise<void>;
+
+  /**
+   * The person's object woke for work a plugin asked to come back to
+   * (`ctx.requestWake(at)` from any hook): called on every plugin that
+   * defines it, in the object's housekeeping alarm, with no request from
+   * the person. `ctx.user` is the person the object serves (their deposited
+   * delegation, when there is one), `ctx.session.id` is empty and there is
+   * no run. Check your own state and return; ask for the next wake with
+   * `ctx.requestWake` (a wake fires once). Bounded: each call may take at
+   * most 30 s (it is then left running and the alarm moves on); a hook that
+   * throws is logged and ignored.
+   */
+  onWake?(ctx: RuntimeContext): void | Promise<void>;
+
+  /**
+   * The short message a channel user (WhatsApp) gets instead of silence
+   * when their turn failed because the model could not be reached
+   * (provider errors, the platform key's limit, a timeout), e.g. in the
+   * language the plugin keeps for the person. The first plugin to return
+   * a non-empty text decides; otherwise `CHANNEL_BUSY_REPLY`, else a short
+   * English default. Sent at most once per chat per 10 minutes. Must not
+   * call a model: the model is what failed. Also asked (`failure.kind`
+   * `empty_reply`, no cooldown) when a turn's reply stayed empty after the
+   * runtime asked the model once more.
+   */
+  channelFailureReply?(
+    ctx: RuntimeContext,
+    failure: ChannelFailureInfo,
+  ): string | undefined | Promise<string | undefined>;
 
   /**
    * Read-only accessors this plugin exposes to other plugins via `ctx.shared`.
@@ -166,6 +305,18 @@ export abstract class OraclePlugin {
    * can close over config without reading `env` themselves.
    */
   getRoutes?(ctx: PluginContext): PluginRoute[];
+
+  /**
+   * A call one of this plugin's routes forwarded into the owner's user
+   * object (the object's `ownerCallback` RPC), run there with the owner's kv
+   * rows: for a reply that must be checked against state only the owner's
+   * object holds (a verifier's encrypted answer, decrypted with the check's
+   * private key). Called only for plugins that define it.
+   */
+  handleOwnerCallback?(
+    call: OwnerCallback,
+    ctx: OwnerCallbackContext,
+  ): Promise<OwnerCallbackResult>;
 
   /**
    * Routes owned by this plugin's `getRoutes()` that MUST NOT pass through

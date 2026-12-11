@@ -1,8 +1,23 @@
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from '@modelcontextprotocol/client';
+import { publishTaskCardMcp } from '../mcp/task-card';
+import { createShell } from '../shell/app';
+import { userObjectName } from './contracts';
+import { TasksStore } from '../tasks/store';
 import { env, runInDurableObject } from 'cloudflare:test';
 import { emptyCheckpoint } from '@langchain/langgraph-checkpoint';
 import { describe, expect, it, vi } from 'vitest';
 import { createRuntimeCore } from '../core';
-import { makeEnv } from '../core/test-fixtures';
+import {
+  makeEnv,
+  makeManifest,
+  makePlugin,
+  makeTool,
+} from '../core/test-fixtures';
+import { USAGE_CARRIED_KWARG } from '../core/operating-guides';
+import { visibleText } from './transcript';
 import type { OraclePlugin } from '../plugin-api/oracle-plugin';
 import {
   bytesOfStream,
@@ -16,11 +31,20 @@ import { SqliteSaver } from '../sqlite/sqlite-saver';
 import { createUserOracleDO } from './user-oracle-do';
 import { MigratingOwnerStore } from '../owner-store/migrating-store';
 import {
+  LEGACY_HISTORY_KV,
+  LEGACY_KEY_MISSING_RECORD_KEY,
+  LegacyKeyMissingGuard,
+  type LegacyKeyMissingRecord,
+} from '../owner-store/legacy-key-missing';
+import { parseOwnerCopyFailure } from '../owner-store/owner-copy-errors';
+import {
   VfsNoDelegationError,
   VfsRequestError,
 } from '../owner-store/ixo-vfs-store';
 import {
   createDelegation,
+  createInvocation,
+  serializeInvocation,
   generateKeypair,
   serializeDelegation,
 } from '@ixo/ucan';
@@ -30,7 +54,13 @@ import {
 } from '../channels/contract';
 
 import type { SqliteTestDO } from '../sqlite/test-do';
-import { AIMessage, HumanMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  HumanMessage,
+  type BaseMessage,
+} from '@langchain/core/messages';
+import { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import type { ChatResult } from '@langchain/core/outputs';
 import { turnLimitsFromEnv } from '../core/turn-budget';
 import { SessionsStore, UNTITLED_SESSION } from '../sqlite/sessions-store';
 import { RunCoordinator, type LiveRun } from './run-coordinator';
@@ -41,7 +71,16 @@ import { renderTurnTimeNote } from '../core/prompt-composer';
 import { TURN_TIME_NOTE_KWARG } from '../core/turn-time-note';
 import { RunBuffer } from './run-buffer';
 import { storedRunRequest } from './run-request';
-import type { RunSummary, SessionSummary, TurnRequest } from './contracts';
+import type {
+  BotCredentials,
+  EventMediaInfo,
+  LegacySnapshotKeyCheck,
+  RunSummary,
+  SessionSummary,
+  TurnRequest,
+} from './contracts';
+import { createAttachmentEncryptor } from '@ixo/matrix-bot-workers-sdk';
+import { ChannelAttachmentLinkStore } from '../attachments';
 import { installTimerTracker, pendingTimers } from './debug-timers';
 /**
  * The user object's lifecycle over a real Durable Object's storage: boot and
@@ -63,6 +102,7 @@ declare global {
 }
 
 const USER_DID = 'did:ixo:lifecycle';
+const HOMESERVER = 'https://hs.test';
 const DAY_MS = 24 * 60 * 60_000;
 
 /** The user's file upstream, as a VFS would hold it. */
@@ -129,18 +169,28 @@ function fakeGateway() {
       ): Promise<string | null> => null,
     ),
     sendText: vi.fn(async () => '$event'),
-    sendEvent: vi.fn(async () => '$event'),
-    /** Media that never finishes arriving. */
-    downloadMxcMediaStream: vi.fn(
-      async (_mxc: string, _opts?: { timeoutMs?: number }) =>
-        new ReadableStream<Uint8Array>({ pull: () => undefined }),
+    sendEvent: vi.fn(
+      async (
+        _roomId: string,
+        _type: string,
+        _content: string,
+        _opts?: { txnId?: string; priority?: 'interactive' | 'background' },
+      ) => '$event',
     ),
-    downloadEventMediaStream: vi.fn(
+    botCredentials: vi.fn(
+      async (_opts?: { rejected?: string }): Promise<BotCredentials> => ({
+        baseUrl: HOMESERVER,
+        userId: '@oracle:hs.test',
+        accessToken: 'plugin-token',
+        deviceId: 'PLUGINS',
+      }),
+    ),
+    eventMediaInfo: vi.fn(
       async (
         _roomId: string,
         _eventId: string,
         _opts?: { timeoutMs?: number },
-      ): Promise<{ stream: ReadableStream<Uint8Array> } | null> => null,
+      ): Promise<EventMediaInfo | null> => null,
     ),
   };
 }
@@ -806,6 +856,90 @@ describe('delegations', () => {
     });
   });
 
+  /** A dirty copy whose due upload fails for want of a delegation. */
+  async function waitingForDelegation(h: UserObjectHarness): Promise<number> {
+    await verifiedCopy(h);
+    await h.writeTurn('pending');
+    await h.call('markDirty');
+    h.store.save.mockImplementationOnce(async () => {
+      throw new VfsNoDelegationError(USER_DID, 'no-delegation');
+    });
+    // `markDirty` arms the daily deadline in the background: let it land
+    // before the deadline is brought forward to now.
+    await vi.waitFor(async () =>
+      expect(await h.storage.get('meta:flushAt')).toEqual(expect.any(Number)),
+    );
+    await h.call('scheduleFlushRetry', Date.now());
+    await h.storage.put('meta:housekeepingAt', Date.now());
+    await h.fireAlarm();
+    expect(h.store.save).toHaveBeenCalledTimes(2);
+    return h.store.save.mock.calls.length;
+  }
+
+  it('a flush without a delegation waits for one instead of retrying every 10 minutes', async () => {
+    await withObject('delegation-missing-waits', {}, async (h) => {
+      const saves = await waitingForDelegation(h);
+
+      expect(
+        await h.storage.get<{ reason: string; since: number }>(
+          'meta:flushWaitsForDelegation',
+        ),
+      ).toMatchObject({
+        reason: expect.stringContaining('has not deposited a delegation'),
+        since: expect.any(Number),
+      });
+      expect(await h.storage.get('meta:flushAt')).toBeUndefined();
+      expect(await h.storage.get('meta:flushFailures')).toBeUndefined();
+      expect(h.field('dirty')).toBe(true);
+      // No 10-minute retry: the next wake is the idle horizon, days away.
+      expect(await h.storage.getAlarm()).toBeGreaterThan(Date.now() + DAY_MS);
+      // A wake for anything else does not try the upload again.
+      await h.fireAlarm();
+      expect(h.store.save).toHaveBeenCalledTimes(saves);
+      expect(
+        (await h.call('storageStatus')) as Record<string, unknown>,
+      ).toMatchObject({
+        flushWaitsForDelegation: {
+          reason: expect.stringContaining('has not deposited a delegation'),
+        },
+      });
+    });
+  });
+
+  it('a request carrying a delegation uploads the copy that waited for one', async () => {
+    await withObject('delegation-waiting-request', {}, async (h) => {
+      const saves = await waitingForDelegation(h);
+
+      await h.call('ready', as('fresh-grant'));
+      await h.settle();
+      await vi.waitFor(() =>
+        expect(h.store.save).toHaveBeenCalledTimes(saves + 1),
+      );
+      await Promise.resolve(h.field('flushInFlight')).catch(() => undefined);
+      expect(
+        await h.storage.get('meta:flushWaitsForDelegation'),
+      ).toBeUndefined();
+      expect(h.field('dirty')).toBe(false);
+    });
+  });
+
+  it('a deposited delegation (POST /delegation) uploads the copy that waited for one', async () => {
+    await withObject('delegation-waiting-deposit', {}, async (h) => {
+      const saves = await waitingForDelegation(h);
+
+      await h.call('setDelegation', USER_DID, 'deposited-grant');
+      await h.settle();
+      await vi.waitFor(() =>
+        expect(h.store.save).toHaveBeenCalledTimes(saves + 1),
+      );
+      await Promise.resolve(h.field('flushInFlight')).catch(() => undefined);
+      expect(
+        await h.storage.get('meta:flushWaitsForDelegation'),
+      ).toBeUndefined();
+      expect(h.field('dirty')).toBe(false);
+    });
+  });
+
   it('stores a delegation once, not on every request that carries it', async () => {
     await withObject('delegation-stored-once', {}, async (h) => {
       await h.ready();
@@ -1196,6 +1330,250 @@ describe('turn preparation wiring', () => {
     });
   });
 
+  const adEntryPoint = {
+    kind: 'ad' as const,
+    provider: 'meta' as const,
+    sentAt: Date.now() - 2_000,
+    sourceType: 'ad',
+    sourceId: '120252638173670287',
+    sourceUrl: 'https://fb.me/91x4AM4CH',
+    headline: 'Chat with us',
+    body: 'Internal test ad for a WhatsApp chat link. Please ignore.',
+    mediaType: 'image',
+    imageUrl:
+      'https://interncache-ldc.fbcdn.net/v/t45.1600-4/ad_n.jpg?oe=6B01DE60',
+    ctwaClid: 'AfjK-4OyWoOufgO2Ynmc',
+    welcomeMessageText: 'Hi! Please let us know how we can help you.',
+  };
+  const adTurn: TurnRequest = {
+    identity: { userDid: USER_DID },
+    sessionId: 's1',
+    message: 'Hi, I saw your ad',
+    client: 'channel',
+    requestId: 'wa:ad',
+    channel: {
+      provider: 'whatsapp',
+      bindingId: 'chb_ad',
+      bindingRevision: 2,
+      remoteMessageRef: `hmac:${'b'.repeat(64)}`,
+      providerSentAt: adEntryPoint.sentAt,
+      entryPoint: adEntryPoint,
+    },
+  };
+
+  it('names the app a message was sent from, for that message only and never off a channel', async () => {
+    const seen: unknown[] = [];
+    const reader = makePlugin({ name: 'app-reader' });
+    reader.getRequestTools = (ctx) => {
+      seen.push(ctx.session.hostApp);
+      return [];
+    };
+    await withObject('turn-host-app', { plugins: [reader] }, async (h) => {
+      await bootedForTurns(h);
+      const portal = {
+        identity: { userDid: USER_DID },
+        sessionId: 's1',
+        message: 'Set up an ask',
+        client: 'portal' as const,
+      };
+      const turns: TurnRequest[] = [
+        {
+          ...portal,
+          requestId: 'in-asks',
+          metadata: JSON.stringify({ hostApp: 'asks', page: '/me' }),
+        },
+        // The same conversation, from the Portal.
+        { ...portal, requestId: 'in-portal' },
+        {
+          ...portal,
+          requestId: 'in-another',
+          metadata: JSON.stringify({ hostApp: 'elsewhere' }),
+        },
+        {
+          ...adTurn,
+          requestId: 'wa:app',
+          metadata: JSON.stringify({ hostApp: 'asks' }),
+        },
+      ];
+      for (const turn of turns) {
+        const prepared = await h.call(
+          'prepareTurn',
+          turn,
+          { message: turn.message },
+          attemptRun(),
+        );
+        // Not state: nothing of it is checkpointed for a later message.
+        if (typeof prepared !== 'object' || prepared === null)
+          throw new Error('no prepared turn');
+        expect(Reflect.get(prepared, 'stateInput')).not.toHaveProperty(
+          'hostApp',
+        );
+        await disposeTurn(h, prepared);
+      }
+      expect(seen).toEqual(['asks', undefined, undefined, undefined]);
+    });
+  });
+
+  it("hands a channel turn's ad entry point to plugin code only, the same on a resumed attempt", async () => {
+    const seen: unknown[] = [];
+    const reader = makePlugin({ name: 'ad-reader' });
+    reader.getRequestTools = (ctx) => {
+      seen.push(ctx.session.channel);
+      return [];
+    };
+    await withObject('turn-entry-point', { plugins: [reader] }, async (h) => {
+      await bootedForTurns(h);
+      const prepared = await h.call(
+        'prepareTurn',
+        adTurn,
+        { message: adTurn.message },
+        attemptRun(),
+      );
+      expect(seen).toEqual([
+        {
+          provider: 'whatsapp',
+          bindingId: 'chb_ad',
+          bindingRevision: 2,
+          providerSentAt: adEntryPoint.sentAt,
+          entryPoint: adEntryPoint,
+        },
+      ]);
+      // Nothing of the ad reaches the model's input (the message, its
+      // kwargs, the rest of the graph input) or the trace metadata.
+      const message = inputMessage(prepared);
+      expect(visibleText(message)).toBe(adTurn.message);
+      if (typeof prepared !== 'object' || prepared === null)
+        throw new Error('no prepared turn');
+      const graphInput = JSON.stringify(Reflect.get(prepared, 'stateInput'));
+      // The graph config carries it only in `context`, the runtime context
+      // plugin code reads; never in what LangSmith records with a run.
+      const config: unknown = Reflect.get(prepared, 'config');
+      if (typeof config !== 'object' || config === null)
+        throw new Error('no graph config');
+      const traced = JSON.stringify({
+        metadata: Reflect.get(config, 'metadata'),
+        configurable: Reflect.get(config, 'configurable'),
+      });
+      for (const value of [
+        adEntryPoint.sourceId,
+        adEntryPoint.sourceUrl,
+        adEntryPoint.headline,
+        adEntryPoint.body,
+        adEntryPoint.imageUrl,
+        adEntryPoint.ctwaClid,
+        adEntryPoint.welcomeMessageText,
+      ]) {
+        expect(graphInput).not.toContain(value);
+        expect(traced).not.toContain(value);
+      }
+      expect(JSON.stringify(message.additional_kwargs)).not.toContain(
+        'entryPoint',
+      );
+      await disposeTurn(h, prepared);
+
+      // A resumed attempt reads the request back from the run row, written
+      // by the channel host's own `begin` (the attempt it starts is a stub).
+      Reflect.set(h.host, 'runAttempt', async () => ({
+        status: 'finished',
+        text: '',
+      }));
+      const channelTurns: unknown = h.field('channelTurns');
+      if (typeof channelTurns !== 'object' || channelTurns === null)
+        throw new Error('no channel turns');
+      const channelHost: unknown = Reflect.get(channelTurns, 'host');
+      if (typeof channelHost !== 'object' || channelHost === null)
+        throw new Error('no channel host');
+      const begun: unknown = await Reflect.apply(
+        Reflect.get(channelHost, 'begin'),
+        channelHost,
+        ['run-ad', adTurn],
+      );
+      if (typeof begun !== 'object' || begun === null)
+        throw new Error('no run record');
+      const runStore = h.field('runStore');
+      if (!(runStore instanceof RunStore)) throw new Error('no run store');
+      const row = await runStore.get('run-ad');
+      if (!row) throw new Error('no stored run');
+      const stored = JSON.parse(row.request) as ReturnType<
+        typeof storedRunRequest
+      >;
+      expect(stored.turn.channel?.entryPoint).toEqual(adEntryPoint);
+      const resumed = await h.call(
+        'prepareTurn',
+        stored.turn,
+        { message: adTurn.message },
+        { ...attemptRun('run-2'), resumed: true },
+      );
+      expect(seen).toHaveLength(2);
+      expect(seen[1]).toEqual(seen[0]);
+      await disposeTurn(h, resumed);
+    });
+  });
+
+  it("never shows the ad to the model: the request the model gets holds the person's words only", async () => {
+    const requests: BaseMessage[][] = [];
+    class RecordingModel extends BaseChatModel {
+      _llmType(): string {
+        return 'recording';
+      }
+      override bindTools(): this {
+        return this;
+      }
+      async _generate(messages: BaseMessage[]): Promise<ChatResult> {
+        requests.push(messages);
+        const message = new AIMessage('Welcome!');
+        return { generations: [{ text: 'Welcome!', message }] };
+      }
+    }
+    const model = new RecordingModel({});
+    await withObject('turn-entry-point-model', {}, async (h) => {
+      await bootedForTurns(h);
+      const ambient = h.field('ambient');
+      if (typeof ambient !== 'object' || ambient === null)
+        throw new Error('not booted');
+      Reflect.set(h.host, 'ambient', { ...ambient, llm: { get: () => model } });
+      const prepared = await h.call(
+        'prepareTurn',
+        adTurn,
+        { message: adTurn.message },
+        attemptRun(),
+      );
+      if (typeof prepared !== 'object' || prepared === null)
+        throw new Error('no prepared turn');
+      const agent: unknown = Reflect.get(prepared, 'agent');
+      if (typeof agent !== 'object' || agent === null)
+        throw new Error('no agent');
+      await Reflect.apply(Reflect.get(agent, 'invoke'), agent, [
+        Reflect.get(prepared, 'stateInput'),
+        Reflect.get(prepared, 'config'),
+      ]);
+      expect(requests.length).toBeGreaterThan(0);
+      const seenByModel = JSON.stringify(
+        requests.map((messages) =>
+          messages.map((message) => ({
+            type: message.type,
+            content: message.content,
+            additional_kwargs: message.additional_kwargs,
+          })),
+        ),
+      );
+      // The system prompt and the person's words are there; the ad is not.
+      expect(requests[0]?.[0]?.type).toBe('system');
+      expect(seenByModel).toContain(adTurn.message);
+      for (const value of [
+        adEntryPoint.sourceId,
+        adEntryPoint.sourceUrl,
+        adEntryPoint.headline,
+        adEntryPoint.body,
+        adEntryPoint.imageUrl,
+        adEntryPoint.ctwaClid,
+        adEntryPoint.welcomeMessageText,
+      ])
+        expect(seenByModel).not.toContain(value);
+      await disposeTurn(h, prepared);
+    });
+  });
+
   it("keeps a supplied-context task's input exactly as supplied", async () => {
     await withObject('turn-time-note-supplied', {}, async (h) => {
       await bootedForTurns(h);
@@ -1296,9 +1674,9 @@ describe('turn preparation wiring', () => {
     });
   });
 
-  it("derives the context budget from the main model's window alone and hands the router lazy, capability-aware inputs", async () => {
+  it("derives the context budget from the main model's window alone", async () => {
     await withObject('turn-summary-window', {}, async (h) => {
-      const { resolve, router } = await bootedForTurns(h);
+      const { resolve } = await bootedForTurns(h);
       const prepared = await h.call(
         'prepareTurn',
         portalTurn,
@@ -1311,9 +1689,6 @@ describe('turn preparation wiring', () => {
         DEFAULT_MODEL_ID,
       ]);
       expect(OPENROUTER_MODEL_MAP.routing).not.toBe(DEFAULT_MODEL_ID);
-      const input = router.mock.calls[0]?.[0];
-      expect(typeof input?.hidden).toBe('function');
-      expect(typeof input?.hasCapability).toBe('function');
       await disposeTurn(h, prepared);
     });
   });
@@ -1338,6 +1713,155 @@ describe('turn preparation wiring', () => {
       expect(prompts[0]).toContain('User: Plan my week');
       expect(prompts[0]).not.toContain('Current time');
     });
+  });
+});
+
+describe('capability preloads on a prepared turn', () => {
+  const GUIDE = '### Probe mode\n\nCheck twice.';
+  const probe = () =>
+    makePlugin({
+      name: 'probe',
+      manifest: makeManifest({ title: 'Probe', visibility: 'on-demand' }),
+      operatingGuide: GUIDE,
+      getTools: () => [makeTool('probe_run')],
+    });
+  const env = { CAPABILITY_ROUTER: 'on' };
+
+  function routeTo(h: UserObjectHarness, plugins: string[]) {
+    const router = vi.fn(
+      async (_turn: {
+        threshold?: number;
+        candidates: readonly { pluginName: string }[];
+      }) => new Set(plugins),
+    );
+    Reflect.set(h.host, 'capabilityRouter', router);
+    return router;
+  }
+
+  /** The thread as a finished turn left it. */
+  async function seedThread(
+    h: UserObjectHarness,
+    channels: Record<string, unknown>,
+    at: Date,
+  ) {
+    await h.saver().put(
+      { configurable: { thread_id: portalTurn.sessionId, checkpoint_ns: '' } },
+      {
+        ...emptyCheckpoint(),
+        ts: at.toISOString(),
+        channel_values: channels,
+      },
+      { source: 'loop', step: 1, parents: {} },
+    );
+  }
+
+  const input = (prepared: unknown): Record<string, unknown> => {
+    const value: unknown =
+      typeof prepared === 'object' && prepared !== null
+        ? Reflect.get(prepared, 'stateInput')
+        : undefined;
+    if (typeof value !== 'object' || value === null)
+      throw new Error('no input');
+    return { ...value };
+  };
+
+  it('on a new thread: uses the cold threshold and writes the load and the prompt guides, no note', async () => {
+    await withObject('preload-new', { env, plugins: [probe()] }, async (h) => {
+      await bootedForTurns(h);
+      const router = routeTo(h, ['probe']);
+      const prepared = await h.call(
+        'prepareTurn',
+        portalTurn,
+        { message: portalTurn.message },
+        attemptRun(),
+      );
+
+      expect(router.mock.calls[0]?.[0].threshold).toBeUndefined();
+      expect(
+        router.mock.calls[0]?.[0].candidates.map((c) => c.pluginName),
+      ).toEqual(['probe']);
+      expect(input(prepared)).toMatchObject({
+        loadedPlugins: ['probe'],
+        promptGuides: ['probe'],
+        capabilityUsage: ['probe'],
+      });
+      expect(String(inputMessage(prepared).content)).not.toContain(
+        'Check twice',
+      );
+      await disposeTurn(h, prepared);
+    });
+  });
+
+  it('on a warm thread: asks for the warm threshold and puts the guide on the message, off the transcript', async () => {
+    await withObject('preload-warm', { env, plugins: [probe()] }, async (h) => {
+      await bootedForTurns(h);
+      await seedThread(
+        h,
+        { promptGuides: [], capabilityUsage: [] },
+        new Date(),
+      );
+      const router = routeTo(h, ['probe']);
+      const prepared = await h.call(
+        'prepareTurn',
+        portalTurn,
+        { message: portalTurn.message },
+        attemptRun(),
+      );
+
+      expect(router.mock.calls[0]?.[0].threshold).toBe(0.8);
+      const fields = input(prepared);
+      expect(fields.loadedPlugins).toEqual(['probe']);
+      expect(fields).not.toHaveProperty('promptGuides');
+      const message = inputMessage(prepared);
+      expect(String(message.content)).toContain('Check twice');
+      expect(message.additional_kwargs[USAGE_CARRIED_KWARG]).toEqual(['probe']);
+      expect(visibleText(message)).toBe(portalTurn.message);
+      await disposeTurn(h, prepared);
+    });
+  });
+
+  it('on a thread quiet past the cache: is a cold turn, the guide in the prompt and off the message', async () => {
+    await withObject('preload-cold', { env, plugins: [probe()] }, async (h) => {
+      await bootedForTurns(h);
+      await seedThread(
+        h,
+        { promptGuides: [] },
+        new Date(Date.now() - 3 * 60 * 60 * 1000),
+      );
+      const router = routeTo(h, ['probe']);
+      const prepared = await h.call(
+        'prepareTurn',
+        portalTurn,
+        { message: portalTurn.message },
+        attemptRun(),
+      );
+
+      expect(router.mock.calls[0]?.[0].threshold).toBeUndefined();
+      expect(input(prepared).promptGuides).toEqual(['probe']);
+      expect(String(inputMessage(prepared).content)).not.toContain(
+        'Check twice',
+      );
+      await disposeTurn(h, prepared);
+    });
+  });
+
+  it('a resumed attempt does not route: it keeps what the run started with', async () => {
+    await withObject(
+      'preload-resumed',
+      { env, plugins: [probe()] },
+      async (h) => {
+        await bootedForTurns(h);
+        const router = routeTo(h, ['probe']);
+        const prepared = await h.call(
+          'prepareTurn',
+          portalTurn,
+          { message: portalTurn.message },
+          { ...attemptRun(), resumed: true },
+        );
+        expect(router).not.toHaveBeenCalled();
+        await disposeTurn(h, prepared);
+      },
+    );
   });
 });
 
@@ -1446,75 +1970,431 @@ describe('alarm and boot wiring', () => {
     return { stream, cancelled };
   }
 
-  async function mediaMethod(
-    h: { call(name: string): Promise<unknown> },
-    name: 'downloadMxc' | 'downloadEvent',
-  ): Promise<{ source: object; method: unknown }> {
+  async function mediaSource(h: {
+    call(name: string): Promise<unknown>;
+  }): Promise<{
+    downloadMxc: (
+      mxc: string,
+      maxBytes: number,
+      signal?: AbortSignal,
+    ) => Promise<Uint8Array>;
+    downloadEvent: (
+      roomId: string,
+      eventId: string,
+      maxBytes: number,
+      signal?: AbortSignal,
+    ) => Promise<{ bytes: Uint8Array } | null>;
+  }> {
     const source = await h.call('matrixMediaSource');
-    if (typeof source !== 'object' || source === null)
-      throw new Error('no media source');
-    return { source, method: Reflect.get(source, name) };
+    const pick = (name: string) => {
+      const method: unknown =
+        typeof source === 'object' && source !== null
+          ? Reflect.get(source, name)
+          : undefined;
+      if (typeof method !== 'function') throw new Error(`no ${name}`);
+      return (...args: unknown[]) => Reflect.apply(method, source, args);
+    };
+    const downloadMxc = pick('downloadMxc');
+    const downloadEvent = pick('downloadEvent');
+    return {
+      downloadMxc: async (...args) => {
+        const bytes: unknown = await downloadMxc(...args);
+        if (!(bytes instanceof Uint8Array)) throw new Error('no bytes');
+        return bytes;
+      },
+      downloadEvent: async (...args) => {
+        const media: unknown = await downloadEvent(...args);
+        if (media === null) return null;
+        const bytes: unknown =
+          typeof media === 'object' ? Reflect.get(media, 'bytes') : undefined;
+        if (!(bytes instanceof Uint8Array)) throw new Error('no bytes');
+        return { bytes };
+      },
+    };
   }
 
-  it("stops reading Matrix media when the turn's signal aborts and cancels the gateway stream", async () => {
+  /** Requests to the homeserver, answered by `answer`. */
+  function homeserverFetch(
+    answer: (url: URL, init?: RequestInit) => Response | Promise<Response>,
+  ) {
+    const requests: Array<{ url: URL; token: string | null }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      requests.push({
+        url,
+        token: new Headers(init?.headers).get('authorization'),
+      });
+      return answer(url, init);
+    });
+    return requests;
+  }
+
+  it('reads Matrix media from the homeserver itself on the plugin token, and cancels it when the turn aborts', async () => {
     await withObject('media-signal', {}, async (h) => {
       await h.ready();
       const media = stalledMedia();
-      h.gateway.downloadMxcMediaStream.mockImplementationOnce(
-        async () => media.stream,
-      );
-      const { source, method } = await mediaMethod(h, 'downloadMxc');
-      if (typeof method !== 'function') throw new Error('no downloadMxc');
+      const requests = homeserverFetch(() => new Response(media.stream));
+      const source = await mediaSource(h);
       const abort = new AbortController();
-      const reading = Reflect.apply(method, source, [
+      const reading = source.downloadMxc(
         'mxc://example/media',
         1024,
         abort.signal,
-      ]);
+      );
+      await vi.waitFor(() => expect(requests).toHaveLength(1));
       const stop = new Error('turn stopped');
-      // Abort only once the read is waiting on the stalled stream.
-      await vi.waitFor(() =>
-        expect(h.gateway.downloadMxcMediaStream).toHaveBeenCalled(),
-      );
       abort.abort(stop);
-      await expect(reading).rejects.toThrow();
-      // Only the deadline crosses the RPC; the abort arrives as a cancel.
-      expect(h.gateway.downloadMxcMediaStream).toHaveBeenCalledWith(
-        'mxc://example/media',
-        { timeoutMs: 60_000 },
+      await expect(reading).rejects.toThrow('turn stopped');
+      expect(requests[0]?.url.href).toBe(
+        `${HOMESERVER}/_matrix/client/v1/media/download/example/media?allow_redirect=true`,
       );
+      expect(requests[0]?.token).toBe('Bearer plugin-token');
       expect(media.cancelled).toEqual([stop]);
     });
   });
 
-  it('bounds an event media download by the deadline and cancels it on abort', async () => {
-    await withObject('media-event-signal', {}, async (h) => {
+  it('asks the gateway only for the event, downloads and decrypts the media here (legacy endpoint on 404)', async () => {
+    await withObject('media-event-direct', {}, async (h) => {
       await h.ready();
-      const media = stalledMedia();
-      h.gateway.downloadEventMediaStream.mockImplementationOnce(async () => ({
-        stream: media.stream,
-      }));
-      const { source, method } = await mediaMethod(h, 'downloadEvent');
-      if (typeof method !== 'function') throw new Error('no downloadEvent');
-      const abort = new AbortController();
-      const reading = Reflect.apply(method, source, [
-        '!room:example',
-        '$event',
-        1024,
-        abort.signal,
-      ]);
-      await vi.waitFor(() =>
-        expect(h.gateway.downloadEventMediaStream).toHaveBeenCalled(),
+      const plain = new TextEncoder().encode('the person sent this file');
+      const encryptor = createAttachmentEncryptor();
+      const cipher = new Uint8Array(
+        await new Response(
+          new Response(plain).body!.pipeThrough(encryptor.transform),
+        ).arrayBuffer(),
       );
-      const stop = new Error('turn stopped');
-      abort.abort(stop);
-      await expect(reading).rejects.toThrow();
-      expect(h.gateway.downloadEventMediaStream).toHaveBeenCalledWith(
+      h.gateway.eventMediaInfo.mockImplementationOnce(async () => ({
+        mxc: 'mxc://example/file',
+        file: await encryptor.info,
+        mimetype: 'text/plain',
+      }));
+      const requests = homeserverFetch((url) =>
+        url.pathname.startsWith('/_matrix/client/v1/')
+          ? new Response('', { status: 404 })
+          : new Response(cipher),
+      );
+      const source = await mediaSource(h);
+      const media = await source.downloadEvent('!room:example', '$event', 1024);
+      expect(media?.bytes).toEqual(plain);
+      expect(h.gateway.eventMediaInfo).toHaveBeenCalledWith(
         '!room:example',
         '$event',
         { timeoutMs: 60_000 },
       );
-      expect(media.cancelled).toEqual([stop]);
+      expect(requests.map((r) => r.url.pathname)).toEqual([
+        '/_matrix/client/v1/media/download/example/file',
+        '/_matrix/media/v3/download/example/file',
+      ]);
+    });
+  });
+
+  it('on a 401 asks the gateway for fresh credentials naming the rejected token, once, and tries again', async () => {
+    await withObject('media-401', {}, async (h) => {
+      await h.ready();
+      h.gateway.botCredentials
+        .mockImplementationOnce(async () => ({
+          baseUrl: HOMESERVER,
+          userId: '@oracle:hs.test',
+          accessToken: 'old-token',
+          deviceId: 'PLUGINS',
+        }))
+        .mockImplementationOnce(async () => ({
+          baseUrl: HOMESERVER,
+          userId: '@oracle:hs.test',
+          accessToken: 'new-token',
+          deviceId: 'PLUGINS',
+        }));
+      const requests = homeserverFetch((_url, init) =>
+        new Headers(init?.headers).get('authorization') === 'Bearer old-token'
+          ? new Response('{"errcode":"M_UNKNOWN_TOKEN"}', { status: 401 })
+          : new Response(new Uint8Array([1, 2, 3])),
+      );
+      const source = await mediaSource(h);
+      expect(await source.downloadMxc('mxc://example/m', 1024)).toEqual(
+        new Uint8Array([1, 2, 3]),
+      );
+      expect(requests.map((r) => r.token)).toEqual([
+        'Bearer old-token',
+        'Bearer new-token',
+      ]);
+      expect(h.gateway.botCredentials.mock.calls).toEqual([
+        [{}],
+        [{ rejected: 'old-token' }],
+      ]);
+      // The fresh token is cached: the next read asks the gateway nothing.
+      await source.downloadMxc('mxc://example/m', 1024);
+      expect(h.gateway.botCredentials).toHaveBeenCalledTimes(2);
+    });
+  });
+});
+
+describe('channel files in the session thread', () => {
+  const GATEWAY = 'https://channels.test';
+  const ROOM = '!room:hs.test';
+  const SESSION = '$session';
+
+  /** `size` bytes that sniff as a JPEG. */
+  function jpeg(size: number, seed: number): Uint8Array {
+    const out = new Uint8Array(size).fill(seed);
+    out.set([0xff, 0xd8, 0xff, 0xe0]);
+    return out;
+  }
+
+  async function channelPhoto(bytes: Uint8Array, name: string) {
+    const digest = Array.from(
+      new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+      (b) => b.toString(16).padStart(2, '0'),
+    ).join('');
+    return {
+      url: `${GATEWAY}/media/chb_one/${name}?exp=1893456000&kid=k1&sig=c2ln`,
+      filename: `${name}.jpg`,
+      mimetype: 'image/jpeg',
+      size: bytes.length,
+      sha256: digest,
+      kind: 'image' as const,
+    };
+  }
+
+  function channelRequest(
+    attachments: Awaited<ReturnType<typeof channelPhoto>>[],
+  ): TurnRequest {
+    return {
+      identity: { userDid: USER_DID },
+      sessionId: SESSION,
+      roomId: ROOM,
+      message: 'caption',
+      client: 'channel',
+      requestId: 'req-1',
+      channel: {
+        provider: 'whatsapp',
+        bindingId: 'chb_one',
+        remoteMessageRef: `hmac:${'a'.repeat(64)}`,
+        attachments,
+      },
+    };
+  }
+
+  /** The gateway's links and the homeserver's upload endpoint. */
+  function network(bodies: Map<string, () => Promise<Uint8Array>>) {
+    const uploads: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin === GATEWAY) {
+        const body = bodies.get(`${url.origin}${url.pathname}`);
+        return body
+          ? new Response(await body())
+          : new Response('gone', { status: 404 });
+      }
+      await new Response(init?.body).arrayBuffer();
+      uploads.push(url.pathname);
+      return Response.json({ content_uri: `mxc://hs.test/u${uploads.length}` });
+    });
+    return uploads;
+  }
+
+  const ENV = { CHANNEL_SERVICE_DID: 'did:web:channels.test' };
+
+  function encryptedRoom(h: UserObjectHarness): void {
+    h.gateway.getRoomStateEvent.mockImplementation(async (_room, type) =>
+      type === 'm.room.encryption'
+        ? JSON.stringify({ algorithm: 'm.megolm.v1.aes-sha2' })
+        : null,
+    );
+  }
+
+  function linkStore(h: UserObjectHarness): ChannelAttachmentLinkStore {
+    const store = h.field('channelAttachmentLinks');
+    if (!(store instanceof ChannelAttachmentLinkStore))
+      throw new Error('no link store');
+    return store;
+  }
+
+  async function post(
+    h: UserObjectHarness,
+    req: TurnRequest,
+    opts: { signal?: AbortSignal; resumed?: boolean } = {},
+  ): Promise<Map<string, Promise<{ bytes: Uint8Array } | null>>> {
+    const copies: unknown = await h.call(
+      'postChannelFilesToThread',
+      req,
+      ROOM,
+      opts.signal ?? new AbortController().signal,
+      opts.resumed ?? false,
+    );
+    if (!(copies instanceof Map)) throw new Error('no copies');
+    return copies;
+  }
+
+  it("hands the turn its copies at once, then posts the files after the person's text, in message order, in the background", async () => {
+    await withObject('thread-files-order', { env: ENV }, async (h) => {
+      await h.ready();
+      encryptedRoom(h);
+      const first = jpeg(600, 1);
+      const second = jpeg(400, 2);
+      const [a, b] = [
+        await channelPhoto(first, 'first'),
+        await channelPhoto(second, 'second'),
+      ];
+      let releaseFirst: () => void = () => undefined;
+      const firstHeld = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const uploads = network(
+        new Map([
+          [
+            a.url.split('?')[0]!,
+            async () => {
+              // The first file arrives after the second.
+              await firstHeld;
+              return first;
+            },
+          ],
+          [b.url.split('?')[0]!, async () => second],
+        ]),
+      );
+      let sent = 0;
+      h.gateway.sendEvent.mockImplementation(async () => `$sent-${++sent}`);
+      const req = channelRequest([a, b]);
+      const refs = [...(await post(h, req)).keys()];
+      await linkStore(h).put(SESSION, [
+        { ref: refs[0]!, url: a.url, sha256: a.sha256, bindingId: 'chb_one' },
+        { ref: refs[1]!, url: b.url, sha256: b.sha256, bindingId: 'chb_one' },
+      ]);
+      const copies = await post(h, { ...req, requestId: 'req-2' });
+      // The copy of the second file comes while the first is still held.
+      expect((await copies.get(refs[1]!))?.bytes).toEqual(second);
+      releaseFirst();
+      expect((await copies.get(refs[0]!))?.bytes).toEqual(first);
+      await vi.waitFor(() => expect(uploads).toHaveLength(4));
+      // Nothing is sent before the mirror pass queues the person's text.
+      expect(h.gateway.sendEvent).not.toHaveBeenCalled();
+      await h.call(
+        'replayToRoom',
+        { ...req, requestId: 'req-2' },
+        'caption',
+        'user',
+      );
+      await h.call('replayToRoom', req, 'caption', 'user');
+      await h.settle();
+      const calls = h.gateway.sendEvent.mock.calls;
+      const bodies = calls.map(([, , content]) => {
+        const body: unknown = JSON.parse(content).body;
+        return String(body);
+      });
+      expect(bodies).toEqual([
+        '**You:**\ncaption',
+        'first.jpg',
+        'second.jpg',
+        '**You:**\ncaption',
+        'first.jpg',
+        'second.jpg',
+      ]);
+      expect(
+        calls.every(([, , , opts]) => opts?.priority === 'background'),
+      ).toBe(true);
+      const txnIds = calls.map(([, , , opts]) => opts?.txnId ?? '');
+      expect(txnIds.every((id) => /^channel-[0-9a-f]{64}$/.test(id))).toBe(
+        true,
+      );
+      expect(new Set(txnIds).size).toBe(6);
+      // The room copy is recorded with the link.
+      expect(await linkStore(h).eventIdOf(SESSION, refs[0]!)).toMatch(
+        /^\$sent-/,
+      );
+    });
+  });
+
+  it('posts nothing when the plugin device cannot be had, or the room is not encrypted: the copies come back empty', async () => {
+    const photo = await channelPhoto(jpeg(100, 3), 'p');
+    const cases: Array<[string, (h: UserObjectHarness) => void]> = [
+      [
+        'thread-files-no-device',
+        (h) => {
+          encryptedRoom(h);
+          h.gateway.botCredentials.mockRejectedValueOnce(
+            new Error('login failed'),
+          );
+        },
+      ],
+      [
+        'thread-files-plain-room',
+        (h) => {
+          h.gateway.getRoomStateEvent.mockImplementation(async () => null);
+        },
+      ],
+    ];
+    for (const [name, arrange] of cases)
+      await withObject(name, { env: ENV }, async (h) => {
+        await h.ready();
+        const uploads = network(
+          new Map([[photo.url.split('?')[0]!, async () => jpeg(100, 3)]]),
+        );
+        arrange(h);
+        const copies = await post(h, channelRequest([photo]));
+        for (const copy of copies.values()) expect(await copy).toBeNull();
+        await h.call(
+          'replayToRoom',
+          channelRequest([photo]),
+          'caption',
+          'user',
+        );
+        await h.settle();
+        expect(uploads).toEqual([]);
+        // Only the text mirror went out.
+        expect(h.gateway.sendEvent).toHaveBeenCalledOnce();
+      });
+  });
+
+  it('gives up on a gateway that never answers the setup once the turn stops, and posts nothing on a resumed attempt', async () => {
+    await withObject('thread-files-setup', { env: ENV }, async (h) => {
+      await h.ready();
+      encryptedRoom(h);
+      const photo = await channelPhoto(jpeg(100, 4), 'q');
+      network(new Map());
+      h.gateway.botCredentials.mockImplementationOnce(
+        () => new Promise<BotCredentials>(() => undefined),
+      );
+      const run = new AbortController();
+      const copies = await post(h, channelRequest([photo]), {
+        signal: run.signal,
+      });
+      run.abort(new Error('turn stopped'));
+      for (const copy of copies.values()) expect(await copy).toBeNull();
+
+      h.gateway.botCredentials.mockClear();
+      expect(
+        (await post(h, channelRequest([photo]), { resumed: true })).size,
+      ).toBe(0);
+      expect(h.gateway.botCredentials).not.toHaveBeenCalled();
+    });
+  });
+
+  it('recall refuses bytes that are not an image, and an image over its byte limit', async () => {
+    await withObject('recall-loader', {}, async (h) => {
+      await h.ready();
+      const loader: unknown = await h.call('recallImageLoader', {
+        sessionId: SESSION,
+        roomId: ROOM,
+        channelLinks: [],
+      });
+      if (typeof loader !== 'function') throw new Error('no loader');
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        async () =>
+          new Response(new TextEncoder().encode('%PDF-1.4 not an image')),
+      );
+      const meta = {
+        filename: 'photo.jpg',
+        mimetype: 'image/jpeg',
+        mxcUri: 'mxc://example/pdf',
+        category: 'image',
+      };
+      const signal = new AbortController().signal;
+      await expect(
+        Reflect.apply(loader, undefined, [meta, { signal, maxBytes: 1024 }]),
+      ).rejects.toThrow('not an image');
+      await expect(
+        Reflect.apply(loader, undefined, [meta, { signal, maxBytes: 4 }]),
+      ).resolves.toBeNull();
     });
   });
 });
@@ -2142,6 +3022,392 @@ describe('the legacy Matrix copy', () => {
   });
 });
 
+describe('a legacy Matrix copy whose key is provably gone', () => {
+  const LEGACY_EVENT = '$legacyCheckpoint';
+  const WEBHOOK = 'https://hooks.slack.test/services/T/B/x';
+
+  const keyMissing: LegacySnapshotKeyCheck = {
+    status: 'key-missing-from-backup',
+    pointer: JSON.stringify({ eventId: LEGACY_EVENT }),
+    evidence: {
+      roomId: '!room:hs.test',
+      eventId: LEGACY_EVENT,
+      sessionId: 'megolm-session',
+      algorithm: 'm.megolm.v1.aes-sha2',
+      senderUserId: '@oracle:hs.test',
+      senderDeviceId: 'NODEDEVICE',
+      senderKey: null,
+      originServerTs: 1_757_077_800_000,
+      backupVersion: '2',
+      backupAlgorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+      backupKeyCount: 209,
+      backupEtag: '17',
+      decryptionFailureCode: 'HISTORICAL_MESSAGE_WORKING_BACKUP',
+      checkedAt: 1_764_780_000_000,
+    },
+  };
+
+  /** An object over a VFS without a file and a legacy copy that cannot be decrypted. */
+  function undecryptableLegacy(check: () => Promise<LegacySnapshotKeyCheck>) {
+    const primary = fakeOwnerStore();
+    const legacy = {
+      kind: 'matrix' as const,
+      load: vi.fn(async (): Promise<OwnerCopy | null> => {
+        throw new Error(
+          `MatrixBotDO: cannot decrypt ${LEGACY_EVENT} in !room:hs.test: HISTORICAL_MESSAGE_WORKING_BACKUP`,
+        );
+      }),
+      save: vi.fn(async (): Promise<never> => {
+        throw new Error('the legacy store must never be written');
+      }),
+      head: vi.fn(async () => ({ etag: LEGACY_EVENT })),
+      remove: vi.fn(async () => undefined),
+    } satisfies OwnerStore;
+    const checked = vi.fn(check);
+    let storage: DurableObjectStorage | null = null;
+    const bound = (): DurableObjectStorage => {
+      if (!storage) throw new Error('the harness storage is not attached yet');
+      return storage;
+    };
+    const guard = new LegacyKeyMissingGuard({
+      storage: {
+        get: (key) => bound().get(key),
+        put: (key, value) => bound().put(key, value),
+      },
+      check: checked,
+      storageKey: 'user_oracle',
+      identity: {
+        network: 'testnet',
+        oracleDid: 'did:ixo:oracle',
+        oracleName: 'Test',
+        userDid: USER_DID,
+        runtimeVersion: '0.0.0-test',
+      },
+      log: () => undefined,
+    });
+    const ownerStore = new MigratingOwnerStore({
+      primary,
+      legacy,
+      keyMissing: guard,
+      checkLegacyKey: checked,
+      log: () => undefined,
+    });
+    /** What `createOwnerStore` does on a real boot: hand the guard to the object. */
+    const attach = (h: UserObjectHarness): void => {
+      storage = h.storage;
+      Reflect.set(h.host, 'legacyKeyGuard', guard);
+    };
+    return { primary, legacy, checked, ownerStore, attach };
+  }
+
+  const recordOf = (h: UserObjectHarness) =>
+    h.storage.get<LegacyKeyMissingRecord>(LEGACY_KEY_MISSING_RECORD_KEY);
+
+  /** Slack answering as told; returns the texts it was sent. */
+  function slack(ok: () => boolean) {
+    const texts: string[] = [];
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        if (String(input) !== WEBHOOK)
+          throw new Error(`unexpected fetch ${String(input)}`);
+        const body: unknown = JSON.parse(String(init?.body));
+        if (
+          typeof body === 'object' &&
+          body !== null &&
+          'text' in body &&
+          typeof body.text === 'string'
+        )
+          texts.push(body.text);
+        return new Response(ok() ? 'ok' : 'nope', { status: ok() ? 200 : 500 });
+      });
+    return { texts, restore: () => spy.mockRestore() };
+  }
+
+  /** The alert is sent off the boot path: wait until the record says how it went. */
+  async function alertAttempts(
+    h: UserObjectHarness,
+    attempts: number,
+  ): Promise<LegacyKeyMissingRecord> {
+    for (let i = 0; i < 200; i++) {
+      const record = await recordOf(h);
+      if (record && record.alert.attempts >= attempts) return record;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error(`the alert never reached attempt ${attempts}`);
+  }
+
+  it('starts the user empty, records it, alerts once, and keeps the old copy through chats, saves and restarts', async () => {
+    const s = undecryptableLegacy(async () => keyMissing);
+    const hook = slack(() => true);
+    try {
+      await withObject(
+        'legacy-key-missing-fallback',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+
+          // Started, with nothing in it.
+          expect(h.db()).not.toBeNull();
+          expect(await h.call('hasLocalTurns', h.db())).toBe(false);
+          // The slow read ran once; the same boot's second look asked the key check instead.
+          expect(s.legacy.load).toHaveBeenCalledTimes(1);
+          // The record is there, and "nothing usable in Matrix" was NOT concluded.
+          const record = await alertAttempts(h, 1);
+          expect(record.current.eventId).toBe(LEGACY_EVENT);
+          expect(record.decision).toBe('started-with-empty-history');
+          expect(record.alert.deliveredAt).not.toBeNull();
+          expect(await h.storage.get('meta:legacyUnusable')).toBeUndefined();
+          expect(hook.texts).toHaveLength(1);
+          expect(hook.texts[0]).toContain('started with EMPTY history');
+          expect(hook.texts[0]).toContain(USER_DID);
+          expect(hook.texts[0]).toContain(LEGACY_EVENT);
+          // The record travels in the user's own database.
+          const mirrored = await h.db()!.get<{
+            value: string;
+          }>('SELECT value FROM user_kv WHERE namespace = ? AND key = ?', [LEGACY_HISTORY_KV.namespace, LEGACY_HISTORY_KV.key]);
+          expect(JSON.parse(mirrored!.value)).toMatchObject({
+            decision: 'started-with-empty-history',
+            current: { eventId: LEGACY_EVENT, sessionId: 'megolm-session' },
+          });
+
+          // The user chats and the copy is saved: the old copy is not removed.
+          await h.writeTurn();
+          while (await h.call('compactionTick', h.db()));
+          await h.call('markDirty');
+          await h.call('flushToOwnerStore');
+          expect(s.primary.upstream.saves).toBeGreaterThanOrEqual(1);
+          expect(s.legacy.remove).not.toHaveBeenCalled();
+          expect(s.legacy.save).not.toHaveBeenCalled();
+
+          // A later boot: no second alert, no second record, still nothing removed.
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(hook.texts).toHaveLength(1);
+          expect((await recordOf(h))?.current.recordedAt).toBe(
+            record.current.recordedAt,
+          );
+          expect(s.legacy.remove).not.toHaveBeenCalled();
+          expect(await h.call('hasLocalTurns', h.db())).toBe(true);
+        },
+      );
+    } finally {
+      hook.restore();
+    }
+  });
+
+  it('refuses the user, as before, when the key is not confirmed missing: no record, no alert, no working copy', async () => {
+    const s = undecryptableLegacy(async () => ({
+      status: 'not-confirmed',
+      reason: 'backup-lookup-failed',
+      detail: 'HTTP 502 no errcode',
+    }));
+    const hook = slack(() => true);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      await withObject(
+        'legacy-key-not-confirmed',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          const boot = h.ready().catch((err: unknown) => err);
+          await vi.runAllTimersAsync();
+          const failure = parseOwnerCopyFailure(await boot);
+          expect(failure).toMatchObject({
+            code: 'OWNER_COPY_UNAVAILABLE',
+            httpStatus: 503,
+            retryable: true,
+          });
+          // Every attempt of the boot's own retry loop read and failed.
+          expect(s.legacy.load).toHaveBeenCalledTimes(4);
+          expect(await recordOf(h)).toBeUndefined();
+          expect(h.db()).toBeNull();
+          expect(hook.texts).toHaveLength(0);
+          expect(s.legacy.remove).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+      hook.restore();
+    }
+  });
+
+  it('does not block the boot when Slack is down, and delivers the alert once on a later boot', async () => {
+    const s = undecryptableLegacy(async () => keyMissing);
+    let slackUp = false;
+    const hook = slack(() => slackUp);
+    try {
+      await withObject(
+        'legacy-key-alert-retry',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+          expect(h.db()).not.toBeNull();
+          const failed = await alertAttempts(h, 1);
+          expect(failed.alert.deliveredAt).toBeNull();
+          expect(failed.alert.lastError).toBe('Slack did not accept the alert');
+
+          slackUp = true;
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          const delivered = await alertAttempts(h, 2);
+          expect(delivered.alert.deliveredAt).not.toBeNull();
+
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect((await recordOf(h))?.alert.attempts).toBe(2);
+          expect(hook.texts).toHaveLength(2);
+        },
+      );
+    } finally {
+      hook.restore();
+    }
+  });
+
+  it('imports the old history by itself when the key comes back before the user has chatted, and says so once', async () => {
+    let keyBack = false;
+    const s = undecryptableLegacy(async () =>
+      keyBack
+        ? {
+            status: 'decryptable',
+            roomId: '!room:hs.test',
+            eventId: LEGACY_EVENT,
+          }
+        : keyMissing,
+    );
+    const hook = slack(() => true);
+    try {
+      await withObject(
+        'legacy-key-comes-back',
+        { ownerStore: s.ownerStore, env: { SLACK_ALERT_WEBHOOK_URL: WEBHOOK } },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+          await alertAttempts(h, 1);
+          expect(await h.call('hasLocalTurns', h.db())).toBe(false);
+
+          // The key is restored into the oracle's backup: the copy decrypts.
+          const history = await sqliteFile(h, 'history.db', true);
+          keyBack = true;
+          s.legacy.load.mockImplementation(async () => ({
+            stream: streamOfBytes(history),
+            etag: LEGACY_EVENT,
+          }));
+
+          await h.restart();
+          s.attach(h);
+          await h.ready();
+          expect(
+            await h.saver().getTuple({
+              configurable: { thread_id: 'legacy', checkpoint_ns: '' },
+            }),
+          ).toBeDefined();
+          for (let i = 0; i < 200 && hook.texts.length < 2; i++)
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          expect(hook.texts).toHaveLength(2);
+          expect(hook.texts[1]).toContain(
+            'Old chat history recovered and imported',
+          );
+          const record = await recordOf(h);
+          expect(record?.imported).not.toBeNull();
+          expect(record?.current.eventId).toBe(LEGACY_EVENT);
+          // Now that the history is in the system of record, the legacy copy
+          // is the ordinary migrated copy and is cleaned up as always.
+          expect(s.primary.upstream.saves).toBeGreaterThanOrEqual(1);
+          expect(s.legacy.remove).toHaveBeenCalledTimes(1);
+        },
+      );
+    } finally {
+      hook.restore();
+    }
+  });
+
+  it('never imports over, or probes for, a user who has chatted since', async () => {
+    let keyBack = false;
+    const s = undecryptableLegacy(async () =>
+      keyBack
+        ? {
+            status: 'decryptable',
+            roomId: '!room:hs.test',
+            eventId: LEGACY_EVENT,
+          }
+        : keyMissing,
+    );
+    await withObject(
+      'legacy-key-back-after-chat',
+      { ownerStore: s.ownerStore },
+      async (h) => {
+        s.attach(h);
+        await h.ready();
+        await h.writeTurn('new-session');
+        const history = await sqliteFile(h, 'history.db', true);
+        keyBack = true;
+        s.legacy.load.mockImplementation(async () => ({
+          stream: streamOfBytes(history),
+          etag: LEGACY_EVENT,
+        }));
+        const readsBefore = s.legacy.load.mock.calls.length;
+
+        await h.restart();
+        s.attach(h);
+        await h.ready();
+        // The new history is what the user has; the old copy was not read,
+        // not merged in, and not removed.
+        expect(
+          await h.saver().getTuple({
+            configurable: { thread_id: 'new-session', checkpoint_ns: '' },
+          }),
+        ).toBeDefined();
+        expect(
+          await h.saver().getTuple({
+            configurable: { thread_id: 'legacy', checkpoint_ns: '' },
+          }),
+        ).toBeUndefined();
+        expect(s.legacy.load.mock.calls.length).toBe(readsBefore);
+        expect((await recordOf(h))?.imported).toBeNull();
+        expect(s.legacy.remove).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('keeps the alert owed, and says so, while no webhook is configured', async () => {
+    const s = undecryptableLegacy(async () => keyMissing);
+    const errors = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+    try {
+      await withObject(
+        'legacy-key-no-webhook',
+        { ownerStore: s.ownerStore },
+        async (h) => {
+          s.attach(h);
+          await h.ready();
+          expect(h.db()).not.toBeNull();
+          expect((await recordOf(h))?.alert).toEqual({
+            deliveredAt: null,
+            attempts: 0,
+            lastError: null,
+          });
+          expect(
+            errors.mock.calls.some(([line]) =>
+              String(line).includes('SLACK_ALERT_WEBHOOK_URL is not set'),
+            ),
+          ).toBe(true);
+        },
+      );
+    } finally {
+      errors.mockRestore();
+    }
+  });
+});
+
 describe('the expired-blob sweep', () => {
   it('runs at most once an hour while nothing is left to page through', async () => {
     await withObject('blob-sweep-throttle', {}, async (h) => {
@@ -2494,4 +3760,242 @@ describe('user-wide run listings and Stop', () => {
       expect(await h.call('abortTurn', 's1', identity)).toBe(false);
     });
   });
+});
+
+describe('work the gateway hands over starts from a fresh invocation (loop limit)', () => {
+  const HOUSEKEEPING_KEY = 'meta:housekeepingAt';
+
+  it('closing a status card answers at once; the post waits for an alarm, which skips the full tick', async () => {
+    await withObject('fresh-invocation-finish', {}, async (h) => {
+      await h.ready();
+      await h.settle();
+      const later = Date.now() + 3_600_000;
+      await h.storage.put(HOUSEKEEPING_KEY, later);
+      await h.storage.setAlarm(later);
+      const ticks = recordCalls(h.host, 'persistAccess');
+      const card = h.field('workStatus') as {
+        beginTurn: (turn: object) => void;
+        emit: (requestId: string, phase: string) => void;
+      };
+      card.beginTurn({
+        requestId: 'req-1',
+        roomId: '!room:mx',
+        threadId: '$thread',
+        sessionId: 'thread:$thread',
+        forEventId: '$msg',
+      });
+      card.emit('req-1', 'routing');
+      await vi.waitFor(() =>
+        expect(h.gateway.sendEvent).toHaveBeenCalledTimes(1),
+      );
+
+      // The RPC returns before the closing post; the post waits for an alarm.
+      await h.call('finishWorkStatus', 'req-1', 'done');
+      await vi.waitFor(async () => {
+        expect(await h.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+      });
+      expect(h.gateway.sendEvent).toHaveBeenCalledTimes(1);
+
+      await h.fireAlarm();
+      await h.settle();
+      expect(h.gateway.sendEvent).toHaveBeenCalledTimes(2);
+      expect(String(h.gateway.sendEvent.mock.calls[1]?.[2])).toContain(
+        '"phase":"done"',
+      );
+      // A wake only for the gate: no full housekeeping tick, and the alarm
+      // is back on the deadline that was pending.
+      expect(ticks).toHaveLength(0);
+      expect(await h.storage.getAlarm()).toBe(later);
+    });
+  });
+
+  it('a room turn waits for the alarm and a second dispatch of the same event attaches to it; Portal turns do not wait', async () => {
+    await withObject('fresh-invocation-claim', {}, async (h) => {
+      await h.ready();
+      await h.settle();
+      await h.storage.put(HOUSEKEEPING_KEY, Date.now() + 3_600_000);
+      const ran: string[] = [];
+      Object.defineProperty(h.host, 'runTurnInPlace', {
+        value: async (req: { requestId: string; eventId?: string }) => {
+          ran.push(req.requestId);
+          return {
+            sessionId: 's',
+            requestId: req.requestId,
+            text: 'hi',
+            toolCalls: [],
+          };
+        },
+      });
+      const identity = { userDid: USER_DID };
+      const room = (requestId: string) => ({
+        identity,
+        sessionId: 's',
+        message: 'hello',
+        client: 'matrix',
+        eventId: '$E',
+        roomId: '!room:mx',
+        requestId,
+      });
+      const first = h.call('runTurn', room('r1'));
+      const replay = h.call('runTurn', room('r2'));
+      await vi.waitFor(async () => {
+        expect(await h.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+      });
+      expect(ran).toEqual([]);
+
+      await h.fireAlarm();
+      const [a, b] = await Promise.all([first, replay]);
+      expect(ran).toEqual(['r1']);
+      expect(a).toEqual(b);
+
+      // Not a room turn: runs at once, no alarm needed.
+      await h.call('runTurn', {
+        ...room('r3'),
+        client: 'portal',
+        eventId: undefined,
+      });
+      expect(ran).toEqual(['r1', 'r3']);
+      await h.settle();
+    });
+  });
+
+  it('a gate wake does not boot a bare object', async () => {
+    await withObject('fresh-invocation-bare', {}, async (h) => {
+      const gate = h.field('freshInvocations') as {
+        enter: (label: string) => Promise<{ fresh: boolean; end: () => void }>;
+      };
+      const entered = gate.enter('group summary');
+      await vi.waitFor(async () => {
+        expect(await h.storage.getAlarm()).not.toBeNull();
+      });
+      await h.fireAlarm();
+      const lease = await entered;
+      expect(lease.fresh).toBe(true);
+      lease.end();
+      expect(h.db()).toBeNull();
+      expect(await h.storage.getAlarm()).toBeNull();
+      await h.settle();
+    });
+  });
+});
+
+it('reads a restricted task through MCP and the native owner route over the same SQLite working copy', async () => {
+  const [oracle, owner] = await Promise.all([
+    generateKeypair(),
+    generateKeypair(),
+  ]);
+  const origin = 'https://oracle.example';
+  const sessionId = '$mcp-task';
+  const taskId = 'task_private_01234567';
+  await withObject(
+    'mcp-task-card',
+    { env: { ORACLE_DID: oracle.did } },
+    async (h) => {
+      await h.call('ready', { userDid: owner.did });
+      await newSession(h, sessionId);
+      const at = new Date().toISOString();
+      const store = new TasksStore(h.db()!, console);
+      await store.insert({
+        id: taskId,
+        title: 'Restricted brief',
+        intent: 'Private source text',
+        executionProfile: 'supplied-context-markdown',
+        status: 'active',
+        schedule: { kind: 'once', at },
+        createdAt: at,
+        updatedAt: at,
+        approval: 'before-action',
+        consecutiveFailures: 0,
+        lastResult: { ok: true, summary: 'Private result text', at },
+      });
+      const shell = createShell({
+        taskCardMcp: publishTaskCardMcp({ origins: [origin] }),
+      });
+      const bindings = {
+        ORACLE_DID: oracle.did,
+        BLOCKSYNC_GRAPHQL_URL: origin,
+        ACTION_INTERACTIONS_ENABLED: 'true',
+        USER_ORACLE: {
+          idFromName: (key: string) => key,
+          get: (key: string) => {
+            expect(key).toBe(userObjectName(owner.did, oracle.did));
+            return h.host;
+          },
+        },
+      };
+      const headers = {
+        'x-auth-type': 'ucan',
+        authorization:
+          'Bearer ' +
+          (await serializeInvocation(
+            await createInvocation({
+              issuer: owner.signer,
+              audience: oracle.did,
+              capability: { can: '*', with: 'ixo:oracle' },
+              expiration: Math.floor(Date.now() / 1000) + 300,
+            }),
+          )),
+      };
+      const native = await shell.request(
+        origin +
+          '/action-interactions/tasks/' +
+          taskId +
+          '?sessionId=' +
+          encodeURIComponent(sessionId),
+        { headers },
+        bindings,
+      );
+      expect(native.status).toBe(200);
+      const nativeText = await native.text();
+      expect(JSON.parse(nativeText)).toMatchObject({
+        task: {
+          title: 'Restricted brief',
+          restricted: true,
+          approval: 'before-action',
+          lastResult: { ok: true, at },
+        },
+      });
+      expect(nativeText).not.toMatch(/Private source text|Private result text/);
+      const client = new Client(
+        { name: 'test', version: '1' },
+        { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+      );
+      try {
+        await client.connect(
+          new StreamableHTTPClientTransport(
+            new URL('/action-interactions/mcp', origin),
+            {
+              requestInit: { headers },
+              fetch: async (input, init) =>
+                shell.request(new Request(input, init), {}, bindings),
+            },
+          ),
+        );
+        const result = await client.callTool({
+          name: 'get_task_card',
+          arguments: { sessionId, taskId },
+        });
+        expect(result.content).toEqual([{ type: 'text', text: nativeText }]);
+        expect(
+          (
+            await client.callTool({
+              name: 'get_task_card',
+              arguments: { sessionId: '$missing', taskId },
+            })
+          ).isError,
+        ).toBe(true);
+        expect(
+          (
+            await client.callTool({
+              name: 'get_task_card',
+              arguments: { sessionId, taskId: 'task_unknown_11111111' },
+            })
+          ).isError,
+        ).toBe(true);
+        expect((await store.get(taskId))?.approval).toBe('before-action');
+      } finally {
+        await client.close();
+      }
+    },
+  );
 });

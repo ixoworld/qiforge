@@ -52,6 +52,8 @@ function App() {
       // by it: { serialized, expiresAt }
       createDelegation={(oracleDid) => myWallet.delegateTo(oracleDid)}
       createInvocation={(oracleDid) => myWallet.invoke(oracleDid)}
+      // UCAN headers for the rooms bot, needed by contractOracle
+      getRoomsBotAuth={(roomsBotUrl) => myWallet.roomsBotHeaders(roomsBotUrl)}
     >
       <ChatInterface />
     </OraclesProvider>
@@ -110,6 +112,8 @@ function ChatInterface() {
 
 `myWallet` stands for the host app's own UCAN signing. `createInvocation` is optional in the type, but the Workers runtime (`@ixo/oracle-runtime-workers`) authenticates a request only by its invocation (`Authorization: Bearer <invocation>`); a request carrying only the delegation gets 401 unless the oracle sets `UCAN_ALLOW_BARE_DELEGATION_AUTH=true`. The delegation must have an expiry.
 
+`getRoomsBotAuth` returns the headers for an invocation addressed to `did:web:<host of roomsBotUrl>`, with `can: '*'` on `ixo:matrix-rooms-bot`. `contractOracle` throws without it: a rooms bot never receives the Matrix access token. `wallet.matrix.homeServer` is the homeserver the session logged in to; every call carrying the access token goes there, not to the homeserver named by the user's DID.
+
 ### Credentials and renewal
 
 Every request to an oracle carries two UCANs, both cached per user and oracle in `localStorage` and minted on demand (callers that miss the cache at the same moment share one mint):
@@ -117,7 +121,7 @@ Every request to an oracle carries two UCANs, both cached per user and oracle in
 - the **delegation** (`x-ucan-delegation`): the user's grant to the oracle, long-lived. The oracle keeps the newest one it sees and mints its own downstream invocations from it. Minting one needs the user's key (a PIN or passkey on the Portal).
 - the **invocation** (`Authorization: Bearer …`): short-lived (minutes), it proves who is calling.
 
-When the oracle refuses a request for its credentials (401, or a 403 other than `VFS_AUTH_FAILED`), the SDK renews them in two stages and repeats the request after each:
+When the oracle refuses a request for its credentials (401, or a 403 other than `VFS_AUTH_FAILED`, without `refused: true` in the error body), the SDK renews them in two stages and repeats the request after each:
 
 1. a fresh **invocation**;
 2. only if the request is refused again: a fresh **delegation**, then a fresh invocation.
@@ -126,6 +130,8 @@ Still refused after stage 2, it gives up. Stage 2 never runs on a first refusal 
 
 This applies to `authedRequest` (every hook's REST calls), the turn's `POST /messages/:sessionId` (repeated only while it is refused; once accepted it is never sent again), every re-join of a running reply, and the realtime socket's CONNECT (a refusal of the credentials themselves; a failed session check is final).
 
+- **A turn refused by one of the oracle's plugin gates** (for example out of credits) is not a credential refusal. The Workers runtime marks such an answer with `refused: true` in its error body, whatever its status (`402 insufficient_credits`, `503 credits_check_unavailable`, or a `403` with a plugin's own code such as `billing_account_unsupported`). Nothing is renewed and nothing is repeated: `sendMessage` rejects at once, and `authedRequest` throws, with a `RequestError` carrying `status`, `code`, `message`, `requestId`, `refused: true` and `details` (the runtime documents `retryAfterSeconds` and `action: { label, url }`). Show `message` (and the action, if any) instead of asking the user to sign in again.
+- **A billing delegation for one message.** `sendMessage(message, metadata?, attachments?, { billingDelegation })` sends `billingDelegation` (a UCAN delegation from the signed-in person to the oracle, base64 CAR, with an expiry; its facts name who pays, e.g. `{ billTo: <team DID> }`) as `x-ucan-billing-delegation` on that message's POST only, never on a re-join or another message; the SDK neither mints nor caches it. Without it the turn is billed as before. Every UCAN in its chain must expire and at least 30 minutes must be left when the message is sent: mint it for days and renew it when under an hour is left. The Workers runtime refuses an invalid one with `400` and `code: 'billing_delegation_invalid'`: `sendMessage` rejects at once with that `RequestError` and nothing is renewed (mint a new billing delegation instead). When the oracle cannot check one right now (it could not resolve a DID of the chain) it answers `503` with `code: 'billing_delegation_unavailable'`, `retryable: true` and `details.retryAfterSeconds` (and `Retry-After`): `sendMessage` rejects with that `RequestError` like any other retryable 503, nothing is renewed, and the same message with the same delegation can be sent again after the delay.
 - `run.ended === 'unauthorized'` (`useChat`): a re-join of the running reply was refused after both stages (or for a reason new credentials cannot fix). The reply itself goes on and appears in the transcript once the conversation reloads. A message whose POST is still refused after both stages was not sent: `sendMessage` rejects with the refusal (`status` 401/403).
 - `useOraclesContext().renewOracleAuth(oracleDid, stage, refused?)` is the same renewal for a host's own requests: call stage 1 after a refusal and repeat, stage 2 only after the repeat was refused too, passing the credentials the refused request carried. It resolves `false` when there is nothing to repeat with. `getDelegation(oracleDid, { fresh: true })` and `getInvocation(oracleDid, { fresh: true })` mint without the staging. `getDelegation(oracleDid, { background: true })` returns the cached delegation only and never mints (`null` when none is cached, or with `fresh` too).
 - **Background requests** (`authedRequest(url, method, init, oracleDid, { background: true })`, used by `useActiveRuns`'s status poll; a background socket, `useWebSocketEvents({ executor: 'background' })`, follows the same rules for its CONNECT, failing with `BACKGROUND_SOCKET_UNAVAILABLE` instead) never involve the user. They send a cached delegation only and never mint one; an invocation they need (none cached, or the stage-1 renewal) is minted with `createInvocation(oracleDid, { background: true })`; stage 2 never runs. When the host mints nothing, the request fails without being sent, with a 401 `RequestError` whose `code` is `BACKGROUND_INVOCATION_UNAVAILABLE` (compare against the exported constant), and is never retried interactively; the poll then waits for the next window focus. A background mint goes into the same cache as any other.

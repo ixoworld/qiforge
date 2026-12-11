@@ -1,6 +1,7 @@
 /**
- * `view_attachment` — fetch an attachment of this session again after its
- * inline payload was offloaded (see `src/attachments/retention.ts`).
+ * `view_attachment` — fetch an attachment of this session again: its bytes
+ * are not stored with the conversation, the stored message holds a
+ * placeholder instead (see `src/attachments/retention.ts`).
  *
  * Two result shapes, decided by the host surface with the same routing as
  * the turn pipeline:
@@ -11,8 +12,9 @@
  *    OpenAI-compatible wire, so the tool returns a LangGraph `Command` that
  *    appends its tool message AND a human message holding the block — the
  *    same proven shape a fresh attachment turn uses. That message is tagged
- *    `lc_source: attachment_view`: transcripts hide it, retention treats it
- *    as part of the current user turn and offloads it again later.
+ *    `lc_source: attachment_view`: transcripts hide it, the checkpointer
+ *    stores it with the placeholder like any other, and the image recall
+ *    counts it with the user turn before it.
  */
 import { HumanMessage, ToolMessage } from '@langchain/core/messages';
 import { Command } from '@langchain/langgraph';
@@ -20,6 +22,9 @@ import { z } from 'zod';
 import {
   ATTACHMENT_VIEW_SOURCE,
   buildUserMessageContent,
+  NOTE_FILENAME_MAX,
+  NOTE_MIMETYPE_MAX,
+  sanitizeNoteField,
   VIEW_ATTACHMENT_TOOL_NAME,
 } from '../../attachments';
 import { tool } from '../../plugin-api/tool-helper';
@@ -30,7 +35,7 @@ export const viewAttachmentSchema = z.object({
     .string()
     .min(1)
     .describe(
-      'The attachment reference exactly as listed in the "[attachment offloaded]" note of the message it belongs to (a Matrix event id such as "$abc…" or an mxc:// URI).',
+      'The attachment reference exactly as listed in the "[attachment offloaded]" note of the message it belongs to (a Matrix event id such as "$abc…", a channel file reference such as "channel:0123456789abcdef", or an mxc:// URI).',
     ),
 });
 
@@ -52,12 +57,13 @@ export function createViewAttachmentTool(): PluginTool {
       }
       const { meta, view } = await ctx.attachments.view(ref);
       if (view.kind === 'text') return view.text;
+      const name = sanitizeNoteField(meta.filename, NOTE_FILENAME_MAX);
       if (!ctx.toolCallId) {
         throw new Error(
-          `"${meta.filename}" was fetched but cannot be re-attached outside a tool call`,
+          `"${name}" was fetched but cannot be re-attached outside a tool call`,
         );
       }
-      const label = `Re-attached "${meta.filename}" (${meta.mimetype}) from earlier in this conversation.`;
+      const label = `Re-attached "${name}" (${sanitizeNoteField(meta.mimetype, NOTE_MIMETYPE_MAX)}) from earlier in this conversation.`;
       const timestamp = new Date().toISOString();
       const msgFromMatrixRoom = ctx.session.client === 'matrix';
       return new Command({

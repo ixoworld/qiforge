@@ -39,13 +39,9 @@ export function someActionType(): string {
 }
 
 /** A registry action that can source an `onEvent` trigger (event-capable, with a `can`). */
-export function someEventCapableActionType(event?: string): string {
+export function someEventCapableActionType(): string {
   const match = getAllActions().find(
-    (a) =>
-      typeof typeToCan(a.type) === 'string' &&
-      isEventCapable(a) &&
-      (event === undefined ||
-        a.events?.some((declared) => declared.name === event)),
+    (a) => typeof typeToCan(a.type) === 'string' && isEventCapable(a),
   );
   if (!match) throw new Error('no event-capable action in the registry');
   return match.type;

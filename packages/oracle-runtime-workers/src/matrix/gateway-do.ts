@@ -24,9 +24,11 @@ import {
   listPendingSends,
   MatrixBotDO,
   optionsFromEnv,
+  parseEncryptedFileInfo,
   Semaphore,
   withRateLimitRetry,
   type BotMessage,
+  type EncryptedFileInfo,
   type BotTimelineEvent,
   type MatrixBotOptions,
   type StartResult,
@@ -37,6 +39,7 @@ import {
   userOracleRoomAlias,
   type BotCredentials,
   type CreateRoomOptions,
+  type EventMediaInfo,
   type GatewayStatus,
   type GroupRoomInfo,
   type JsonString,
@@ -45,6 +48,7 @@ import {
   type OutboxRow,
   type TurnResult,
   type UserOracleObject,
+  type LegacySnapshotKeyCheck,
   type MediaStream,
   type SnapshotStream,
   isInterruptedTurnError,
@@ -98,12 +102,17 @@ import {
   type UserServerNameLookup,
 } from './user-homeserver';
 import { replyPartTxnId, roomReplyMessages } from './reply-parts';
-import { VerifiedRoomAliases } from './room-alias';
 import {
-  boundedSignal,
-  raceSignal,
-  streamWithDeadline,
-} from './media-deadline';
+  claimRefusalNotice,
+  clearRefusalNotices,
+  ensureRefusalNoticeTable,
+  hasRefusalNoticeTable,
+  refusalNoticeContent,
+  releaseRefusalNotice,
+} from './refusal-notice';
+import type { TurnRefusal } from '../plugin-api/turn-gate';
+import { VerifiedRoomAliases } from './room-alias';
+import { boundedSignal, raceSignal } from './media-deadline';
 
 const TYPING_REFRESH_MS = 20_000;
 const TYPING_TIMEOUT_MS = 30_000;
@@ -122,11 +131,19 @@ const MEMO_MAX_ENTRIES = 5_000;
  */
 const STATUS_CACHE_MS = 5_000;
 /**
- * Upper bound on one media download (response and body), unless the caller
- * asks for less. A stalled homeserver stream must not hold the reader — and
- * with it the user's turn — open indefinitely.
+ * Upper bound on one media event lookup (`eventMediaInfo`), unless the caller
+ * asks for less. A stalled homeserver must not hold the user's turn open
+ * indefinitely.
  */
 export const MEDIA_DOWNLOAD_TIMEOUT_MS = 60_000;
+/**
+ * `sendEvent` calls with `priority: 'background'` (channel text mirrors and
+ * file events) in the SDK's send path at once. The SDK 0.7.0 `sendEvent`
+ * dispatches every event `interactive`, so this lane is what keeps a burst
+ * of them from queueing ahead of replies in the rate-limited sender: at most
+ * this many sit there, the rest wait here.
+ */
+export const BACKGROUND_SEND_CONCURRENCY = 2;
 /**
  * A live message whose sender's homeserver could not be looked up stays in
  * the inbox and is replayed on its own after this delay (each replay is
@@ -142,8 +159,22 @@ const SENDER_CHECK_RETRY_MS = 60_000;
 const PENDING_INVITE_GRACE_MS = 5_000;
 /** Room turns in flight at once (each ends in an encrypted reply). */
 const DEFAULT_TURN_CONCURRENCY = 4;
-/** Idle recycle of the object after this many sends (0 disables). */
-const DEFAULT_RECYCLE_AFTER_SENDS = 300;
+/**
+ * Planned recycle of the object after this many sends: 0 = off (default).
+ * `MATRIX_RECYCLE_AFTER_SENDS` opts back in.
+ *
+ * It was 300, against fake-indexeddb keeping every finished transaction
+ * (~250 KB per encrypted send). The SDK prunes those transactions now
+ * (`cryptoStoreTransactions` in `/matrix/status` stays at a handful): with
+ * the recycle off, a local gateway carried 2,000 encrypted sends in one
+ * instance with no transaction kept and no memory growth.
+ *
+ * The recycle restarts the bot in the same isolate, so the crypto WASM's
+ * memory is never returned. Under steady load it fired every few minutes:
+ * each restart cancelled sends still waiting in the scheduler and held every
+ * gateway call until the bot was back, sometimes for minutes.
+ */
+export const DEFAULT_RECYCLE_AFTER_SENDS = 0;
 const LOGIN_RETRY_ATTEMPTS = 3;
 const LOGIN_RETRY_MAX_MS = 30_000;
 
@@ -184,6 +215,90 @@ interface OracleGatewayConfig {
   oracleRoomDid: string;
 }
 
+/** A JSON object's own property, or undefined. */
+function prop(value: unknown, name: string): unknown {
+  return typeof value === 'object' && value !== null && name in value
+    ? Reflect.get(value, name)
+    : undefined;
+}
+
+/** Whether event content (JSON) carries an attachment key (`file.key`, `EncryptedFile`). */
+function carriesAttachmentKey(content: JsonString): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    // The SDK refuses content that is not a JSON object.
+    return false;
+  }
+  return prop(prop(parsed, 'file'), 'key') !== undefined;
+}
+
+/**
+ * The `EncryptedFile` fields of an event's `file`, validated
+ * (`parseEncryptedFileInfo` throws on a malformed one) and rebuilt from the
+ * checked values, without `url`, `mimetype` and `size`.
+ */
+function encryptedFileOf(file: unknown): EncryptedFileInfo {
+  parseEncryptedFileInfo(file);
+  const key = prop(file, 'key');
+  const k = prop(key, 'k');
+  const iv = prop(file, 'iv');
+  const sha256 = prop(prop(file, 'hashes'), 'sha256');
+  if (
+    typeof k !== 'string' ||
+    typeof iv !== 'string' ||
+    typeof sha256 !== 'string'
+  )
+    throw new Error('encrypted attachment: malformed EncryptedFile');
+  const ops = prop(key, 'key_ops');
+  return {
+    v: 'v2',
+    key: {
+      kty: 'oct',
+      key_ops: Array.isArray(ops)
+        ? ops.filter((op): op is string => typeof op === 'string')
+        : ['encrypt', 'decrypt'],
+      alg: 'A256CTR',
+      k,
+      ext: true,
+    },
+    iv,
+    hashes: { sha256 },
+  };
+}
+
+/**
+ * Where a decrypted media event's file lives (`eventMediaInfo`): null for a
+ * redaction, a redacted (empty) event or one without an `mxc://` URL.
+ */
+export function mediaInfoOfEvent(
+  event: unknown,
+  eventId: string,
+): EventMediaInfo | null {
+  if (prop(event, 'type') === 'm.room.redaction') return null;
+  const content = prop(event, 'content');
+  if (typeof content !== 'object' || content === null) return null;
+  if (Object.keys(content).length === 0) return null;
+  const file = prop(content, 'file');
+  const mxc = file !== undefined ? prop(file, 'url') : prop(content, 'url');
+  if (typeof mxc !== 'string' || !mxc.startsWith('mxc://'))
+    throw new Error(
+      `MatrixGatewayDO: media event ${eventId} carries no mxc url`,
+    );
+  const info = prop(content, 'info');
+  const mimetype = prop(info, 'mimetype');
+  const size = prop(info, 'size');
+  const filename = prop(content, 'filename') ?? prop(content, 'body');
+  return {
+    mxc,
+    ...(file !== undefined ? { file: encryptedFileOf(file) } : {}),
+    ...(typeof mimetype === 'string' ? { mimetype } : {}),
+    ...(typeof filename === 'string' ? { filename } : {}),
+    ...(typeof size === 'number' ? { size } : {}),
+  };
+}
+
 /** The plugins' device credentials as stored (`identity:bot-client`). */
 interface StoredDevice {
   userId: string;
@@ -197,9 +312,9 @@ interface AliasCacheEntry {
   at: number;
 }
 
-/** A media download's bound. `signal` only works for a caller in this isolate: an `AbortSignal` cannot cross an RPC boundary. */
+/** A media event lookup's bound. `signal` only works for a caller in this isolate: an `AbortSignal` cannot cross an RPC boundary. */
 export interface MediaDownloadOptions {
-  /** Upper bound on the whole transfer (default `MEDIA_DOWNLOAD_TIMEOUT_MS`). */
+  /** Upper bound on the whole lookup (default `MEDIA_DOWNLOAD_TIMEOUT_MS`). */
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -247,6 +362,40 @@ function isForbidden(err: unknown): boolean {
     err instanceof MatrixError &&
     (err.errcode === 'M_FORBIDDEN' || err.httpStatus === 403)
   );
+}
+
+/** A topic read's own ceiling when the caller names no deadline. */
+const TOPIC_READ_MS = 10_000;
+/** Relations pages one topic history read may walk (32 relations each). */
+const TOPIC_HISTORY_MAX_PAGES = 16;
+/** Decrypted bytes one topic history read may hand back over the stub. */
+const TOPIC_HISTORY_MAX_BYTES = 2 * 1024 * 1024;
+/** Milliseconds left before `deadlineAt`, at least one. */
+function remaining(deadlineAt: number): number {
+  return Math.max(1, Math.min(TOPIC_READ_MS, deadlineAt - Date.now()));
+}
+/**
+ * `work`, or a rejection at `deadlineAt`. The work itself is not cancelled
+ * (the SDK's decrypt wait takes no signal); the caller just stops waiting.
+ */
+async function withinDeadline<T>(
+  work: Promise<T>,
+  deadlineAt: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Topic history verification timed out')),
+          Math.max(0, deadlineAt - Date.now()),
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -337,10 +486,15 @@ export class MatrixGatewayDO
     gateSizeFromEnv(this.env.MATRIX_TURN_CONCURRENCY, DEFAULT_TURN_CONCURRENCY),
   );
   private pluginDevice: BotCredentials | null = null;
+  /** The plugin device lookup in flight: concurrent first callers share one `whoami` / login. */
+  private pluginDeviceLoad: Promise<BotCredentials> | null = null;
+  private readonly backgroundSends = new Semaphore(BACKGROUND_SEND_CONCURRENCY);
   /** Memoised `getOracleSecretsKey` result (private JWK JSON). */
   private oracleSecretsKeyJson: string | null = null;
   private oracleSigningMnemonic: string | null = null;
   private inboxTableReady = false;
+  /** Whether the refused-turn notice throttle table exists (null: not looked yet). */
+  private refusalNoticeTable: boolean | null = null;
   /** Event ids of turns running in this instance (a graceful restart must not replay them). */
   private readonly inFlightEvents = new Set<string>();
   /**
@@ -353,6 +507,8 @@ export class MatrixGatewayDO
   /** Inbox rows whose sender check had no verdict, waiting for `unverifiedRetry`. */
   private readonly unverifiedEvents = new Set<string>();
   private unverifiedRetry: ReturnType<typeof setTimeout> | null = null;
+  /** Typing-refresh intervals of the turns in flight (cleared with their turn, or when this instance is superseded). */
+  private readonly typingTimers = new Set<ReturnType<typeof setInterval>>();
   /** Group rooms: the gate and the per-room channel memory (see group-chat.ts). */
   private groupChatService: GroupChatService | null = null;
 
@@ -404,6 +560,7 @@ export class MatrixGatewayDO
       MATRIX_SEND_RATE_PER_SECOND: env.MATRIX_SEND_RATE_PER_SECOND,
       MATRIX_SEND_BURST: env.MATRIX_SEND_BURST,
       MATRIX_SEND_CONCURRENCY: env.MATRIX_SEND_CONCURRENCY,
+      // Off unless the deployment sets a positive count (see the constant).
       MATRIX_RECYCLE_AFTER_SENDS:
         env.MATRIX_RECYCLE_AFTER_SENDS ?? String(DEFAULT_RECYCLE_AFTER_SENDS),
       MATRIX_HOT_ROOMS: env.MATRIX_HOT_ROOMS,
@@ -548,6 +705,8 @@ export class MatrixGatewayDO
     if (this.unverifiedRetry) return;
     this.unverifiedRetry = setTimeout(() => {
       this.unverifiedRetry = null;
+      // A newer instance of this object took over: its start replays the inbox.
+      if (this.supersededReason !== null) return;
       const only = new Set(this.unverifiedEvents);
       this.unverifiedEvents.clear();
       this.scheduleInboxReplay(only);
@@ -736,6 +895,10 @@ export class MatrixGatewayDO
   }
 
   private async dispatchTurn(turn: IngestTurn): Promise<void> {
+    // A reset with unchanged code leaves this instance running for seconds
+    // beside the one that replaced it. From then on it dispatches nothing:
+    // the inbox row stays, and the live instance's start replays it.
+    if (this.supersededReason !== null) return;
     // In flight from the moment the turn exists, not only once it holds a
     // gate slot: an in-place restart replays the inbox, and a row still
     // queued behind the gate must not be offered (and charged) again.
@@ -751,6 +914,7 @@ export class MatrixGatewayDO
   }
 
   private async dispatchTurnNow(turn: IngestTurn): Promise<void> {
+    if (this.supersededReason !== null) return;
     const requestId = crypto.randomUUID();
     // Group rooms: the Node gate — answer a mention, a reply to the bot, or
     // a thread the bot is in; stay silent otherwise (the message is still
@@ -781,6 +945,9 @@ export class MatrixGatewayDO
           displayName: turn.matrixUserId,
         };
       });
+    // Replaced while the gate ran (its failure falls back to "answer"): the
+    // live instance decides, from the inbox row this one leaves in place.
+    if (this.supersededReason !== null) return;
     if (!decision.respond) {
       this.log(
         'info',
@@ -801,12 +968,41 @@ export class MatrixGatewayDO
         (err: unknown) =>
           this.log('debug', `turn ${requestId}: typing notice failed`, err),
       );
-      typing = setInterval(() => {
+      const typingTimer = setInterval(() => {
+        // Replaced by a newer instance: this interval ends itself here (the
+        // turn it belongs to may never settle in a dead instance).
+        if (this.supersededReason !== null) {
+          clearInterval(typingTimer);
+          this.typingTimers.delete(typingTimer);
+          return;
+        }
         this.setTyping(turn.roomId, true, TYPING_TIMEOUT_MS).catch(
           () => undefined,
         );
       }, TYPING_REFRESH_MS);
+      typing = typingTimer;
+      this.typingTimers.add(typingTimer);
       const result = await this.runTurn(turn, requestId, decision);
+      // Replaced while the turn ran: the reply is the live instance's to
+      // send. The inbox row is still there, its replay asks the user's
+      // object for the same turn, and that object serves the finished reply
+      // from its ledger — so nothing is sent, deleted or apologised for here.
+      if (this.supersededReason !== null) {
+        this.log(
+          'info',
+          `turn ${requestId}: this gateway instance was replaced while the turn ran; the live instance delivers the reply`,
+        );
+        return;
+      }
+      // A plugin refused the turn before it started: its message is the
+      // answer, as a notice (deduplicated on the event like a reply).
+      if (result.refused) {
+        await this.postRefusalNotice(turn, decision, result.refused, requestId);
+        deleteInboxRows(this.inboxSql(), turn.eventIds);
+        return;
+      }
+      // Allowed: a later refusal for this person here is told again at once.
+      this.clearRefusalThrottle(turn.roomId, turn.matrixUserId);
       if (result.replayed)
         this.log(
           'info',
@@ -840,6 +1036,9 @@ export class MatrixGatewayDO
       // has ended, the inbox row has done its job.
       deleteInboxRows(this.inboxSql(), turn.eventIds);
     } catch (err) {
+      // Whatever failed, a replaced instance reports nothing and keeps the
+      // inbox row: the live instance replays the turn.
+      if (this.supersededReason !== null) return;
       // A turn aborted because a newer message on the same thread superseded
       // it is not a failure: the new turn answers, the old card says so.
       if (isAbortError(err)) {
@@ -852,7 +1051,14 @@ export class MatrixGatewayDO
           'warn',
           `turn ${requestId}: the user object lost this turn in a reset and will not re-run it; asking the user to retry`,
         );
-      else this.log('error', `turn ${requestId} failed`, err);
+      // The message first: an error that crossed the RPC boundary logs a
+      // stack without it.
+      else
+        this.log(
+          'error',
+          `turn ${requestId} failed: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        );
       try {
         await this.sendNotice(turn.roomId, TURN_FAILED_NOTICE, {
           threadId: turn.threadId,
@@ -870,18 +1076,25 @@ export class MatrixGatewayDO
       // Told the user (or could not): either way this turn is over.
       deleteInboxRows(this.inboxSql(), turn.eventIds);
     } finally {
-      if (typing) clearInterval(typing);
-      await this.setTyping(turn.roomId, false).catch(() => undefined);
-      // Close the card on every exit — reply posted, empty reply, thrown
-      // error — so no turn can leave a spinner running in the room.
-      await this.finishWorkStatus(turn.userDid, requestId).catch(
-        (err: unknown) =>
-          this.log(
-            'warn',
-            `turn ${requestId}: could not close the status card`,
-            err,
-          ),
-      );
+      if (typing) {
+        clearInterval(typing);
+        this.typingTimers.delete(typing);
+      }
+      // The card and the typing notice are the live instance's once this one
+      // was replaced (its replay of the turn re-opens and closes them).
+      if (this.supersededReason === null) {
+        await this.setTyping(turn.roomId, false).catch(() => undefined);
+        // Close the card on every exit — reply posted, empty reply, thrown
+        // error — so no turn can leave a spinner running in the room.
+        await this.finishWorkStatus(turn.userDid, requestId).catch(
+          (err: unknown) =>
+            this.log(
+              'warn',
+              `turn ${requestId}: could not close the status card: ${err instanceof Error ? err.message : String(err)}`,
+              err,
+            ),
+        );
+      }
     }
   }
 
@@ -923,6 +1136,73 @@ export class MatrixGatewayDO
   }
 
   // -------------------------------------------------------------------------
+  // Refused turns: one notice per (room, user, code) per window
+  // -------------------------------------------------------------------------
+
+  /**
+   * Post the refusal of a plugin's gate as one notice in the turn's thread
+   * (`refusal-notice.ts`), unless one for the same room, person and code
+   * was posted inside the window: then nothing is posted. Deduplicated on
+   * the event like a reply.
+   */
+  private async postRefusalNotice(
+    turn: IngestTurn,
+    decision: GateDecision,
+    refusal: TurnRefusal,
+    requestId: string,
+  ): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    if (this.refusalNoticeTable !== true) {
+      ensureRefusalNoticeTable(sql);
+      this.refusalNoticeTable = true;
+    }
+    const key = {
+      roomId: turn.roomId,
+      userId: turn.matrixUserId,
+      code: refusal.code ?? '',
+    };
+    const described = `${refusal.status}${refusal.code ? ` ${refusal.code}` : ''}`;
+    if (!claimRefusalNotice(sql, key, Date.now())) {
+      this.log(
+        'info',
+        `turn ${requestId}: refused before it started (${described}); notice already posted in this window, nothing sent`,
+      );
+      return;
+    }
+    this.log(
+      'info',
+      `turn ${requestId}: refused before it started (${described})`,
+    );
+    const content = refusalNoticeContent(refusal, {
+      roomKind: decision.roomKind,
+      userId: turn.matrixUserId,
+      displayName: decision.displayName,
+    });
+    try {
+      await this.sendNotice(turn.roomId, content.body, {
+        threadId: turn.threadId,
+        formattedBody: content.formattedBody,
+        ...(content.mentions ? { mentions: content.mentions } : {}),
+        ...(turn.eventIds[0]
+          ? { txnId: `${replyTxnId(turn.eventIds[0])}-refused` }
+          : {}),
+      });
+    } catch (err) {
+      // Not posted: the next refused message may try again.
+      releaseRefusalNotice(sql, key);
+      throw err;
+    }
+  }
+
+  /** A turn was allowed for `userId` in `roomId`: their throttle there ends. */
+  private clearRefusalThrottle(roomId: string, userId: string): void {
+    const sql = this.ctx.storage.sql;
+    // No table: this gateway never posted a refusal notice, nothing to clear.
+    this.refusalNoticeTable ??= hasRefusalNoticeTable(sql);
+    if (this.refusalNoticeTable) clearRefusalNotices(sql, roomId, userId);
+  }
+
+  // -------------------------------------------------------------------------
   // Turn inbox: room messages whose reply is not in the outbox yet
   // -------------------------------------------------------------------------
 
@@ -960,6 +1240,8 @@ export class MatrixGatewayDO
 
   /** `only`: replay just these rows (the unverified-sender retry); omitted, every row. */
   private scheduleInboxReplay(only?: ReadonlySet<string>): void {
+    // The inbox belongs to the live instance of this object.
+    if (this.supersededReason !== null) return;
     if (this.inboxReplayRunning) {
       // A full replay already listed every row; a targeted one may not have,
       // so the rows asked for here wait for the next retry.
@@ -982,6 +1264,7 @@ export class MatrixGatewayDO
    * stored reply, attach to the running turn, or refuse — never a second run.
    */
   private async replayInbox(only?: ReadonlySet<string>): Promise<void> {
+    if (this.supersededReason !== null) return;
     const sql = this.inboxSql();
     const rows = listInboxRows(sql).filter(
       (row) => !only || only.has(row.eventId),
@@ -1008,6 +1291,8 @@ export class MatrixGatewayDO
           err,
         );
       }
+      // Replaced while the notice was sent: the rows are the live instance's.
+      if (this.supersededReason !== null) return;
       deleteInboxRows(sql, [row.eventId]);
     }
     if (plan.replay.length > 0)
@@ -1016,6 +1301,7 @@ export class MatrixGatewayDO
         plan.replay.map((row) => row.eventId),
       );
     for (const row of plan.replay) {
+      if (this.supersededReason !== null) return;
       try {
         // Without an alias verdict a legacy sender would read as unmapped
         // and the row would be dropped: the row waits for the next retry
@@ -1058,6 +1344,24 @@ export class MatrixGatewayDO
     // Worded like the platform's own reset so RPC callers classify it as
     // transient (see `isTransientGatewayError`), exactly as in production.
     this.ctx.abort('gateway reset requested by the debug route');
+  }
+
+  /**
+   * This instance was replaced by a newer instance of the same object in the
+   * isolate (a reset that kept the isolate) and has stood down. Its own
+   * timers go with it — the debounce buffers, the sender-check retry, the
+   * typing refreshes of turns in flight — so nothing of it dispatches a turn,
+   * touches the inbox or calls the homeserver again. Memory only: storage and
+   * the client are already out of reach here.
+   */
+  protected override onSuperseded(_reason: string): void {
+    this.ingest?.clear();
+    this.debouncing.clear();
+    if (this.unverifiedRetry) clearTimeout(this.unverifiedRetry);
+    this.unverifiedRetry = null;
+    this.unverifiedEvents.clear();
+    for (const timer of this.typingTimers) clearInterval(timer);
+    this.typingTimers.clear();
   }
 
   override async stop(): Promise<void> {
@@ -1194,18 +1498,211 @@ export class MatrixGatewayDO
     return { roomId };
   }
 
+  async getTopicRoomState(roomId: string): Promise<JsonString> {
+    const response = await this.fetchCapped<unknown>(
+      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`,
+      {},
+      { capBytes: 524288, timeoutMs: 10000 },
+    );
+    if (response.oversized || !response.json)
+      throw new Error('Topic room state exceeds verification bounds');
+    return JSON.stringify(response.json);
+  }
+  /**
+   * One topic event: `/event` once, with its room binding and state key.
+   * A plaintext event (every state event) is returned from that read; an
+   * encrypted one needs the SDK's decrypting read (a second GET: its
+   * decrypt API takes an event id, not an event). The decrypt wait is cut
+   * at the caller's deadline.
+   */
+  async getTopicEvent(
+    roomId: string,
+    eventId: string,
+    opts: { deadlineAt?: number } = {},
+  ): Promise<JsonString | null> {
+    const deadlineAt = Math.min(
+      opts.deadlineAt ?? Infinity,
+      Date.now() + TOPIC_READ_MS,
+    );
+    const raw = await this.fetchCapped<Record<string, unknown>>(
+      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/event/${encodeURIComponent(eventId)}`,
+      {},
+      { capBytes: 262144, timeoutMs: remaining(deadlineAt) },
+    );
+    if (raw.oversized || !raw.json)
+      throw new Error('Topic event exceeds verification bounds');
+    if (raw.json.room_id !== undefined && raw.json.room_id !== roomId)
+      throw new Error('Topic event room binding mismatch');
+    const stateKey =
+      typeof raw.json.state_key === 'string'
+        ? { state_key: raw.json.state_key }
+        : {};
+    if (raw.json.type !== 'm.room.encrypted')
+      return JSON.stringify({
+        event_id: raw.json.event_id,
+        type: raw.json.type,
+        content: raw.json.content,
+        sender: raw.json.sender,
+        origin_server_ts: raw.json.origin_server_ts,
+        ...stateKey,
+        room_id: roomId,
+      });
+    const decrypted = await withinDeadline(
+      this.getEvent(roomId, eventId),
+      deadlineAt,
+    );
+    if (!decrypted) return null;
+    return JSON.stringify({
+      ...JSON.parse(decrypted),
+      ...stateKey,
+      room_id: roomId,
+    });
+  }
+  /**
+   * The `m.reference` relations of a topic root, decrypted. Only `sender`'s
+   * relations are decrypted and counted (another member's cost nothing and
+   * cannot fork or overflow the read); at most 256 of them and
+   * `TOPIC_HISTORY_MAX_BYTES` decrypted, within the caller's deadline.
+   */
+  async getTopicHistory(
+    roomId: string,
+    root: string,
+    opts: { deadlineAt?: number; sender?: string } = {},
+  ): Promise<JsonString> {
+    const events: unknown[] = [];
+    let bytes = 0;
+    const deadlineAt = Math.min(
+      opts.deadlineAt ?? Infinity,
+      Date.now() + TOPIC_READ_MS,
+    );
+    const timedOut = () => {
+      if (Date.now() >= deadlineAt)
+        throw new Error('Topic history verification timed out');
+    };
+    let from: string | undefined;
+    for (let page = 0; page < TOPIC_HISTORY_MAX_PAGES; page++) {
+      timedOut();
+      const response = await this.fetchCapped<{
+        chunk: {
+          event_id?: string;
+          room_id?: string;
+          state_key?: string;
+          sender?: string;
+        }[];
+        next_batch?: string;
+      }>(
+        `/_matrix/client/v1/rooms/${encodeURIComponent(roomId)}/relations/${encodeURIComponent(root)}/m.reference`,
+        { limit: '32', ...(from ? { from } : {}) },
+        { capBytes: 524288, timeoutMs: remaining(deadlineAt) },
+      );
+      if (response.oversized || !response.json)
+        throw new Error('Topic history exceeds verification bounds');
+      // The relations page already carries each event's room, sender and
+      // state key; only the decryption read is needed per kept event, eight
+      // at a time, which keeps a 60-event topic inside the caller's budget
+      // without flooding the homeserver from this one shared object.
+      const chunk = response.json.chunk.filter(
+        (event) => opts.sender === undefined || event.sender === opts.sender,
+      );
+      if (events.length + chunk.length > 256)
+        throw new Error('Topic history exceeds 256 events');
+      for (let i = 0; i < chunk.length; i += 8) {
+        timedOut();
+        const values = await Promise.all(
+          chunk.slice(i, i + 8).map(async (event) => {
+            if (!event.event_id)
+              throw new Error('Topic history event has no ID');
+            if (event.room_id !== undefined && event.room_id !== roomId)
+              throw new Error('Topic history event room binding mismatch');
+            timedOut();
+            const decrypted = await withinDeadline(
+              this.getEvent(roomId, event.event_id),
+              deadlineAt,
+            );
+            if (!decrypted) throw new Error('Topic history is incomplete');
+            bytes += decrypted.length;
+            if (bytes > TOPIC_HISTORY_MAX_BYTES)
+              throw new Error('Topic history exceeds verification bounds');
+            return {
+              ...(JSON.parse(decrypted) as Record<string, unknown>),
+              ...(typeof event.state_key === 'string'
+                ? { state_key: event.state_key }
+                : {}),
+              room_id: roomId,
+            };
+          }),
+        );
+        events.push(...values);
+      }
+      if (!response.json.next_batch) return JSON.stringify(events);
+      from = response.json.next_batch;
+    }
+    throw new Error('Topic history exceeds verification bounds');
+  }
+
   override async getRoomState(roomId: string): Promise<JsonString> {
+    return this.joinedRetry(roomId, 'getRoomState', () =>
+      super.getRoomState(roomId),
+    );
+  }
+
+  override async getRoomStateEvent(
+    roomId: string,
+    type: string,
+    stateKey?: string,
+  ): Promise<JsonString | null> {
+    return this.joinedRetry(roomId, `getRoomStateEvent(${type})`, () =>
+      super.getRoomStateEvent(roomId, type, stateKey),
+    );
+  }
+
+  override async sendStateEvent(
+    roomId: string,
+    type: string,
+    content: JsonString,
+    stateKey?: string,
+  ): Promise<string> {
+    return this.joinedRetry(roomId, `sendStateEvent(${type})`, () =>
+      super.sendStateEvent(roomId, type, content, stateKey),
+    );
+  }
+
+  /**
+   * A room-state read or write in a room the oracle may not have joined
+   * yet. 403 = not a member: the oracle was invited seconds ago (a user's
+   * new room, a page room) and the sync loop has not accepted the invite —
+   * for example while the bot restarts, when rooms created meanwhile are
+   * joined only after its first sync. The invite is accepted here and the
+   * call tried again, for up to `PENDING_INVITE_GRACE_MS`. The join fails
+   * quietly for a room the oracle is not invited to. A call that still
+   * fails is logged with the homeserver's own message before it is thrown.
+   */
+  private async joinedRetry<T>(
+    roomId: string,
+    what: string,
+    call: () => Promise<T>,
+  ): Promise<T> {
     const deadline = Date.now() + PENDING_INVITE_GRACE_MS;
+    let joined = false;
     for (;;) {
       try {
-        return await super.getRoomState(roomId);
+        return await call();
       } catch (err) {
-        // 403 = not a member. If the oracle was only just invited (a page
-        // room created by the user seconds ago), accept the invite here
-        // instead of waiting for the sync loop, then read again. The join
-        // fails quietly for a room we are not invited to.
-        if (!isForbidden(err) || Date.now() > deadline) throw err;
-        await this.joinRoom(roomId).catch(() => undefined);
+        if (!isForbidden(err) || Date.now() > deadline) {
+          this.log(
+            'warn',
+            `${what} in ${roomId} failed${joined ? ' after joining' : ''}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          throw err;
+        }
+        await this.joinRoom(roomId).then(
+          () => {
+            if (!joined)
+              this.log('info', `${what}: joined ${roomId} and trying again`);
+            joined = true;
+          },
+          () => undefined,
+        );
         await sleep(250);
       }
     }
@@ -1359,7 +1856,7 @@ export class MatrixGatewayDO
   }
 
   // -------------------------------------------------------------------------
-  // User snapshots (SQLite files as room media) and media downloads
+  // User snapshots (SQLite files as room media) and media event lookups
   // -------------------------------------------------------------------------
 
   async uploadUserSnapshotStream(
@@ -1448,6 +1945,54 @@ export class MatrixGatewayDO
   }
 
   /**
+   * See `MatrixGatewayObject.checkUserSnapshotKey`. The pointer is read
+   * before and after the key check and must name the same event both times,
+   * so the answer is about the snapshot the room points at now. Nothing here
+   * writes to the room.
+   */
+  async checkUserSnapshotKey(
+    userDid: string,
+    storageKey: string,
+  ): Promise<LegacySnapshotKeyCheck> {
+    try {
+      const target = await this.resolveUserRoom(userDid);
+      if (!target) return { status: 'no-snapshot' };
+      const pointer = await this.getRoomStateEvent(
+        target.roomId,
+        MEDIA_STATE_TYPE,
+        storageKey,
+      );
+      const eventId = stateEventId(pointer);
+      if (!pointer || !eventId) return { status: 'no-snapshot' };
+      const check = await this.checkHistoricalKey(target.roomId, eventId);
+      if (check.status === 'decryptable')
+        return { status: 'decryptable', roomId: target.roomId, eventId };
+      if (check.status === 'not-confirmed') return check;
+      const pointerAfter = await this.getRoomStateEvent(
+        target.roomId,
+        MEDIA_STATE_TYPE,
+        storageKey,
+      );
+      if (stateEventId(pointerAfter) !== eventId)
+        return {
+          status: 'not-confirmed',
+          reason: 'pointer-changed-during-check',
+        };
+      return {
+        status: 'key-missing-from-backup',
+        pointer,
+        evidence: check.evidence,
+      };
+    } catch (err) {
+      return {
+        status: 'not-confirmed',
+        reason: 'check-failed',
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
    * A media event as a stream, AS STORED — raw ciphertext plus the
    * `EncryptedFile` fields in an E2EE room. Decryption happens in the calling
    * object: the SDK's whole-buffer `downloadFile` decrypts in the crypto WASM
@@ -1472,105 +2017,28 @@ export class MatrixGatewayDO
   }
 
   /**
-   * A media message (`m.image` / `m.file` / …) for the attachments pipeline,
-   * as stored (see `mediaStream`). Null when the event is unknown or redacted.
+   * See `MatrixGatewayObject.eventMediaInfo`: the media event fetched and
+   * decrypted here, its file left on the homeserver for the caller to read.
    */
-  async downloadEventMediaStream(
+  async eventMediaInfo(
     roomId: string,
     eventId: string,
     opts: MediaDownloadOptions = {},
-  ): Promise<MediaStream | null> {
+  ): Promise<EventMediaInfo | null> {
     const bound = boundedSignal(
       opts.timeoutMs ?? MEDIA_DOWNLOAD_TIMEOUT_MS,
       opts.signal,
     );
-    let media: MediaStream | null;
     try {
-      // The SDK opens the download without a signal: race it, and release a
-      // stream that arrives after the bound.
-      media = await raceSignal(
-        this.mediaStream(roomId, eventId),
+      const raw = await raceSignal(
+        this.getEvent(roomId, eventId),
         bound.signal,
-        (late) => void late?.stream.cancel().catch(() => undefined),
+        () => undefined,
       );
-    } catch (err) {
+      return raw ? mediaInfoOfEvent(JSON.parse(raw), eventId) : null;
+    } finally {
       bound.clear();
-      throw err;
     }
-    if (!media) {
-      bound.clear();
-      return null;
-    }
-    return { ...media, stream: streamWithDeadline(media.stream, bound) };
-  }
-
-  /**
-   * Authenticated download of an `mxc://` URI as a stream
-   * (`/_matrix/client/v1/media/download`, legacy fallback on 404), bounded
-   * by `opts.timeoutMs` (default `MEDIA_DOWNLOAD_TIMEOUT_MS`) from the
-   * request to the last byte.
-   */
-  async downloadMxcMediaStream(
-    mxc: string,
-    opts: MediaDownloadOptions = {},
-  ): Promise<ReadableStream<Uint8Array>> {
-    const bound = boundedSignal(
-      opts.timeoutMs ?? MEDIA_DOWNLOAD_TIMEOUT_MS,
-      opts.signal,
-    );
-    try {
-      const body = await this.fetchMxc(mxc, bound.signal);
-      return streamWithDeadline(body, bound);
-    } catch (err) {
-      bound.clear();
-      throw err;
-    }
-  }
-
-  private async fetchMxc(
-    mxc: string,
-    signal: AbortSignal,
-  ): Promise<ReadableStream<Uint8Array>> {
-    const client = await this.startedClient();
-    const token = client.getAccessToken();
-    const headers: Record<string, string> = token
-      ? { Authorization: `Bearer ${token}` }
-      : {};
-    const authed = client.mxcUrlToHttp(
-      mxc,
-      undefined,
-      undefined,
-      undefined,
-      false,
-      true,
-      true,
-    );
-    if (!authed) throw new Error(`MatrixGatewayDO: invalid mxc url ${mxc}`);
-    let res = await fetch(authed, { headers, signal });
-    if (res.status === 404) {
-      const legacy = client.mxcUrlToHttp(
-        mxc,
-        undefined,
-        undefined,
-        undefined,
-        false,
-        true,
-        false,
-      );
-      if (legacy) {
-        await res.body?.cancel().catch(() => undefined);
-        res = await fetch(legacy, { headers, signal });
-      }
-    }
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      throw new Error(
-        `MatrixGatewayDO: media download failed: ${res.status} ${res.statusText}`,
-      );
-    }
-    if (!res.body)
-      throw new Error('MatrixGatewayDO: media download has no body');
-    return res.body;
   }
 
   // -------------------------------------------------------------------------
@@ -1625,13 +2093,31 @@ export class MatrixGatewayDO
   /**
    * See `MatrixGatewayObject.botCredentials`: a second password device with
    * NO crypto store, for plugins that drive a raw matrix-js-sdk client
-   * (editor, flows) — it must never be the gateway's own E2EE device, whose
-   * one-time keys and store are the SDK's. Its id is pinned in storage so a
-   * re-login (token rejected) keeps the same device. Cached per instance
-   * after one `whoami`.
+   * (editor, flows) and the user objects' media transfers — it must never
+   * be the gateway's own E2EE device, whose one-time keys and store are the
+   * SDK's. Its id is pinned in storage so a re-login keeps the same device.
+   * Cached per instance after one `whoami`; concurrent callers share one
+   * lookup (a login rotates the token, so a herd would invalidate each
+   * other's). `rejected` drops the cache only when it is the cached token.
    */
-  async botCredentials(): Promise<BotCredentials> {
+  async botCredentials(
+    opts: { rejected?: string } = {},
+  ): Promise<BotCredentials> {
+    if (opts.rejected && this.pluginDevice?.accessToken === opts.rejected) {
+      this.log(
+        'warn',
+        'plugin device token rejected by a caller; re-validating',
+      );
+      this.pluginDevice = null;
+    }
     if (this.pluginDevice) return this.pluginDevice;
+    this.pluginDeviceLoad ??= this.loadPluginDevice().finally(() => {
+      this.pluginDeviceLoad = null;
+    });
+    return this.pluginDeviceLoad;
+  }
+
+  private async loadPluginDevice(): Promise<BotCredentials> {
     const cfg = this.cfg();
     const stored = await this.ctx.storage.get<StoredDevice>(
       BOT_CLIENT_IDENTITY_KEY,
@@ -1663,6 +2149,33 @@ export class MatrixGatewayDO
     this.log('info', `plugin device ${device.deviceId} logged in`);
     this.pluginDevice = { baseUrl: cfg.baseUrl, ...device };
     return this.pluginDevice;
+  }
+
+  /**
+   * See `MatrixGatewayObject.sendEvent`: the SDK's send, behind the
+   * background lane for `priority: 'background'`, and never an attachment
+   * key into a room this gateway does not see as end-to-end encrypted.
+   */
+  override async sendEvent(
+    roomId: string,
+    type: string,
+    content: JsonString,
+    opts: { txnId?: string; priority?: 'interactive' | 'background' } = {},
+  ): Promise<string> {
+    if (carriesAttachmentKey(content) && !(await this.isRoomEncrypted(roomId)))
+      throw new Error(
+        `MatrixGatewayDO: refusing to send an encrypted attachment's key into ${roomId}, which is not end-to-end encrypted`,
+      );
+    const send = (): Promise<string> =>
+      super.sendEvent(
+        roomId,
+        type,
+        content,
+        opts.txnId ? { txnId: opts.txnId } : {},
+      );
+    return opts.priority === 'background'
+      ? this.backgroundSends.run(send)
+      : send();
   }
 
   // -------------------------------------------------------------------------

@@ -1,3 +1,12 @@
+import type {
+  TopicActionProposal,
+  TopicProposalSubject,
+} from '@ixo/ixo-transaction/topic-proposals';
+import type { TopicCandidate } from '../action-proposals/topic-prepare';
+import type {
+  ActionProposal,
+  ActionProposalSubject,
+} from '@ixo/ixo-transaction/action-proposals';
 import type { TaskExecutionProfile } from '../core/execution-profile';
 import type {
   DecisionDefinition,
@@ -5,11 +14,117 @@ import type {
   DecisionEvaluation,
 } from '@ixo/common/ai/decisions';
 import type { z } from 'zod';
+import type { CallbackManager } from '@langchain/core/callbacks/manager';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { UserPreferences } from '../core/state';
 import type { AttachmentViewSurface } from '../attachments/view';
+import type {
+  ChannelAttachment,
+  ChannelEntryPoint,
+} from '../channels/contract';
 import type { DeliveryConfig } from '../delivery/profile';
+import type { RenderCapability } from '../delivery/types';
+import type {
+  HubOperationStatus,
+  HubReviewStatus,
+} from '../hub-actions/client';
+import type {
+  ActionOperationV1,
+  ActionReferenceV1,
+  ActionOutcomeV1,
+  ActionCapabilitiesV1,
+  ChainTxGroupAction,
+  ChainTxMessage,
+} from '@ixo/action-protocol';
+
+/** `Omit` applied to each member of a union (plain `Omit` merges them). */
+export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
+  ? Omit<T, K>
+  : never;
+
+/**
+ * The owner's own identity in chain-transaction messages, which the host
+ * fills and the model never names: the filer's or disputer's `agentDid`
+ * (claims, reservations, disputes), an evaluation's `agentDid` and
+ * `agentAddress`, a claim permission's `creatorDid`, an entity update's
+ * `controllerDid` and a new entity's `ownerDid`: always `did:ixo:<signer>`,
+ * or the signer for an address.
+ */
+export type ChainTxOwnerField =
+  | 'agentDid'
+  | 'agentAddress'
+  | 'creatorDid'
+  | 'controllerDid'
+  | 'ownerDid';
+
+/** The stake steps: their amount is IXO, written in display units. */
+export type ChainTxStakeType =
+  | 'cosmos.staking.delegate'
+  | 'cosmos.staking.undelegate'
+  | 'cosmos.staking.redelegate';
+
+/** A bank step as the model writes it: a display amount of a listed token. */
+export type ChainTxBankInput = {
+  type: 'cosmos.bank.send';
+  toAddress: string;
+  /** A plain decimal in the token's display units ("1.5"). */
+  amount: string;
+  denom?: string;
+};
+
+/** A stake step as the model writes it: a display amount of IXO. */
+export type ChainTxStakeInput = DistributiveOmit<
+  Extract<ChainTxMessage, { type: ChainTxStakeType }>,
+  'amountBaseUnits'
+> & {
+  /** A plain decimal in IXO ("100" or "0.5"). */
+  amount: string;
+};
+
+/**
+ * One action of a new group proposal (`daodao.proposal.create` `actions`)
+ * as the model writes it: the protocol's action, with a bank or stake
+ * action's amount in display units as at top level. The group's own
+ * account is its actor, so none of them names the owner.
+ */
+export type ChainTxGroupActionInput =
+  | ChainTxBankInput
+  | ChainTxStakeInput
+  | Exclude<
+      ChainTxGroupAction,
+      { type: 'cosmos.bank.send' | ChainTxStakeType }
+    >;
+
+/**
+ * A chain-transaction message as the model writes it: the protocol's
+ * message without the owner's identity (`ChainTxOwnerField`), which the
+ * host fills. A bank step names a display `amount` of a token from the
+ * owner's list (`denom`, absent = uixo); a stake step a display `amount` of
+ * IXO. The host converts both to the protocol's `amountBaseUnits` (the
+ * listed decimals; 6 for IXO), at top level and inside a new group
+ * proposal's actions. Every other amount (impact tokens, a collection's
+ * payments) is already in the protocol's units.
+ */
+export type ChainTxMessageInput =
+  | ChainTxBankInput
+  | ChainTxStakeInput
+  | (Omit<
+      Extract<ChainTxMessage, { type: 'daodao.proposal.create' }>,
+      'actions'
+    > & { actions: ChainTxGroupActionInput[] })
+  | DistributiveOmit<
+      Exclude<
+        ChainTxMessage,
+        {
+          type:
+            | 'cosmos.bank.send'
+            | ChainTxStakeType
+            | 'daodao.proposal.create';
+        }
+      >,
+      ChainTxOwnerField
+    >;
 
 /**
  * Route shape returned by `OraclePlugin.getAuthExcludedRoutes()`. Paths are
@@ -56,6 +171,47 @@ export type ModelRole = 'main' | 'subagent' | 'utility' | (string & {});
 /** Optional fields forwarded to ChatOpenAI when materialising an LLM. */
 export type ChatOpenAIFields = Record<string, unknown>;
 
+/**
+ * Options of one UCAN mint (`ctx.ucan.createInvocationFromDelegation`,
+ * `ctx.ucan.mintSelfSignedInvocation`). `maxTtlSeconds` bounds the
+ * invocation's lifetime. `facts` are put on the invocation before the nonce
+ * fact every invocation carries: a service that binds a token to one request
+ * reads them (`{ method, path }`, a body hash). Each fact is a plain JSON
+ * object.
+ */
+export interface UcanMintOptions {
+  maxTtlSeconds?: number;
+  facts?: readonly Record<string, unknown>[];
+}
+
+/**
+ * A call a plugin route forwards into the owner's user object
+ * (`OraclePlugin.handleOwnerCallback`): `key` names what it answers (a
+ * credential check's id), `body` is the request body as received.
+ */
+export interface OwnerCallback {
+  key: string;
+  body: string;
+}
+
+/**
+ * What a plugin's owner callback runs with, inside the owner's object: the
+ * owner, their own kv rows, the validated config and a logger. No turn, no
+ * model, no delegation: the caller is not the owner.
+ */
+export interface OwnerCallbackContext {
+  ownerDid: string;
+  kv: UserKvSurface;
+  config: MergedConfig;
+  logger: Logger;
+}
+
+/** The HTTP answer the route sends for an owner callback. */
+export interface OwnerCallbackResult {
+  status: 200 | 400 | 404 | 410 | 503;
+  body?: Record<string, string>;
+}
+
 /** UCAN delegation envelope. */
 export interface UcanDelegation {
   readonly raw: string;
@@ -69,6 +225,39 @@ export interface UcanDelegation {
    * nothing from then on.
    */
   readonly expiration?: number;
+}
+
+/**
+ * The billing delegation of ONE Portal turn: the `x-ucan-billing-delegation`
+ * header of the request that started it. The shell accepted it only when it
+ * was issued by the authenticated person (the request's invocation signer),
+ * addressed to this oracle, signed, with an expiry on every UCAN of its
+ * chain and at least 30 minutes of life left when the turn started; any
+ * other value refused the request (`400 billing_delegation_invalid`). Its
+ * revocation is not checked. The runtime does not read its facts or
+ * capabilities: it validates and forwards.
+ *
+ * It belongs to the turn only. It is never the person's stored delegation
+ * (`ucanDelegation` is unchanged by it), it survives a restart of the turn
+ * (it is stored with the run and dropped when the run ends), and hooks not
+ * fired for that turn (wakes, model calls outside a turn, Matrix, channel
+ * and task turns, other turns of the same person) never see it.
+ */
+export interface BillingDelegation {
+  /** The token exactly as received (base64 CAR, as `x-ucan-delegation`). */
+  raw: string;
+  /** The delegation's issuer: always the authenticated person's DID. */
+  issuer: string;
+  /** The delegation's audience: always this oracle's DID. */
+  audience: string;
+  /** Effective expiry (Unix seconds; the earliest across its proof chain). */
+  expiration?: number;
+  /**
+   * The top-level delegation's facts, as JSON values (empty when it has
+   * none). A fact value that is not JSON (bytes, a CID) arrives in its JSON
+   * form; `raw` is the authority.
+   */
+  facts: ReadonlyArray<Record<string, unknown>>;
 }
 
 /** Per-room secret index. */
@@ -363,14 +552,38 @@ export interface PluginManifest {
   /**
    * Discovery and loading mode:
    *  - `always`    — tools bound to agent at boot; listed in Tier-1 prompt.
-   *  - `on-demand` — tools NOT bound; manifest discoverable via
-   *                  `list_capabilities`; agent calls `load_capability(name)`
-   *                  to load.
+   *  - `on-demand` — tools NOT bound; named in the prompt's on-demand
+   *                  catalogue; agent calls `load_capability(name)` to load.
    *  - `silent`    — invisible to agent; runs as middleware-only.
    *
    * Default: `on-demand`.
    */
   visibility?: 'always' | 'on-demand' | 'silent';
+
+  /**
+   * A few words (at most 60 characters) on what `load_capability` adds: the
+   * line the system prompt's on-demand catalogue shows for this plugin, so
+   * the model can pick it without a `list_capabilities` round trip. Falls
+   * back to a clipped `summary`.
+   */
+  brief?: string;
+
+  /**
+   * Tools this plugin keeps out of the model's tool list until
+   * `load_capability` names the plugin, while its other tools (and, for an
+   * `always` plugin, its Tier-1 entry) stay in place. Names are matched at
+   * request time, so MCP-sourced tools can be listed. A tool's own
+   * `visibility` wins over this list. A host keeps every tool bound with
+   * `manifestOverrides: { name: { onDemandTools: [] } }`.
+   */
+  onDemandTools?: readonly string[];
+  /**
+   * `false` keeps the plugin away from the capability router: it stays in the
+   * catalogue and `load_capability` loads it, but no message preloads it. For
+   * a plugin whose name attracts messages its gated tools do not serve, or
+   * one the host loads itself when it applies.
+   */
+  routable?: boolean;
 
   /** Stability hint surfaced to the agent (`experimental` → warning footnote). */
   stability?: 'stable' | 'beta' | 'experimental';
@@ -507,10 +720,46 @@ export interface MatrixPostOpts {
   txnId?: string;
 }
 
+/**
+ * `ctx.session.hostApp`: the app whose own chat panel sent this message,
+ * from request `metadata.hostApp`. `asks`: Qi's panel inside asks.world.
+ */
+export type HostApp = 'asks';
+
 /** `ctx.session.surface`: the delivery surface of the turn. */
 export type SessionSurface =
   | { kind: 'stream' }
-  | { kind: 'chat'; surface: string; label: string };
+  | {
+      kind: 'chat';
+      surface: string;
+      label: string;
+      /**
+       * What the channel gateway can show beyond text on this turn (reply
+       * buttons, lists, link buttons, cards). Absent: text only. Build
+       * rich parts against it with `linkButtonPart` / `choicesPart` /
+       * `cardsPart` and return them with `withRichParts`.
+       */
+      render?: RenderCapability;
+    };
+
+/** What `ctx.hubActions.status` reads. */
+export interface HubActionStatusRead {
+  /** False when this owner object holds no action with this id (Auth Hub was not asked). */
+  held: boolean;
+  /**
+   * Auth Hub's review status (`prepared`, `authorized`, `declined`,
+   * `expired`, …) and operation status, each one the protocol lists or
+   * `unknown` for anything else Auth Hub answered; null when not held.
+   * With no outcome yet they tell an action still waiting from one whose
+   * review lapsed.
+   */
+  reviewStatus: HubReviewStatus | null;
+  operationStatus: HubOperationStatus | null;
+  /** The latest authenticated outcome; null when there is none (yet). */
+  outcome: ActionOutcomeV1 | null;
+  /** For a bank-send receipt, the owner-facing line. */
+  summary: string | null;
+}
 
 export interface RuntimeContext<TConfig = MergedConfig> {
   /** Authenticated user identity (validated by core auth middleware). */
@@ -519,6 +768,13 @@ export interface RuntimeContext<TConfig = MergedConfig> {
     /** e.g. `@did-ixo-ixo1abc:ixo.world`. */
     matrixUserId: string;
     ucanDelegation: UcanDelegation;
+    /**
+     * The billing delegation the Portal sent with the request that started
+     * this turn (`x-ucan-billing-delegation`), on every hook fired for that
+     * turn; undefined on any other turn or outside a turn
+     * (`BillingDelegation`).
+     */
+    billingDelegation?: BillingDelegation;
     timezone?: string;
     currentTime?: string;
   };
@@ -530,6 +786,68 @@ export interface RuntimeContext<TConfig = MergedConfig> {
     client: 'portal' | 'matrix' | 'slack' | 'channel';
     wsId?: string;
     requestId: string;
+    runId?: string;
+    /** Authenticated channel identity captured by the runtime for this turn. */
+    channel?: {
+      provider: string;
+      bindingId: string;
+      bindingRevision: number;
+      /**
+       * Files the person sent with this turn's message (a WhatsApp photo,
+       * video, document or audio file), as the channel gateway serves them:
+       * a capability `url` plus the `sha256` of its bytes. Absent when the
+       * message carried none. The model also sees them through the
+       * attachment pipeline; this is the raw list for tools that keep them.
+       */
+      attachments?: readonly ChannelAttachment[];
+      /**
+       * When the person sent this turn's message according to the provider
+       * (WhatsApp's own timestamp), in epoch ms; whole seconds under both
+       * WhatsApp transports. Absent when the gateway sent none (it sends it
+       * only to a runtime that lists `provider_sent_at`), on an event or
+       * notice turn, or when the value was implausible. The same value is on
+       * the turn's human message as `additional_kwargs.channel_provider_sent_at`
+       * (`CHANNEL_PROVIDER_SENT_AT_KWARG`), so history readers see it for
+       * earlier messages too.
+       */
+      providerSentAt?: number;
+      /**
+       * How the person reached this chat, when the provider says so: the
+       * Meta Click-to-WhatsApp ad they tapped (Meta's `referral`), checked
+       * against `ChannelEntryPoint`. Absent when no ad came with this turn,
+       * when the gateway sent none (it sends it only to a runtime that lists
+       * `entry_point`), and on an event or notice turn.
+       *
+       * The gateway sends an ad once. It may hold an ad tapped before the
+       * person linked (up to 7 days) and attach it to the connect turn or
+       * the first later message, so `entryPoint.sentAt` is when the message
+       * that carried the ad was sent, not necessarily this turn's: use
+       * `entryPoint.sentAt`, never `providerSentAt`, as the ad's time.
+       *
+       * It reaches plugin code only on turns where the agent is built (and
+       * at request admission, `RequestAdmissionContext.session.channel`): a
+       * routing clarification, or a run cancelled or refused before the
+       * build, never shows it to a plugin, and the ad is not sent again.
+       * Request-time hooks run again on each attempt of a run (a resumed
+       * attempt reads the same value), so recording it must be idempotent,
+       * for example keyed on `sourceId`.
+       *
+       * Stored with the run: in the user's own working database, which is
+       * exported to the user's owner store like all conversation data. It
+       * never goes into the oracle room mirror, but it does leave the
+       * runtime process that way.
+       *
+       * UNTRUSTED: `headline`, `body`, `welcomeMessageText` and the links
+       * were written by the advertiser or Meta. Treat them as display data;
+       * never give them to the model as instructions (the runtime puts none
+       * of it on the model's input, the message's `additional_kwargs` or
+       * the oracle room). Invisible format characters (zero-width
+       * characters, tag characters) can pass validation. `ctwaClid` is
+       * Meta's click id for the tap: do not log it, nor any other value
+       * here.
+       */
+      entryPoint?: Readonly<ChannelEntryPoint>;
+    };
     roomId?: string;
     /**
      * Where the reply lands. `stream` is the Portal; `chat` is a chat app
@@ -537,6 +855,13 @@ export interface RuntimeContext<TConfig = MergedConfig> {
      * as short messages. Tools can keep their output compact on `chat`.
      */
     surface?: SessionSurface;
+    /**
+     * The app this message was sent from, when its own chat panel says so.
+     * It holds for this message only: the same conversation may go on in the
+     * Portal or in WhatsApp. The client sets it, so it may change what a
+     * reply says and never what it may do.
+     */
+    hostApp?: HostApp;
   };
 
   /** Read-only view over the graph state's history. */
@@ -650,8 +975,11 @@ export interface RuntimeContext<TConfig = MergedConfig> {
     /**
      * Credentials of the oracle's own crypto-less device for plugins that run
      * their own Matrix client (editor, flows). Minted and kept by the gateway.
+     * A caller whose request the homeserver answered 401 passes the token it
+     * used as `rejected`: the host then re-validates the device (or logs it
+     * in again) and answers with fresh credentials, so one retry can succeed.
      */
-    botCredentials: () => Promise<{
+    botCredentials: (opts?: { rejected?: string }) => Promise<{
       baseUrl: string;
       userId: string;
       accessToken: string;
@@ -689,19 +1017,44 @@ export interface RuntimeContext<TConfig = MergedConfig> {
       delegationCar: string,
       serviceUrl: string,
       capability: { can: string; with: string; nb?: Record<string, unknown> },
-      options?: { maxTtlSeconds?: number },
+      options?: UcanMintOptions,
     ) => Promise<{ invocation: string } | { error: string }>;
     /**
      * Mint a SELF-SIGNED invocation — issued by this oracle with NO proof
      * chain — for calling a downstream service AS THE ORACLE ITSELF (not on a
-     * user's behalf). Returns `{ invocation }` on success or `{ error }` with a
-     * surfaced-verbatim reason (signing key missing, did:web unreachable, etc.).
+     * user's behalf). The audience is the service's DID when `serviceUrl` is
+     * a DID, else the `id` of its `/.well-known/did.json`. Returns
+     * `{ invocation }` on success or `{ error }` with a surfaced-verbatim
+     * reason (signing key missing, did:web unreachable, etc.).
      */
     mintSelfSignedInvocation: (
       serviceUrl: string,
       capability: { can: string; with: string },
-      options?: { maxTtlSeconds?: number },
+      options?: UcanMintOptions,
     ) => Promise<{ invocation: string } | { error: string }>;
+    /**
+     * Sign an OpenID4VP request object (a compact JWS, `typ`
+     * `oauth-authz-req+jwt`) with the oracle's own Ed25519 key, for a plugin
+     * that acts as a verifier: `{ jws }` or `{ error }`.
+     *
+     * Trust boundary: this is the only non-UCAN signature a plugin can get
+     * from the oracle's key. The runtime builds the protected header itself
+     * (`{ alg: 'EdDSA', typ, kid }`), refuses any other `typ`, a `kid` that is
+     * not a DID URL of the oracle's DID and a payload that is not a JSON
+     * object, so the signed bytes always begin with that header and can never
+     * be a UCAN delegation or invocation in the oracle's name. There is no
+     * raw signer on this surface. Absent on hosts without the signer.
+     */
+    signJws?: (input: {
+      typ: 'oauth-authz-req+jwt';
+      kid: string;
+      payload: Record<string, unknown>;
+    }) => Promise<{ jws: string } | { error: string }>;
+    /**
+     * The raw 32-byte Ed25519 public key the oracle signs with, or null
+     * without a signing key (public; to find its verification method id).
+     */
+    oraclePublicKey?: () => Promise<Uint8Array | null>;
     /**
      * Fetch, from the UCAN Store Worker, a delegation the user deposited for
      * this oracle over `opts.resource`. Selects the newest active delegation
@@ -723,6 +1076,86 @@ export interface RuntimeContext<TConfig = MergedConfig> {
    * Bounded semantic decisions. A decision only returns structured judgment;
    * policy, authority checks, and side effects remain outside this primitive.
    */
+  actionProposals?: {
+    create(subject: ActionProposalSubject): Promise<ActionProposal>;
+    prepareTopic?(input: {
+      candidate: TopicCandidate;
+      origin: TopicProposalSubject['origin'];
+      evidenceRefs: string[];
+    }): Promise<TopicActionProposal>;
+  };
+
+  /** Host-owned action coordinator. It accepts only runtime-derived channel context. */
+  hubActions?: {
+    /**
+     * The Hub's capabilities for this oracle account (cached 60 s).
+     * `turn`: a read on a turn's critical path (a tool list): a short
+     * timeout, no new read within 30 s of a failed one, and the last
+     * capabilities read while reads fail.
+     */
+    capabilities(opts?: { turn?: boolean }): Promise<ActionCapabilitiesV1>;
+    options(input: {
+      ownerDid: string;
+      provider: string;
+      bindingId: string;
+      bindingRevision: number;
+    }): Promise<import('@ixo/action-protocol').HubActionOptionsV3>;
+    /**
+     * One chain transaction (`ixo.chain.tx.v1`) of 1–8 messages: the host
+     * adds the chain id and network (the account's), the signer (the
+     * owner's address) and the owner's identity (`ChainTxOwnerField`:
+     * `did:ixo:<signer>`, an evaluation's `agentAddress` = the signer) and
+     * prepares it like any operation (no fee: the Hub simulates gas and
+     * sets it). A bank step's display `amount` is converted to base units
+     * from the owner's token list (one options read per call, only when
+     * there is a bank or stake step), refused for a token not listed, more
+     * digits than its decimals, zero or more than the listed balance. A
+     * stake step's IXO `amount` is converted with 6 decimals; what a stake
+     * takes from the wallet counts against the listed IXO balance with the
+     * IXO bank steps, when the list has IXO. A new group proposal's bank and
+     * stake actions are converted the same way but never checked against
+     * the owner's balance: the group's own account pays them when the group
+     * carries the proposal out.
+     */
+    chainTransaction(input: {
+      ownerDid: string;
+      sessionId: string;
+      runId: string;
+      requestId: string;
+      provider: string;
+      bindingId: string;
+      bindingRevision: number;
+      requestKey: string;
+      messages: ChainTxMessageInput[];
+      memo: string;
+    }): Promise<ActionReferenceV1>;
+    request(input: {
+      ownerDid: string;
+      sessionId: string;
+      runId: string;
+      requestId: string;
+      provider: string;
+      bindingId: string;
+      bindingRevision: number;
+      requestKey: string;
+      operation: ActionOperationV1;
+    }): Promise<ActionReferenceV1>;
+    /**
+     * A fresh, authenticated read of one of this owner's actions: Auth
+     * Hub's review and operation status, the latest outcome (null: none
+     * yet) and, for a transfer, its owner-facing line. An action this
+     * owner object never prepared is `held: false` and Auth Hub is not
+     * asked. `timeoutMs` bounds the Hub read (default 10 s). Rejects with
+     * `HubActionRefused` (with `httpStatus`) when Auth Hub refuses the read,
+     * for example when it must be updated first.
+     */
+    status(
+      ownerDid: string,
+      actionId: string,
+      opts?: { timeoutMs?: number },
+    ): Promise<HubActionStatusRead>;
+  };
+
   decisions: {
     evaluate<TSchema extends z.ZodType>(
       definition: DecisionDefinition<TSchema>,
@@ -813,8 +1246,31 @@ export interface RuntimeContext<TConfig = MergedConfig> {
    */
   background?: (work: Promise<unknown>) => void;
 
+  /**
+   * Ask the host to wake the person's object no earlier than about `at`
+   * (epoch ms) and call every plugin's `onWake` then, without a request
+   * from the person (a retry of work they left pending). Several requests
+   * keep the earliest; a wake fires once, so `onWake` asks again for the
+   * next one. A wake does not keep an idle working copy alive: once the
+   * object is evicted for idleness (days without a request) the pending
+   * wake is dropped, and the plugin's next hook for the person (their next
+   * turn) is where pending work resumes. Present only on hosts that run
+   * `onWake` (the Workers runtime) and when a plugin defines it.
+   */
+  requestWake?: (at: number) => Promise<void>;
+
   /** Propagates from the HTTP request / graph invocation. */
   abortSignal: AbortSignal;
+
+  /**
+   * This tool call's tracing callbacks, for a model or agent the handler
+   * invokes itself: pass them on (`model.invoke(input, { signal:
+   * ctx.abortSignal, callbacks: ctx.callbacks })`) and its runs nest under
+   * this tool call in the turn's traces (IXO Traces, LangSmith). Only the
+   * runtime's tracers and meter, never the turn's event stream: the nested
+   * run's tokens never reach the person's reply. Absent outside a tool call.
+   */
+  callbacks?: CallbackManager;
 
   /**
    * Commerce routing outcome for this Matrix turn (support vs work persona,
@@ -1069,10 +1525,22 @@ export interface PluginSubAgent {
    *
    * Runtime-injected passthrough tools (e.g. memory CRUD) are never
    * forwarded — they're already on the main agent.
+   *
+   * Forwarded messages are for the chat: they stay in the thread (the UI
+   * and the transcript show them) but are left out of the parent's model
+   * requests. The parent model reads the sub-agent's final reply as the
+   * call's result (its last tool result when that reply is empty), so the
+   * sub-agent's reply must say what it did. Forward the calls the user
+   * should see (a write, its receipt), not large reads.
    */
   forwardTools?: boolean | string[];
   /** Called after sub-agent completes; can emit follow-up events. */
   onComplete?: (result: string, ctx: RuntimeContext) => Promise<void>;
+  /**
+   * Added to the error the model reads when the sub-agent could not run, so a
+   * capability that is not loaded can still be the way forward.
+   */
+  failureHint?: string;
 }
 
 /**

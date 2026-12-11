@@ -5,18 +5,21 @@ import {
   ToolMessage,
   type BaseMessage,
 } from '@langchain/core/messages';
+import type { Callbacks } from '@langchain/core/callbacks/manager';
 import { tool } from '@langchain/core/tools';
-import { Command } from '@langchain/langgraph';
+import { Command, isGraphBubbleUp } from '@langchain/langgraph';
 import {
   createAgent,
   type AgentMiddleware,
   type StructuredTool,
 } from 'langchain';
 import { createDanglingToolCallRepairMiddleware } from './middlewares/dangling-tool-calls';
+import { createToolErrorResultMiddleware } from './middlewares/tool-error-result';
+import { nestedRunCallbacks } from './nested-run-callbacks';
 import { isHarnessLimitError } from './turn-budget';
 import { z } from 'zod';
 import type { Logger } from '../plugin-api/types';
-import { NOOP_LOGGER } from './utils';
+import { errorSummary, NOOP_LOGGER } from './utils';
 
 /**
  * Spec for an agent that runs as a one-shot sub-agent (called by a parent
@@ -33,6 +36,8 @@ import { NOOP_LOGGER } from './utils';
 export interface AgentSpec {
   name: string;
   description: string;
+  /** Added to the error the parent reads when the sub-agent could not run. */
+  failureHint?: string;
   tools?: StructuredTool[];
   passthroughTools?: StructuredTool[];
   systemPrompt: string;
@@ -40,10 +45,18 @@ export interface AgentSpec {
   middleware?: AgentMiddleware[];
   /**
    * Middlewares built per dispatch, placed before `middleware` (outermost
-   * after the dangling-call repair). `dispatch` names this dispatch: the
-   * parent's tool-call id, or a fresh id when the parent call has none.
+   * after the dangling-call repair and the tool-error layer). `dispatch`
+   * names this dispatch: the parent's tool-call id, or a fresh id when the
+   * parent call has none.
    */
   dispatchMiddleware?: (dispatch: string) => AgentMiddleware[];
+  /**
+   * Effect of an inner tool by name. A write whose thrown failure leaves its
+   * outcome unknown is reported as such to the sub-agent's model
+   * (`createToolErrorResultMiddleware`). Unset, or a name it does not know:
+   * a write.
+   */
+  effectOf?: (toolName: string) => 'read' | 'write';
   userDid: string;
   sessionId: string;
   /** Appended to thread_id to scope the agent's conversation (e.g. a room ID). */
@@ -95,6 +108,34 @@ const taskSchema = z.object({
     ),
 });
 
+/** Characters of a sub-agent's last tool result handed back when it ended without a reply. */
+export const SUBAGENT_FALLBACK_RESULT_CHARS = 2_000;
+
+/**
+ * What the parent reads as a sub-agent's result: its final reply, or, when
+ * the sub-agent ended on an empty one (a model that stops right after its
+ * last tool call, such as a POD specialist after `submit_section`), its last
+ * tool result, labelled as such and cut to
+ * {@link SUBAGENT_FALLBACK_RESULT_CHARS}. An empty result leaves the parent
+ * nothing to tell whether the work was done.
+ */
+export function subAgentResultText(
+  messages: BaseMessage[],
+  name: string,
+): string {
+  const text = lastMessageContent(messages).toString();
+  if (text.trim()) return text;
+  const lastTool = messages.findLast((message) =>
+    ToolMessage.isInstance(message),
+  );
+  if (!lastTool) return `${name} finished without a reply.`;
+  const result =
+    typeof lastTool.content === 'string'
+      ? lastTool.content
+      : JSON.stringify(lastTool.content);
+  return `${name} finished without a reply. Its last tool call${lastTool.name ? ` (${lastTool.name})` : ''} returned: ${result.slice(0, SUBAGENT_FALLBACK_RESULT_CHARS)}`;
+}
+
 function lastMessageContent(messages: BaseMessage[]): string {
   const last = messages.at(-1);
   if (!last?.content) return '';
@@ -118,6 +159,18 @@ function lastMessageContent(messages: BaseMessage[]): string {
  * LangChain-generated ids starting at 0, and two invocations in one chat
  * collide — the frontend uses these ids as React keys.
  */
+/**
+ * `additional_kwargs` key on every forwarded message: the parent call it came
+ * from. Forwarded messages are for the chat (the UI renders the sub-agent's
+ * calls); the parent model reads the call's own result instead, so the
+ * dangling-call middleware leaves them out of its requests
+ * (`withoutForwarded`). Without that, the parent model took a forwarded call
+ * for one of its own (it called a specialist's `submit_section` itself) and
+ * read each forwarded call's arguments, a whole POD section, on every model
+ * call of the thread.
+ */
+export const FORWARDED_FROM_KEY = 'forwardedFrom';
+
 export function filterForwardedMessages(
   messages: BaseMessage[],
   forwardTools: Set<string>,
@@ -138,7 +191,13 @@ export function filterForwardedMessages(
         oldToNewId.set(tc.id, newId);
         return { ...tc, id: newId };
       });
-      acc.push(new AIMessage({ content: '', tool_calls: rewritten }));
+      acc.push(
+        new AIMessage({
+          content: '',
+          tool_calls: rewritten,
+          additional_kwargs: { [FORWARDED_FROM_KEY]: idPrefix },
+        }),
+      );
     }
 
     if (msg.type === 'tool') {
@@ -150,6 +209,10 @@ export function filterForwardedMessages(
           content: toolMsg.content,
           tool_call_id: newId,
           ...(toolMsg.name ? { name: toolMsg.name } : {}),
+          // A failed call stays failed in the parent's history (the UI shows
+          // a call's state from it): an inner tool's error is a result now.
+          ...(toolMsg.status ? { status: toolMsg.status } : {}),
+          additional_kwargs: { [FORWARDED_FROM_KEY]: idPrefix },
         }),
       );
     }
@@ -238,6 +301,7 @@ export function createSubagentAsTool(
     parentConfigurable: Record<string, unknown> | undefined,
     parentContext: Record<string, unknown> | undefined,
     signal: AbortSignal | undefined,
+    callbacks: Callbacks | undefined,
   ) => {
     // Merge parent's configurable so fields like `requestId` propagate into
     // the sub-agent's tool invocations. Override `thread_id` (for checkpoint
@@ -256,6 +320,10 @@ export function createSubagentAsTool(
         // The parent's abort (the user's, the deadline's) cancels the child
         // graph and every provider call it has in flight.
         ...(signal ? { signal } : {}),
+        // The tool run's tracers and meter (never its event stream): the
+        // sub-agent's runs nest under this tool call in IXO Traces and
+        // LangSmith, and its model calls count in the turn's usage once.
+        ...(callbacks ? { callbacks } : {}),
         runName: spec.name,
         // The sub-agent's model calls are the parent's tool work, not the
         // reply: the SSE stream drops model events carrying this tag so its
@@ -271,7 +339,7 @@ export function createSubagentAsTool(
     messages: BaseMessage[],
     toolCallId: string,
   ): string | Command => {
-    const text = lastMessageContent(messages).toString();
+    const text = subAgentResultText(messages, spec.name);
     if (forwardSet.size === 0) return text;
 
     const idPrefix = toolCallId || `run_${crypto.randomUUID().slice(0, 8)}`;
@@ -307,10 +375,21 @@ export function createSubagentAsTool(
           model: spec.model,
           tools: innerTools,
           systemPrompt: spec.systemPrompt,
-          // Sub-agent threads are checkpointed too, so an interrupted tool
-          // call in one would poison its later invocations the same way.
           middleware: [
+            // Sub-agent threads are checkpointed too, so an interrupted tool
+            // call in one would poison its later invocations the same way.
             createDanglingToolCallRepairMiddleware(),
+            // Outside every other tool layer (the run's tool marks, the
+            // repetition guard, the execution middleware, the plugin's
+            // own): a tool that throws hands its error to the sub-agent's
+            // model as the call's result instead of ending the sub-agent,
+            // and each inner layer still sees the thrown error first.
+            createToolErrorResultMiddleware({
+              agentName: spec.name,
+              ...(config.signal ? { signal: config.signal } : {}),
+              ...(spec.effectOf ? { effectOf: spec.effectOf } : {}),
+              logger,
+            }),
             ...(spec.dispatchMiddleware?.(dispatch) ?? []),
             ...(spec.middleware ?? []),
           ],
@@ -337,6 +416,7 @@ export function createSubagentAsTool(
           parentConfigurable,
           parentContext,
           config.signal,
+          nestedRunCallbacks(config.callbacks),
         );
 
         if (options?.onComplete) {
@@ -351,12 +431,24 @@ export function createSubagentAsTool(
 
         return buildResult(messages, config.toolCall?.id ?? '');
       } catch (err) {
-        // An aborted turn, or one out of budget, propagates (the parent
-        // graph stops); anything else is the sub-agent's failure, reported
-        // to the parent as its result.
-        if (config.signal?.aborted || isHarnessLimitError(err)) throw err;
+        // An aborted turn, one out of budget, or a LangGraph control signal
+        // (interrupt, drain, parent command) propagates (the parent graph
+        // stops), as on the main agent, whose tool layers re-throw them too;
+        // the runtime offers no resume of an interrupt raised inside a
+        // sub-agent, so a tool there must not call `interrupt()`. Anything
+        // else is the sub-agent's own failure (its model call, its setup),
+        // reported to the parent as its result. A failing inner tool is not
+        // one: its error is the tool's result (createToolErrorResultMiddleware).
+        if (
+          config.signal?.aborted ||
+          isHarnessLimitError(err) ||
+          isGraphBubbleUp(err)
+        )
+          throw err;
+        logger.warn(`${spec.name}: the sub-agent failed: ${errorSummary(err)}`);
         const message = err instanceof Error ? err.message : String(err);
-        return `Error running ${spec.name}: ${message}`;
+        const hint = spec.failureHint ? ` ${spec.failureHint}` : '';
+        return `Error running ${spec.name}: ${message}${hint}`;
       }
     },
     {

@@ -12,7 +12,23 @@
  * and LangGraph `Send` objects. `stringify` is fast-safe-stringify's
  * circular-safe variant, typed.
  */
+import {
+  TURN_GUIDE_NOTE_KWARG,
+  USAGE_CARRIED_KWARG,
+} from '../core/operating-guides';
 import { TURN_TIME_NOTE_KWARG } from '../core/turn-time-note';
+import {
+  CHANNEL_CHOICE_NOTE_KWARG,
+  CHANNEL_PROVIDER_SENT_AT_KWARG,
+  CHANNEL_DELIVERY_NOTICE_KWARG,
+  CHANNEL_REPLY_NOTE_KWARG,
+  CHANNEL_REQUEST_ID_KWARG,
+} from '../channels/replies';
+import {
+  CAPPED_META_KEY,
+  type CappedResultMeta,
+} from '../core/middlewares/result-cap';
+import { FORWARDED_FROM_KEY } from '../core/subagent-as-tool';
 
 /**
  * `additional_kwargs` key of the tool calls a mid-turn summary carries for
@@ -239,6 +255,8 @@ export interface AttachmentMeta {
   size?: number;
   mxcUri?: string;
   eventId?: string;
+  /** A channel file's opaque reference (`channel:<16 hex>`); its link is never stored here. */
+  channelRef?: string;
   category: string;
 }
 
@@ -259,6 +277,21 @@ export interface CleanAdditionalKwargs {
   lc_source?: string;
   /** The exact time note the turn's content starts with (see core/turn-time-note.ts). */
   turn_time_note?: string;
+  /** The exact quoted-reply note after it (see channels/replies.ts). */
+  channel_reply_note?: string;
+  /** The exact tapped-choice note of a channel message (see channels/replies.ts). */
+  channel_choice_note?: string;
+  /** The provider's send time of a channel message, epoch ms (see channels/replies.ts). */
+  channel_provider_sent_at?: number;
+  /** The request id a channel turn was sent with (see channels/replies.ts). */
+  channel_request_id?: string;
+  /** The parent call a forwarded sub-agent message came from (core/subagent-as-tool.ts). */
+  forwardedFrom?: string;
+  /** The result-cap marker of a capped tool result (core/middlewares/result-cap.ts). */
+  capped?: CappedResultMeta;
+  /** Where a channel message came from, and what it replied to, as the turn recorded them. */
+  'org.ixo.qi.origin'?: unknown;
+  'org.ixo.qi.reply'?: unknown;
   /** Tool calls of the turn a mid-turn summary condensed (newest kept, capped). */
   turn_carry?: unknown[];
   reasoning?: string;
@@ -320,6 +353,16 @@ function extractReasoning(additionalKwargs: Record<string, unknown>): {
     : { reasoning };
 }
 
+/** A well-formed result-cap marker, copied field by field. */
+function cappedMeta(value: unknown): CappedResultMeta | undefined {
+  if (!isRecord(value) || typeof value.size !== 'number') return undefined;
+  return {
+    ...(typeof value.id === 'string' ? { id: value.id } : {}),
+    size: value.size,
+    shown: typeof value.shown === 'number' ? value.shown : 0,
+  };
+}
+
 /** The newest entries of a carry list whose JSON fits `TURN_CARRY_MAX_CHARS`. */
 function cappedTurnCarry(value: unknown): unknown[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -361,6 +404,63 @@ export function cleanAdditionalKwargs(
   const turnTimeNote = additionalKwargs[TURN_TIME_NOTE_KWARG];
   if (typeof turnTimeNote === 'string')
     cleaned[TURN_TIME_NOTE_KWARG] = turnTimeNote;
+  // Kept for the same reason: without it the quoted text would read as the
+  // person's own words in the transcript, in memory indexing and in the
+  // evidence a proposal is checked against.
+  const replyNote = additionalKwargs[CHANNEL_REPLY_NOTE_KWARG];
+  if (typeof replyNote === 'string')
+    cleaned[CHANNEL_REPLY_NOTE_KWARG] = replyNote;
+  // Kept for the same reason: without it a tapped option reads as
+  // "<note>\n\n<title>" to every tool that takes the person's answer.
+  const choiceNote = additionalKwargs[CHANNEL_CHOICE_NOTE_KWARG];
+  if (typeof choiceNote === 'string')
+    cleaned[CHANNEL_CHOICE_NOTE_KWARG] = choiceNote;
+  // Kept so a plugin can tell when the person sent an earlier message
+  // (two messages in a row against an answer to the next question).
+  const providerSentAt = additionalKwargs[CHANNEL_PROVIDER_SENT_AT_KWARG];
+  if (
+    typeof providerSentAt === 'number' &&
+    Number.isSafeInteger(providerSentAt) &&
+    providerSentAt >= 0
+  )
+    cleaned[CHANNEL_PROVIDER_SENT_AT_KWARG] = providerSentAt;
+  // Kept so the web chat's history tells the person's messages from the
+  // gateway's own inputs and finds the run that answered them.
+  const requestId = additionalKwargs[CHANNEL_REQUEST_ID_KWARG];
+  if (
+    typeof requestId === 'string' &&
+    requestId.length > 0 &&
+    requestId.length <= 180
+  )
+    cleaned[CHANNEL_REQUEST_ID_KWARG] = requestId;
+  // Kept so the parent model keeps leaving a sub-agent's forwarded calls
+  // out of its requests (`withoutForwarded`).
+  const forwardedFrom = additionalKwargs[FORWARDED_FROM_KEY];
+  if (typeof forwardedFrom === 'string')
+    cleaned[FORWARDED_FROM_KEY] = forwardedFrom;
+  // Kept so a pruned result still names the saved result `read_result` reads.
+  const capped = cappedMeta(additionalKwargs[CAPPED_META_KEY]);
+  if (capped !== undefined) cleaned[CAPPED_META_KEY] = capped;
+  // Kept so the message stays hidden wherever user messages are shown.
+  const deliveryNotice = additionalKwargs[CHANNEL_DELIVERY_NOTICE_KWARG];
+  if (typeof deliveryNotice === 'string')
+    cleaned[CHANNEL_DELIVERY_NOTICE_KWARG] = deliveryNotice;
+  const guideNote = additionalKwargs[TURN_GUIDE_NOTE_KWARG];
+  if (typeof guideNote === 'string') cleaned[TURN_GUIDE_NOTE_KWARG] = guideNote;
+  // Kept for the context guard and the summary (core/operating-guides.ts).
+  const usage = additionalKwargs[USAGE_CARRIED_KWARG];
+  if (Array.isArray(usage))
+    cleaned[USAGE_CARRIED_KWARG] = usage.filter(
+      (name): name is string => typeof name === 'string',
+    );
+  // Channel provenance, read back typed by the transcript (ChannelOrigin,
+  // ChannelReplyReference); anything malformed is dropped there.
+  for (const key of ['org.ixo.qi.origin', 'org.ixo.qi.reply'] as const)
+    if (
+      typeof additionalKwargs[key] === 'object' &&
+      additionalKwargs[key] !== null
+    )
+      cleaned[key] = additionalKwargs[key];
   // Kept so a run resumed after the summary still knows what this turn ran.
   const carry = cappedTurnCarry(additionalKwargs[TURN_CARRY_KWARG]);
   if (carry !== undefined) cleaned[TURN_CARRY_KWARG] = carry;

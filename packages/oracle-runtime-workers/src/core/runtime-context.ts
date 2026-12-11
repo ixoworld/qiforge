@@ -1,3 +1,7 @@
+import type {
+  ChannelAttachment,
+  ChannelEntryPoint,
+} from '../channels/contract';
 import {
   UNAVAILABLE_DECISION_EVALUATOR,
   type DecisionEvaluateOptions,
@@ -10,8 +14,10 @@ import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import type { BaseMessage } from '@langchain/core/messages';
 import type {
   ActionCallEventPayload,
+  BillingDelegation,
   BrowserToolCallEventPayload,
   ChatOpenAIFields,
+  HostApp,
   Logger,
   MatrixEvent,
   MatrixPostOpts,
@@ -33,8 +39,10 @@ import type {
   UcanDelegation,
   UserContextData,
   UserKvSurface,
+  UcanMintOptions,
 } from '../plugin-api/types';
 import { UcanMintUnavailableError } from '../plugin-api/ucan-errors';
+import { withModelCallPurpose } from './model-call-reporter';
 import { NOOP_LOGGER, sweepExpired } from './utils';
 
 // ── Adapter interfaces (implemented by the Durable Object layer) ────────────
@@ -94,7 +102,7 @@ export interface MatrixAdapter {
   getRoomState(roomId: string): Promise<RoomStateSnapshot>;
   getEventById(roomId: string, eventId: string): Promise<MatrixEvent>;
   /** See `MatrixGatewayObject.botCredentials`. */
-  botCredentials(): Promise<BotCredentials>;
+  botCredentials(opts?: { rejected?: string }): Promise<BotCredentials>;
   /** Group rooms: room kind and channel memory (see `plugin-api/types.ts`). Hosts without a gateway omit them. */
   roomInfo?: RuntimeContext['matrix']['roomInfo'];
   channelMemory?: RuntimeContext['matrix']['channelMemory'];
@@ -142,13 +150,21 @@ export interface UcanAdapter {
     delegationCar: string,
     serviceUrl: string,
     capability: { can: string; with: string },
-    options?: { maxTtlSeconds?: number },
+    options?: UcanMintOptions,
   ): Promise<{ invocation: string } | { error: string }>;
   mintSelfSignedInvocation(
     serviceUrl: string,
     capability: { can: string; with: string },
-    options?: { maxTtlSeconds?: number },
+    options?: UcanMintOptions,
   ): Promise<{ invocation: string } | { error: string }>;
+  /** See `RuntimeContext['ucan']['signJws']` (the scoped, non-UCAN signer). */
+  signJws?(input: {
+    typ: 'oauth-authz-req+jwt';
+    kid: string;
+    payload: Record<string, unknown>;
+  }): Promise<{ jws: string } | { error: string }>;
+  /** See `RuntimeContext['ucan']['oraclePublicKey']`. */
+  oraclePublicKey?(): Promise<Uint8Array | null>;
   getServiceDelegation(
     userDid: string,
     opts: { storeUrl: string; resource: string; requiredAbility: string },
@@ -189,6 +205,8 @@ export interface AmbientServices {
    * `DecisionProviderUnavailableError`.
    */
   decisions?: DecisionEvaluator;
+  actionProposals?: RuntimeContext['actionProposals'];
+  hubActions?: RuntimeContext['hubActions'];
   /** Host task scheduler for the current user, when the host provides one. */
   tasks?: import('../plugin-api/types').OracleTasksSurface;
   /** Host user-preferences store for the current user, when provided. */
@@ -202,6 +220,8 @@ export interface AmbientServices {
   onTurnEnd?: (dispose: () => void | Promise<void>) => void;
   /** Host keep-alive for un-awaited work (`ctx.waitUntil` on Workers). */
   background?: (work: Promise<unknown>) => void;
+  /** Host wake of the person's object for `onWake` (`RuntimeContext.requestWake`). */
+  requestWake?: (at: number) => Promise<void>;
   /**
    * Records that the tool call `toolCallId` of this turn left the object
    * (`ctx.markDispatched`). Set per turn by a host that keeps write-ahead
@@ -313,6 +333,8 @@ export interface RuntimeUserContext {
   did: string;
   matrixUserId: string;
   ucanDelegation: UcanDelegation;
+  /** The turn's own billing delegation (`RuntimeContext.user.billingDelegation`). */
+  billingDelegation?: BillingDelegation;
   timezone?: string;
   currentTime?: string;
 }
@@ -323,8 +345,19 @@ export interface RuntimeSessionContext {
   client: 'portal' | 'matrix' | 'slack' | 'channel';
   wsId?: string;
   requestId: string;
+  runId?: string;
+  channel?: {
+    provider: string;
+    bindingId: string;
+    bindingRevision: number;
+    /** Files sent with this message (see `RuntimeContext.session.channel`). */
+    attachments?: readonly ChannelAttachment[];
+    /** The ad that brought the person here (see `RuntimeContext.session.channel`). */
+    entryPoint?: Readonly<ChannelEntryPoint>;
+  };
   roomId?: string;
   surface?: SessionSurface;
+  hostApp?: HostApp;
 }
 
 /** What LangGraph hands us at invocation time on `runtime.context`. */
@@ -486,7 +519,7 @@ export function buildRuntimeContext<TConfig = MergedConfig>(
     matrix: {
       postToRoom: (roomId, content, opts) =>
         ambient.matrix.postToRoom(roomId, content, opts),
-      botCredentials: () => ambient.matrix.botCredentials(),
+      botCredentials: (opts) => ambient.matrix.botCredentials(opts),
       postEvent: (roomId, eventType, content, opts) =>
         ambient.matrix.postEvent(roomId, eventType, content, opts),
       getRoomState: (roomId) => ambient.matrix.getRoomState(roomId),
@@ -517,23 +550,36 @@ export function buildRuntimeContext<TConfig = MergedConfig>(
         ),
       mintSelfSignedInvocation: (serviceUrl, capability, opts) =>
         ambient.ucan.mintSelfSignedInvocation(serviceUrl, capability, opts),
+      ...(ambient.ucan.signJws
+        ? { signJws: ambient.ucan.signJws.bind(ambient.ucan) }
+        : {}),
+      ...(ambient.ucan.oraclePublicKey
+        ? { oraclePublicKey: ambient.ucan.oraclePublicKey.bind(ambient.ucan) }
+        : {}),
       getServiceDelegation: (userDid, opts) =>
         ambient.ucan.getServiceDelegation(userDid, opts),
     },
     decisions,
+    // A plugin's own model: its calls report as `plugin`.
     llm: {
-      get: (role, params) => ambient.llm.get(role, params),
+      get: (role, params) =>
+        ambient.llm.get(role, withModelCallPurpose(params, 'plugin')),
     },
     emit,
     logger: ambient.logger,
     abortSignal,
     ...(ambient.tasks ? { tasks: ambient.tasks } : {}),
+    ...(ambient.actionProposals
+      ? { actionProposals: ambient.actionProposals }
+      : {}),
+    ...(ambient.hubActions ? { hubActions: ambient.hubActions } : {}),
     ...(ambient.preferences ? { preferences: ambient.preferences } : {}),
     ...(ambient.kv ? { kv: ambient.kv } : {}),
     ...(ambient.frontend ? { frontend: ambient.frontend } : {}),
     ...(ambient.attachments ? { attachments: ambient.attachments } : {}),
     ...(ambient.onTurnEnd ? { onTurnEnd: ambient.onTurnEnd } : {}),
     ...(ambient.background ? { background: ambient.background } : {}),
+    ...(ambient.requestWake ? { requestWake: ambient.requestWake } : {}),
     shared: EMPTY_SHARED,
     ...(toolCallId ? { toolCallId } : {}),
     ...(toolCallId && markDispatched
@@ -744,5 +790,6 @@ export function createNoopAmbient(
     ...(overrides.markDispatched
       ? { markDispatched: overrides.markDispatched }
       : {}),
+    ...(overrides.requestWake ? { requestWake: overrides.requestWake } : {}),
   };
 }

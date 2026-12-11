@@ -1,11 +1,12 @@
+import { getRetryable } from '@langchain/core/errors';
 import {
   createAgent,
   createMiddleware,
-  ToolInvocationError,
   toolRetryMiddleware,
   type AgentMiddleware,
   type StructuredTool,
 } from 'langchain';
+import { NetworkSchema } from '@ixo/ixo-transaction';
 import { z } from 'zod';
 import type {
   PluginContext,
@@ -16,17 +17,35 @@ import type {
 } from '../plugin-api/types';
 import type { MainAgentArgs, MainAgentBuildResult } from './main-agent-types';
 import {
+  effectiveToolVisibility,
   renderTier1,
   unmetRequirements as unmetManifestRequirements,
   type CapabilityRequirement,
+  type CatalogueEntry,
   type Tier1Entry,
 } from './manifest';
-import { buildMetaTools, META_TOOL_NAMES } from './meta-tools';
-import { buildReadResultTool, READ_RESULT_TOOL_NAME } from './read-result-tool';
+import { idlePlugins } from './capability-expiry';
+import {
+  buildMetaTools,
+  createCapabilityLoader,
+  META_TOOL_NAMES,
+} from './meta-tools';
+import {
+  buildReadResultTool,
+  READ_RESULT_TOOL_NAME,
+  readResultMaxChars,
+} from './read-result-tool';
 import { describeBudget } from './context-budget';
+import { planCapabilityContext, renderGuideNote } from './operating-guides';
+import { capabilityGateState } from './middlewares/capability-gate';
 import { createContextGuardMiddleware } from './middlewares/context-guard';
 import { repetitionCapsFromEnv } from './middlewares/tool-repetition-guard';
 import {
+  invalidArgumentsText,
+  isToolInvocationError,
+} from './middlewares/tool-error-result';
+import {
+  createAttachmentRecallMiddleware,
   createByoHistorySanitizerMiddleware,
   createCapabilityGateMiddleware,
   createDanglingToolCallRepairMiddleware,
@@ -36,21 +55,6 @@ import {
   createToolRepetitionGuardMiddleware,
   createToolValidationMiddleware,
 } from './middlewares';
-
-/**
- * The model's arguments failed the tool's schema (LangChain's ToolNode
- * throws `ToolInvocationError` before the tool runs). Matched by class AND by
- * name / message shape: a bundle can carry the class twice (ESM and CJS
- * entry points), and then `instanceof` is false for the very error it names.
- */
-function isToolInvocationError(error: unknown): boolean {
-  if (error instanceof ToolInvocationError) return true;
-  if (!(error instanceof Error)) return false;
-  return (
-    error.name === 'ToolInvocationError' ||
-    /^Error invoking tool '.+' with kwargs /.test(error.message)
-  );
-}
 import {
   composePrompt,
   formatDateContext,
@@ -61,7 +65,6 @@ import {
   dropShadowingRequestEntries,
   formatByPlugin,
   turnToolSummaries,
-  type ManifestRegistry,
 } from './registries';
 import {
   buildPluginContext,
@@ -72,62 +75,55 @@ import {
 import { MainAgentGraphState } from './state';
 import { toolEffectOf } from './middlewares/tool-marks';
 import { isHarnessLimitError } from './turn-budget';
+import { errorSummary } from './utils';
 import { collectSubAgentsWithFallback } from './sub-agent-fallback';
 import { computeSubAgentToolName, scopeToolCallIds } from './subagent-as-tool';
 import { resolveTurnToolAccess, withoutWithheldExamples } from './tool-access';
 import { wrapPluginTool } from './wrap-plugin-tool';
-import { renderSurfaceSection } from '../delivery/prompt';
+import { renderRichSection, renderSurfaceSection } from '../delivery/prompt';
+import {
+  createRichMessageEndMiddleware,
+  RICH_MESSAGE_TOOLS,
+} from '../delivery/rich-tools';
 import { createReturnDirectFirstMiddleware } from './middlewares/return-direct-first';
 import { CREATE_ARTIFACT_TOOL } from '../artifacts/tool';
+import { SEND_FILE_TOOL } from '../plugins/sandbox/send-file';
 import type { SessionSurface } from '../plugin-api/types';
 
 import { taskExecutionProfile } from './execution-profile';
 import { prepareDomainContext } from './domain-context';
+import { ixoAddressOf, renderUserIdentity } from './user-identity';
 
 const PLUGIN_LOGGER_COMPONENT = 'main-agent';
 
-const DEFAULT_OPERATIONAL_MODE = [
-  '**General conversation mode**',
-  '',
-  'Default to conversation mode, using available capabilities for recall, search, and task delegation.',
-].join('\n');
-
 type CollectedTool = { pluginName: string; tool: PluginTool };
 
-/** Map plugin name → effective `manifest.visibility` (default `on-demand`). */
-function visibilityIndex(
-  manifests: ManifestRegistry,
-): Map<string, NonNullable<PluginManifest['visibility']>> {
-  const out = new Map<string, NonNullable<PluginManifest['visibility']>>();
-  for (const { pluginName, manifest } of manifests.collect()) {
-    out.set(pluginName, manifest.visibility ?? 'on-demand');
-  }
-  return out;
-}
+/** The validated env values the user-identity section names. */
+const identityConfigSchema = z.object({
+  NETWORK: NetworkSchema,
+  ORACLE_DID: z.string().min(1),
+  ORACLE_ENTITY_DID: z.string().min(1).optional(),
+});
 
-/**
- * Filter collected tools by their effective visibility — per-tool override
- * wins; otherwise the plugin's manifest visibility decides.
- */
+/** Filter collected tools by their effective visibility. */
 function selectByVisibility(
   tools: CollectedTool[],
-  manifestViz: Map<string, NonNullable<PluginManifest['visibility']>>,
+  manifestOf: Map<string, PluginManifest>,
   visibility: NonNullable<PluginManifest['visibility']>,
 ): CollectedTool[] {
-  return tools.filter(({ pluginName, tool }) => {
-    const effective =
-      tool.visibility ?? manifestViz.get(pluginName) ?? 'on-demand';
-    return effective === visibility;
-  });
+  return tools.filter(
+    ({ pluginName, tool }) =>
+      effectiveToolVisibility(tool, manifestOf.get(pluginName)) === visibility,
+  );
 }
 
 /**
  * Declares the `userContext` channel (the memory engine's prefetched context
  * the prompt's "What you know about the user" block renders). `createAgent`
  * builds its channels from zod or `StateSchema` state schemas only — the
- * `MainAgentGraphState` annotation passed as `stateSchema` is not one — so
- * without this a `userContext` in the graph input would be dropped instead
- * of checkpointed. A plain field is a last-value channel: a turn that writes
+ * `MainAgentGraphState` annotation is not one — so without this a
+ * `userContext` in the graph input would be dropped instead of
+ * checkpointed. A plain field is a last-value channel: a turn that writes
  * it replaces the thread's previous context; one that does not keeps it.
  */
 function userContextStateMiddleware(): AgentMiddleware {
@@ -162,7 +158,7 @@ export async function createMainAgent(
     ambient,
     state,
     availablePlugins,
-    preloadedPlugins,
+    routeCapabilities,
     checkpointer,
     abortSignal,
     byoProvider,
@@ -176,7 +172,12 @@ export async function createMainAgent(
   } = args;
   const surface: SessionSurface | undefined =
     delivery?.kind === 'chat'
-      ? { kind: 'chat', surface: delivery.surface, label: delivery.label }
+      ? {
+          kind: 'chat',
+          surface: delivery.surface,
+          label: delivery.label,
+          ...(delivery.render ? { render: delivery.render } : {}),
+        }
       : delivery
         ? { kind: 'stream' }
         : undefined;
@@ -225,7 +226,7 @@ export async function createMainAgent(
             ]
           : []),
       ],
-      stateSchema: MainAgentGraphState,
+      stateSchema: capabilityGateState,
       systemPrompt,
       ...(checkpointer ? { checkpointer } : {}),
       name: identity.name,
@@ -238,6 +239,7 @@ export async function createMainAgent(
       toolSurfaces: new Map(),
       subAgentToolNames: new Set(),
       context: { user: requestCtx.user, session: requestCtx.session },
+      stateUpdate: {},
     };
   }
 
@@ -256,14 +258,12 @@ export async function createMainAgent(
     state.loadedPlugins,
   );
 
-  // What the turn treats as loaded: the thread's checkpointed plugins plus the
-  // router's one-turn preload. Only the RuntimeContext and the gate see this
-  // union; the graph state keeps the checkpointed list alone.
-  const threadLoaded: ReadonlySet<string> = new Set(state.loadedPlugins ?? []);
-  const loadedSet = new Set<string>([
-    ...threadLoaded,
-    ...(preloadedPlugins ?? []),
-  ]);
+  // What the thread loaded when the turn starts. Tools and sub-agents are
+  // collected first: what is left to load depends on them. A cold turn then
+  // drops plugins from this set and the router adds to it, below; it is one
+  // set from there on, also what tool handlers see as loaded.
+  const priorLoaded: ReadonlySet<string> = new Set(state.loadedPlugins ?? []);
+  const loadedSet = new Set<string>(priorLoaded);
   // Carry the prior request state (browserTools, agActions, …) into the
   // per-request RuntimeContext and the tool-wrapper closures, but NOT the
   // message history: keeping the full `messages` array here would pin the
@@ -293,6 +293,9 @@ export async function createMainAgent(
         did: requestCtx.user.did,
         matrixUserId: requestCtx.user.matrixUserId,
         ucanDelegation: requestCtx.user.ucanDelegation,
+        ...(requestCtx.user.billingDelegation
+          ? { billingDelegation: requestCtx.user.billingDelegation }
+          : {}),
         timezone: requestCtx.user.timezone,
         currentTime: requestCtx.user.currentTime,
       },
@@ -300,9 +303,14 @@ export async function createMainAgent(
         id: requestCtx.session.id,
         client: requestCtx.session.client,
         requestId: requestCtx.session.requestId,
+        runId: requestCtx.session.runId,
+        channel: requestCtx.session.channel,
         wsId: requestCtx.session.wsId,
         roomId: requestCtx.session.roomId,
         ...(surface ? { surface } : {}),
+        ...(requestCtx.session.hostApp
+          ? { hostApp: requestCtx.session.hostApp }
+          : {}),
       },
       ...(byoProvider ? { byo: { provider: byoProvider, active: true } } : {}),
     },
@@ -398,22 +406,6 @@ export async function createMainAgent(
     const missing = unmetManifestRequirements(manifest, hasCapability);
     if (missing.length > 0) unmetRequirements.set(pluginName, missing);
   }
-  // The router predicts before the tools are collected (see
-  // `routableCandidates`): its preload of a plugin left with nothing, or of
-  // one whose requirements the delegation does not meet, is void, for the
-  // gate and for what handlers see as loaded.
-  const turnPreloads = preloadedPlugins
-    ? new Set(
-        [...preloadedPlugins].filter(
-          (pluginName) =>
-            !toolAccess.hiddenPlugins.has(pluginName) &&
-            !unmetRequirements.has(pluginName),
-        ),
-      )
-    : undefined;
-  for (const pluginName of preloadedPlugins ?? [])
-    if (!turnPreloads?.has(pluginName) && !threadLoaded.has(pluginName))
-      loadedSet.delete(pluginName);
 
   // The per-turn tool-surface line. Request tools are named in full (there
   // are only a handful and they are the ones that vary turn to turn); the
@@ -427,7 +419,9 @@ export async function createMainAgent(
   ambient.logger.debug?.(
     `[main-agent] full tool surface: ${formatByPlugin(allTools) || '∅'}`,
   );
-  const manifestViz = visibilityIndex(registries.manifests);
+  const manifestOf = new Map(
+    manifestEntries.map(({ pluginName, manifest }) => [pluginName, manifest]),
+  );
   if (unmetRequirements.size > 0)
     ambient.logger.log(
       `[main-agent] not usable by ${requestCtx.user.did} (authorization lacks what they require): ${[...unmetRequirements.keys()].join(', ')}`,
@@ -439,27 +433,152 @@ export async function createMainAgent(
     ]),
   );
 
-  const eagerTools = selectByVisibility(allTools, manifestViz, 'always');
+  // Lookups used by `CapabilityGateMiddleware` to gate on-demand plugins
+  // and sub-agents per model call. Meta-tools omitted from the map are
+  // pass-through.
+  const pluginByToolName = new Map<string, string>();
+  const visibilityByToolName = new Map<
+    string,
+    NonNullable<PluginManifest['visibility']>
+  >();
+  for (const { pluginName, tool } of allTools) {
+    pluginByToolName.set(tool.name, pluginName);
+    visibilityByToolName.set(
+      tool.name,
+      effectiveToolVisibility(tool, manifestOf.get(pluginName)),
+    );
+  }
+  for (const { pluginName, subAgent } of subAgentEntries) {
+    const toolName = computeSubAgentToolName(subAgent.name);
+    pluginByToolName.set(toolName, pluginName);
+    visibilityByToolName.set(
+      toolName,
+      effectiveToolVisibility({ name: toolName }, manifestOf.get(pluginName)),
+    );
+  }
+
+  // This turn's own collection (the shared registry holds no request tools),
+  // already cut to what the delegation reaches. A sub-agent counts: to the
+  // model its `call_*` tool is what a plugin like firecrawl offers.
+  const turnSummaries = turnToolSummaries([
+    ...toolAccess.tools,
+    ...subAgentEntries.map(({ pluginName, subAgent }) => ({
+      pluginName,
+      tool: {
+        name: computeSubAgentToolName(subAgent.name),
+        description: subAgent.description,
+      },
+    })),
+  ]);
+  // Shared by `load_capability` and the capability gate's load on a hidden
+  // call, so one turn reads a plugin's guide once whichever loaded it.
+  const capabilityLoader = createCapabilityLoader(
+    registries.manifests,
+    turnSummaries,
+    toolAccess,
+  );
+
+  // A cold turn drops the capabilities the thread has moved on from, from the
+  // gate, the prompt and what handlers see as loaded. The caller writes the
+  // same change to the graph (capability-expiry.ts).
+  const expiredPlugins = args.capabilityExpiry
+    ? idlePlugins({
+        messages: args.capabilityExpiry.messages,
+        loaded: args.capabilityExpiry.loaded,
+        pluginOf: (toolName) => pluginByToolName.get(toolName),
+        maxIdleTurns: args.capabilityExpiry.maxIdleTurns,
+      })
+    : [];
+  for (const pluginName of expiredPlugins) loadedSet.delete(pluginName);
+  if (expiredPlugins.length > 0)
+    ambient.logger.log(
+      `[main-agent] unloaded idle capabilities: ${expiredPlugins.join(', ')}`,
+    );
+
+  // One line per capability with something left to load this turn: named by
+  // the turn's own tools, so a plugin with nothing to offer this turn (no
+  // browser tools declared, no editor open) stays out; one the user's
+  // authorization lacks stays in, and `load_capability` says what is missing.
+  const gatedPlugins = new Set(
+    [...visibilityByToolName]
+      .filter(([, visibility]) => visibility === 'on-demand')
+      .flatMap(([toolName]) => pluginByToolName.get(toolName) ?? []),
+  );
+  const catalogue: CatalogueEntry[] = manifestEntries
+    .filter(
+      ({ pluginName, manifest }) =>
+        manifest.visibility !== 'silent' &&
+        !toolAccess.hiddenPlugins.has(pluginName) &&
+        (gatedPlugins.has(pluginName) || unmetRequirements.has(pluginName)),
+    )
+    .map((entry) => ({
+      ...entry,
+      unavailable: unmetRequirements.has(entry.pluginName),
+    }));
+
+  // The router chooses from what a `load_capability` could load right now, so
+  // what it returns needs no further check. A preload is such a load, made
+  // before the first model call: the tool list changes once, then stays.
+  const routable = catalogue.filter(
+    ({ pluginName, manifest, unavailable }) =>
+      manifest.routable !== false && !unavailable && !loadedSet.has(pluginName),
+  );
+  const routed =
+    routable.length > 0 ? await routeCapabilities?.(routable) : undefined;
+  const preloaded = routable
+    .map(({ pluginName }) => pluginName)
+    .filter((pluginName) => routed?.has(pluginName));
+  for (const pluginName of preloaded) loadedSet.add(pluginName);
+
+  // Where each plugin's guide and usage go this turn. A plugin the model loads
+  // during the turn gets both with the load result, whatever is decided here.
+  const usablePlugin = (pluginName: string): boolean =>
+    manifestOf.get(pluginName) !== undefined &&
+    manifestOf.get(pluginName)?.visibility !== 'silent' &&
+    !unmetRequirements.has(pluginName) &&
+    !toolAccess.hiddenPlugins.has(pluginName);
+  const capabilityPlan = planCapabilityContext({
+    guides: registries.manifests
+      .operatingGuides()
+      .filter(({ pluginName }) => usablePlugin(pluginName)),
+    loaded: loadedSet,
+    priorLoaded,
+    usable: usablePlugin,
+    alwaysVisible: (pluginName) =>
+      manifestOf.get(pluginName)?.visibility === 'always',
+    ...(args.promptCache ? { cache: args.promptCache } : {}),
+  });
+  const guidesInPrompt = new Set(
+    capabilityPlan.inPrompt.map(({ pluginName }) => pluginName),
+  );
+  const notedLoads = capabilityPlan.onMessage.flatMap((pluginName) => {
+    const manifest = manifestOf.get(pluginName);
+    return manifest
+      ? [
+          capabilityLoader.describe(
+            pluginName,
+            manifest,
+            guidesInPrompt.has(pluginName),
+          ),
+        ]
+      : [];
+  });
+
+  const eagerTools = selectByVisibility(allTools, manifestOf, 'always');
   // Bind ALL on-demand tools at compile time — gating happens per model call
   // in `CapabilityGateMiddleware` based on the live `loadedPlugins` state.
   // This lets `load_capability` take effect on the very next LLM call inside
   // the same run, instead of waiting for the next request to rebuild.
-  const onDemandTools = selectByVisibility(allTools, manifestViz, 'on-demand');
-  const silentTools = selectByVisibility(allTools, manifestViz, 'silent');
+  const onDemandTools = selectByVisibility(allTools, manifestOf, 'on-demand');
+  const silentTools = selectByVisibility(allTools, manifestOf, 'silent');
 
   // ── 4. Wrap tools (meta + plugin) so handlers receive a RuntimeContext ──
   const metaTools = [
     ...buildMetaTools({
       manifestRegistry: registries.manifests,
-      // This turn's own collection (the shared registry holds no request
-      // tools), already cut to what the delegation reaches.
-      toolRegistry: turnToolSummaries(toolAccess.tools),
-      toolAccess: {
-        ...toolAccess,
-        preloadedOnly: new Set(
-          [...(turnPreloads ?? [])].filter((name) => !threadLoaded.has(name)),
-        ),
-      },
+      toolRegistry: turnSummaries,
+      toolAccess,
+      loader: capabilityLoader,
     }),
     // Pages through tool results the result cap saved whole (result-cap.ts);
     // its chunks stay well under the cap so a page is never capped itself.
@@ -467,12 +586,8 @@ export async function createMainAgent(
       ? [
           buildReadResultTool({
             read: hooks.readResult,
-            maxChars: Math.min(
-              16_000,
-              Math.max(
-                512,
-                Math.floor((contextBudget?.resultCapChars ?? 32_000) / 2),
-              ),
+            maxChars: readResultMaxChars(
+              contextBudget?.resultCapChars ?? 32_000,
             ),
           }),
         ]
@@ -526,6 +641,20 @@ export async function createMainAgent(
       ? [scopeToolCallIds(hooks.toolExecution, dispatch)]
       : []),
   ];
+  // Who the user is, from the DID their delegation proved: fixed for the
+  // user's object, so it sits in the cached part of the prompt.
+  const identityConfig = identityConfigSchema.parse(config);
+  const userIdentityBlock = renderUserIdentity({
+    user: {
+      did: requestCtx.user.did,
+      address: ixoAddressOf(requestCtx.user.did),
+    },
+    network: identityConfig.NETWORK,
+    oracleDid: identityConfig.ORACLE_DID,
+    ...(identityConfig.ORACLE_ENTITY_DID
+      ? { oracleEntityDid: identityConfig.ORACLE_ENTITY_DID }
+      : {}),
+  });
   const subAgentTools = await collectSubAgentsWithFallback({
     registry: registries.subAgents,
     buildCtx,
@@ -538,12 +667,15 @@ export async function createMainAgent(
     fallbackContext,
     subAgents: subAgentEntries,
     dispatchMiddleware,
+    effectOf: (name) => innerToolEffects.get(name) ?? 'write',
     ...(resultCap ? { resultCap } : {}),
-    // Sub-agents see the same domain context: its block on their prompt,
-    // its tools beside their own.
-    ...(domain
-      ? { passthroughTools: domainTools, contextPrompt: domain.prompt }
-      : {}),
+    // Sub-agents know who the user is and see the same domain context: the
+    // identity section and the domain block on their prompt, the domain
+    // tools beside their own.
+    contextPrompt: domain?.prompt
+      ? `${userIdentityBlock}\n\n${domain.prompt}`
+      : userIdentityBlock,
+    ...(domain ? { passthroughTools: domainTools } : {}),
   });
 
   // Effect of every tool the model can call (durable runs: what may run
@@ -619,29 +751,6 @@ export async function createMainAgent(
     ...domainTools,
   ];
 
-  // Lookups used by `CapabilityGateMiddleware` to gate on-demand plugins
-  // and sub-agents per model call. Meta-tools omitted from the map are
-  // pass-through.
-  const pluginByToolName = new Map<string, string>();
-  const visibilityByToolName = new Map<
-    string,
-    NonNullable<PluginManifest['visibility']>
-  >();
-  for (const { pluginName, tool } of allTools) {
-    pluginByToolName.set(tool.name, pluginName);
-    const effective =
-      tool.visibility ?? manifestViz.get(pluginName) ?? 'on-demand';
-    visibilityByToolName.set(tool.name, effective);
-  }
-  for (const { pluginName, subAgent } of subAgentEntries) {
-    const toolName = computeSubAgentToolName(subAgent.name);
-    pluginByToolName.set(toolName, pluginName);
-    visibilityByToolName.set(
-      toolName,
-      manifestViz.get(pluginName) ?? 'on-demand',
-    );
-  }
-
   // ── 6. Middleware stack — always-on + plugin contributions ──────────────
   const pluginMiddlewares = [
     ...registries.middlewares.collect(buildCtx),
@@ -664,19 +773,13 @@ export async function createMainAgent(
     if (isHarnessLimitError(error)) throw error;
     const rejected = isToolInvocationError(error);
     ambient.logger.warn(
-      `[tool-retry] ${rejected ? 'tool call rejected by the tool schema' : 'tool failed'}: ${error.message.split('\n')[0] ?? error.message}`,
+      `[tool-retry] ${rejected ? 'tool call rejected by the tool schema' : 'tool failed'}: ${errorSummary(error)}`,
     );
     if (!rejected) return error.message;
     // The model (and the Portal's card) get the reason, not the kwargs
     // dump — `Error invoking tool 'x' with kwargs {…} with error: Error:
-    // Received tool input did not match expected schema` stays in the tail.
-    const toolName = /^Error invoking tool '([^']+)'/.exec(error.message)?.[1];
-    const reason =
-      error.message
-        .split(' with error: ')
-        .at(-1)
-        ?.replace(/^Error: /, '') ?? error.message;
-    return `Invalid arguments for ${toolName ?? 'the tool'}: ${reason}. Check the tool's parameter schema and call it again with corrected arguments.`;
+    // Received tool input did not match expected schema`.
+    return invalidArgumentsText(error);
   };
 
   const middleware = [
@@ -728,9 +831,9 @@ export async function createMainAgent(
     createCapabilityGateMiddleware({
       pluginByToolName,
       visibilityByToolName,
-      preloadedPlugins: turnPreloads,
       unmetRequirements,
       withheldToolNames: toolAccess.withheldToolNames,
+      describeLoad: capabilityLoader.describeForGate,
       logger: ambient.logger,
     }),
     userContextStateMiddleware(),
@@ -770,7 +873,12 @@ export async function createMainAgent(
       ...toolRetryMiddleware({
         maxRetries: 1,
         tools: readToolNames,
+        // `getRetryable` is core's mark: false on a cancelled model call
+        // (`ModelAbortError`) and on a model failure that fails the same way
+        // again (401/404, exhausted quota, context overflow). This `retryOn`
+        // replaces LangChain's default, which is what would read it.
         retryOn: (error) =>
+          getRetryable(error) !== false &&
           !isToolInvocationError(error) &&
           !isHarnessLimitError(error) &&
           error.name !== 'AbortError',
@@ -801,9 +909,15 @@ export async function createMainAgent(
     ...(returnDirectNames.size > 0
       ? [createReturnDirectFirstMiddleware(returnDirectNames)]
       : []),
-    // Innermost: sees the request exactly as it goes to the provider. Prunes
-    // old tool results under pressure, refuses what cannot fit, and learns
-    // the window from a provider overflow (context-guard.ts).
+    // The reply ends once a rich message went out (a rich-message tool's,
+    // or a plugin's `withRichParts`): only on turns that can show them.
+    ...(delivery?.kind === 'chat' && delivery.render
+      ? [createRichMessageEndMiddleware()]
+      : []),
+    // Innermost but one: sees the request as it goes to the provider, except
+    // the images the recall middleware below adds inside it. Prunes old tool
+    // results under pressure, refuses what cannot fit, and learns the window
+    // from a provider overflow (context-guard.ts).
     ...(contextBudget
       ? [
           createContextGuardMiddleware({
@@ -812,6 +926,26 @@ export async function createMainAgent(
               ? { onOverflow: hooks.onContextOverflow }
               : {}),
             ...(hooks?.onContextEvent ? { onEvent: hooks.onContextEvent } : {}),
+            ...(hooks?.readResult
+              ? {
+                  readResultChars: readResultMaxChars(
+                    contextBudget.resultCapChars,
+                  ),
+                }
+              : {}),
+            logger: ambient.logger,
+          }),
+        ]
+      : []),
+    // Inside the guard: recalled images (attachment-recall.ts) reach the
+    // provider but are not counted as chars/4 text, which their base64 is
+    // not (they are bounded by the recall's own caps instead); graph state
+    // never holds them. A provider refusal of a request carrying them is
+    // retried here once without them, before the guard sees the error.
+    ...(hooks?.attachmentRecall
+      ? [
+          createAttachmentRecallMiddleware({
+            ...hooks.attachmentRecall,
             logger: ambient.logger,
           }),
         ]
@@ -839,7 +973,7 @@ export async function createMainAgent(
       pluginName,
       manifest: withoutWithheldExamples(manifest, toolAccess.withheldToolNames),
     }));
-  const tier1 = renderTier1({ manifests: eagerEntries });
+  const tier1 = renderTier1({ manifests: eagerEntries, catalogue });
   for (const warning of tier1.warnings) ambient.logger.warn(warning);
 
   const customInstructions = identity.prompt?.customInstructions?.trim() ?? '';
@@ -856,35 +990,15 @@ export async function createMainAgent(
           origin === 'request' && pluginName === PORTAL_CAPABILITY,
       )
       .map(({ tool }) => tool.name),
-    bound:
-      manifestViz.get(PORTAL_CAPABILITY) === 'always' ||
-      loadedSet.has(PORTAL_CAPABILITY),
+    bound: manifestOf.get(PORTAL_CAPABILITY)?.visibility === 'always',
   };
-
-  // Operating guides of the plugins in use when the turn starts — loaded on
-  // the thread or `always` visible — and usable by this delegation. A router
-  // preload lasts one turn: its guide would enter the prompt and leave it
-  // again on the next turn, so it comes with `load_capability` instead, as
-  // does the guide of a plugin loaded mid-turn (here from the next turn on).
-  const operatingGuides = registries.manifests
-    .operatingGuides()
-    .filter(({ pluginName }) => {
-      const visibility = manifestViz.get(pluginName) ?? 'on-demand';
-      return (
-        visibility !== 'silent' &&
-        (visibility === 'always' || threadLoaded.has(pluginName)) &&
-        !unmetRequirements.has(pluginName) &&
-        !toolAccess.hiddenPlugins.has(pluginName)
-      );
-    })
-    .map(({ guide }) => guide);
 
   const composedPrompt = await composePrompt({
     identity,
     capabilityBlock: tier1.block,
     browserTools,
     customInstructions,
-    operationalMode: hooks?.operationalMode ?? DEFAULT_OPERATIONAL_MODE,
+    operationalMode: hooks?.operationalMode ?? '',
     userPreferencesContext: formatUserPreferences(state.userPreferences),
     userContext: state.userContext,
     // The day only: the prompt must stay byte-identical across the turns
@@ -894,13 +1008,23 @@ export async function createMainAgent(
       requestCtx.user.currentTime,
     ),
     currentEntityDid: state.currentEntityDid ?? '',
+    userIdentityBlock,
     oracleNameOverride: state.userPreferences?.agentName,
     degradedServicesBlock: hooks?.degradedServicesBlock,
     surfaceBlock: renderSurfaceSection(
       delivery,
       turnTools.some(({ tool }) => tool.name === CREATE_ARTIFACT_TOOL),
+      allTools.some(
+        ({ pluginName, tool }) =>
+          tool.name === SEND_FILE_TOOL && !unmetRequirements.has(pluginName),
+      ),
     ),
-    operatingGuides,
+    richBlock: renderRichSection(
+      turnTools
+        .map(({ tool }) => tool.name)
+        .filter((name) => RICH_MESSAGE_TOOLS.has(name)),
+    ),
+    operatingGuides: capabilityPlan.inPrompt.map(({ guide }) => guide),
   });
   // The domain block goes last: it frames its documents as retrieved data
   // that never outranks the instructions above it.
@@ -921,10 +1045,24 @@ export async function createMainAgent(
     model,
     tools,
     middleware,
-    stateSchema: MainAgentGraphState,
+    // The capability channels, as the gate declares them (the same channel
+    // objects, so nothing changes at run time): what types the graph input
+    // the caller writes `stateUpdate` into.
+    stateSchema: capabilityGateState,
     systemPrompt,
     ...(checkpointer ? { checkpointer } : {}),
     name: identity.name,
+    // Each tool call of the model's message is its own graph task (they
+    // still run in parallel, through the tool scheduler's lanes), so each
+    // finished call's result is checkpointed as a pending write the moment
+    // it returns. A durable run resumed after a reset in the middle of a
+    // step then runs only the calls that had not finished: a finished write
+    // keeps its real result instead of "outcome unknown", a finished read is
+    // not run again. `turn_tool_marks` still guards the calls that were in
+    // flight. The task input is the tool call alone (langchain ≥ 1.5.19 no
+    // longer copies the whole state into each task); "v1" (one task for all
+    // calls) checkpoints nothing until every call has returned.
+    version: 'v2',
   });
 
   return {
@@ -935,6 +1073,34 @@ export async function createMainAgent(
     toolSurfaces,
     subAgentToolNames: new Set(subAgentTools.map((t) => t.name)),
     context: runConfig.context,
+    stateUpdate: {
+      // Every loaded plugin, so a write here also carries what the caller's
+      // own write to the channel carries (the editor context).
+      ...(expiredPlugins.length > 0
+        ? { loadedPlugins: { replace: [...loadedSet] } }
+        : preloaded.length > 0
+          ? { loadedPlugins: [...loadedSet] }
+          : {}),
+      ...(capabilityPlan.promptGuides
+        ? { promptGuides: capabilityPlan.promptGuides }
+        : {}),
+      // A channel's first value is stored as written, past its reducer.
+      ...(capabilityPlan.capabilityUsage
+        ? {
+            capabilityUsage: args.promptCache?.capabilityUsage
+              ? { replace: capabilityPlan.capabilityUsage }
+              : capabilityPlan.capabilityUsage,
+          }
+        : {}),
+    },
+    ...(notedLoads.length > 0
+      ? {
+          guideNote: {
+            plugins: notedLoads.map(({ name }) => name),
+            text: renderGuideNote(notedLoads),
+          },
+        }
+      : {}),
     ...(domain
       ? {
           domainContext: {

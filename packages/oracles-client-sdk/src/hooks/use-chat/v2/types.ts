@@ -241,6 +241,26 @@ export interface Attachment {
   category?: string;
 }
 
+/** Per-message options of `sendMessage`. */
+export interface ISendMessageCallOptions {
+  /**
+   * A billing delegation for this one message: a UCAN delegation (base64
+   * CAR, the encoding of `x-ucan-delegation`) from the signed-in person to
+   * the oracle, with an expiry, whose facts name who pays (e.g.
+   * `{ billTo: <team DID> }`). Sent as `x-ucan-billing-delegation` on the
+   * request that starts the turn only. Every UCAN in its chain must carry
+   * an expiry, and at least 30 minutes of it must be left when the message
+   * is sent: mint it for days and renew it when under an hour is left. An
+   * oracle refuses an invalid one with `400` and
+   * `code: 'billing_delegation_invalid'` (a `RequestError`); when it cannot
+   * check one right now it answers `503` with
+   * `code: 'billing_delegation_unavailable'`, `retryable: true` and
+   * `details.retryAfterSeconds`: send the same message again after that
+   * delay. Omit it for the person's own (personal) billing.
+   */
+  billingDelegation?: string;
+}
+
 export interface ISendMessageOptions {
   oracleDid: string;
   sessionId: string;

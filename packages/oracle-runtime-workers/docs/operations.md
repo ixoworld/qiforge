@@ -21,6 +21,7 @@ Public (UCAN-authenticated unless noted):
 | `GET /runs/active`                                                              | Every active run of the caller's chats, for a chat list's live status ([durable runs](#turns-durable-runs)).                        |
 | `POST /channels/turn`                                                           | IXO Channels ingress, own channel UCAN policy; refusals carry a `code` ([channels](channels.md#errors)).                            |
 | `PUT/GET /topic-deliverables/:operationId`, `POST …/:operationId/cancel`        | Owner-only Topic deliverables (`TOPIC_DELIVERABLES_ENABLED=true`, else 404; [architecture](architecture.md#topic-deliverable-api)). |
+| `POST /action-interactions/mcp`                                                 | MCP tool `get_task_card` ([`taskCardMcp`](action-interactions.md#owner-task-cards-over-mcp), `ACTION_INTERACTIONS_ENABLED`).        |
 | `POST/GET/DELETE /delegation`                                                   | The user's deposited UCAN delegation.                                                                                               |
 | `GET /socket.io/*`                                                              | The realtime channel (websocket transport only).                                                                                    |
 | `/byo-llm/*`                                                                    | Bring-your-own-credential lane (`BYO_LLM_ENABLED`).                                                                                 |
@@ -60,6 +61,54 @@ budget (see [configuration](configuration.md#wrangler-config)); the
   and the socket CONNECT; it does not renew for `VFS_AUTH_FAILED`. A new
   delegation seen in `x-ucan-delegation` replaces the user object's stored
   copy (`meta:delegation`), which header-less turns mint from.
+- **Billing delegation of a turn.** `POST /messages/:sessionId` accepts an
+  optional `x-ucan-billing-delegation`: a UCAN delegation (base64 CAR, the
+  `x-ucan-delegation` encoding) whose facts say who pays for that turn (the
+  Companion's billing plugin reads `billTo`; the runtime never reads facts
+  or capabilities). Absent, nothing changes. Present, the shell checks it
+  like `x-ucan-delegation` (signatures of the whole chain, this oracle as
+  audience, chain bounds, an effective expiry that is required and not
+  passed) and also requires that the request was authenticated by a signed
+  invocation whose signer issued it, an expiry on EVERY UCAN of the chain
+  (the billing engine refuses a source token without one), at least 30
+  minutes of life left when the turn starts
+  (`MIN_BILLING_DELEGATION_LIFETIME_SECONDS`; nothing re-checks it later and
+  the engine refuses an expired token, so a turn admitted on a nearly dead
+  one could never be billed; the Companion billing plugin enforces the same
+  30 minutes), and at most 16 KiB of token. Revocation is NOT checked: no
+  revocation checker is configured, as for `x-ucan-delegation`; the expiry
+  is what bounds the token. The Portal should mint it for days and renew it
+  when under an hour is left. A bad one refuses the turn before the user
+  object is asked:
+  `400 {"statusCode":400,"code":"billing_delegation_invalid","message":"Invalid billing delegation: <reason>"}`
+  — never "no billing delegation", and a 400 so clients do not renew their
+  credentials for it. A DID of its chain that cannot be resolved right now
+  (Blocksync down, timing out or answering an error: `@ixo/ucan`'s
+  `DID_RESOLUTION_UNAVAILABLE`) is our outage, not a bad token:
+  `503 {"statusCode":503,"code":"billing_delegation_unavailable","message":"The billing delegation could not be checked right now; try again shortly (<reason>)","retryable":true,"details":{"retryAfterSeconds":5}}`
+  with `Retry-After: 5`; the same message can be sent again. Concurrent
+  requests with one token on a cold cache each verify the chain (a running
+  verification is never shared between requests); only the verdict is
+  cached. A
+  valid one rides on that turn's request only: it is
+  never written to `meta:delegation` and never changes
+  `ctx.user.ucanDelegation`; plugins see it as `ctx.user.billingDelegation`
+  (`{ raw, issuer, audience, expiration, facts }`) on the turn gate, request
+  admission, the agent's tools and middlewares, `onModelCall` and
+  `onTurnUsage` of that turn, and nowhere else (other turns of the person,
+  Matrix, channel and task turns, wakes and model calls outside a turn).
+  It is stored with the run, so a queued attempt or one resumed after the
+  object restarts keeps it, and it is taken out of the run row in the
+  transaction that closes the run (also for a run closed as interrupted;
+  a close whose write failed leaves the row active, and the recovery that
+  closes it on the next boot takes the token out then). While a run is
+  open its row (`turn_runs.request`) holds the raw token, and the user's
+  SQLite file is what the daily owner copy exports: the owner-copy export
+  has no per-table or per-column exclusion (it is the whole database file),
+  so an owner copy written while a team turn runs contains that token. It
+  is the person's own token, in their own encrypted copy, next to the
+  personal delegation the same rows already carry (`turn.identity`), and it
+  expires. Other routes ignore the header.
 - **Socket upgrades.** `GET /socket.io/*` is unauthenticated until the
   socket.io CONNECT packet. Before any user object is addressed, the shell
   requires `userDid` to be a W3C DID of at most 512 characters (else 400)
@@ -124,7 +173,7 @@ it per client IP:
 
 | Field                                                                                             | Meaning                                                                                                                                                                                                                                         |
 | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `running`, `syncState`, `lastSyncAt`, `syncs`, `syncFailures`                                     | The sync loop. `syncFailures` climbing = homeserver trouble.                                                                                                                                                                                    |
+| `running`, `syncState`, `lastSyncAt`, `syncs`, `syncFailures`, `syncLoops`                        | The sync loop. `syncFailures` climbing = homeserver trouble. `syncLoops` is 1 while running (2 only during a device rotation); more is a leaked loop (fixed in bot SDK 0.7.1).                                                                  |
 | `deviceId`, `deviceRotations`, `resumedSync`                                                      | The current device; rotations since the object was created; whether this start resumed from a token.                                                                                                                                            |
 | `instanceId`, `instanceUptimeMs`                                                                  | A changing instance id with a short uptime means the object was killed or redeployed (see below).                                                                                                                                               |
 | `lastStart` (`restoreMs`, `cryptoInitMs`, `syncMs`, `totalMs`)                                    | Timings of the last boot.                                                                                                                                                                                                                       |
@@ -217,6 +266,11 @@ Three things the SSE stream (`src/do/sse-stream.ts`) decides per event:
 the tool schema: …` — grep the tail for it when a model keeps "creating"
   things that never appear;
 - a tool that threw is `status: 'error'` from `on_tool_error`, as before.
+
+A `tool_call` / `action_call` frame's `args` are the tool's own arguments as
+the model sent them (`tool_call` adds `toolName`), e.g.
+`{ city: 'Paris', toolName: 'get_weather' }`. Before `@langchain/core` 1.2.12
+they arrived as `{ input: '<arguments as a JSON string>', toolName }`.
 
 `GET /messages/:id` lists the thread's full history from the saver, not the
 agent's live context: after the summarization middleware condensed the
@@ -425,6 +479,24 @@ an operator sees:
   the run as `interrupted` with the friendly "try again" notice and the
   partial text kept on the row. The tail shows `[runs] <id> attempt N in
 S s`, `resuming`, and the terminal `finished|aborted|interrupted|failed`.
+- **Recoveries in all.** Progress resets only that counter. A run is
+  recovered at most 8 times in all (`RUN_RECOVERY_TOTAL_ATTEMPTS`, counted
+  by the row's `generation`, which nothing resets); the boot after the
+  eighth closes it `interrupted` the same way
+  (`[runs] <id>: recovered 8 time(s) in all (cap 8); closing as
+interrupted`). This ends the loop of a turn that resets the isolate on
+  every step: one checkpoint, then the next model call exceeds the memory
+  limit, so every attempt counts as progress and the run would otherwise be
+  resumed until its client gave up. At about 55 s per reset the cap is
+  reached in about 8 minutes, inside the channel gateway's 10-minute run
+  deadline. Every surface then gets a clean failure: the channel `turn`
+  answer says `status: 'interrupted'` with no text, and the gateway sends
+  its failure message ("Something went wrong and I couldn't answer that.
+  Please try again in a few minutes."); a Matrix room gets the "interrupted,
+  try again" notice; the Portal stream ends with an `error` frame
+  (`kind: 'interrupted'`) and `done` with `interrupted: true`. A run that
+  resumes a few times still finishes. Deferred attempts
+  (`RunAttemptDeferred`) do not restart the object and are not counted.
 - **Side effects run at most once.** `turn_tool_marks` records every tool
   call before it executes (`started`) and when it returns (`done`). On a
   resumed attempt a started, unfinished **write** call is not executed
@@ -441,6 +513,18 @@ S s`, `resuming`, and the terminal `finished|aborted|interrupted|failed`.
 browser …; running it again`). A sent one follows the read / write rule
   ([frontend bridge](frontend-bridge.md#on-workers-restarts-and-hibernation)).
   Marks written before the column existed count as sent.
+- **Finished calls keep their result.** The main agent runs each tool call
+  of a step as its own graph task (`createAgent` `version: 'v2'`, as the
+  sub-agents do), so a call's result is checkpointed as a pending write as
+  soon as it returns. A step reset after some of its calls finished resumes
+  with only the unfinished ones: a finished write keeps its real result (no
+  "outcome unknown"), a finished read is not run again; the marks above
+  apply to the calls that were in flight. Each task carries only its tool
+  call, not a copy of the state (measured: 3 compact task packets of
+  ~310 bytes each and about 2 KB more written per three-call turn than with
+  one task for all calls, the same heap). A step checkpointed by a build
+  with one tools task for every call (`v1`) and resumed on this one still
+  runs as one task, under the marks alone.
 - **Task runs.** A scheduled run cut off by a reset is resumed like any
   other and its result delivered once by the scheduler
   (`completeRecoveredRun`); it is closed as interrupted only after the
@@ -491,6 +575,70 @@ browser …; running it again`). A sent one follows the read / write rule
   `CREATE INDEX IF NOT EXISTS` on the first boot that has them), at one
   index entry per run-row update.
 
+### Turns: the loop limit
+
+Cloudflare refuses a call once a request chain has looped back into the
+Workers runtime 16 times. The refusal is the error `Subrequest depth limit
+exceeded. This request looped back into the Workers runtime too many times.`
+on a Durable Object RPC, and an HTTP `503` with the body `error code: 1019`
+on a fetch to a Worker-backed host (OpenRouter, the memory engine). A Durable
+Object's outgoing calls are charged to its newest in-flight incoming request,
+so the gateway and a user object that keep calling each other ratchet each
+other down. Measured on devnet (runtime 0.51.1, a user sending a message a
+few seconds after each reply in one thread): the budget left when a turn
+reached the user object went 13 → 9 → 14 (a user-object alarm happened to
+be the newest request) → 10 → 6 → 2 → 0, four hops per turn (dispatch,
+the turn's status-card post, closing the card gateway → user, its post back);
+from then on every turn's gateway calls, memory lookup and model call were
+refused in milliseconds and the user got `Sorry — something went wrong…`.
+Mainnet hit it in Matrix rooms only (Nov 9–13 2026, three users, about 90
+turns), never on Portal turns, which start from a browser request.
+
+Since the fix, work the gateway hands to a user object — a room turn
+(`runTurn` with an event id), closing a status card (`finishWorkStatus`), a
+group summary (`summarizeGroupMessages`) — waits until an alarm invocation
+of the user object has been delivered (`src/do/fresh-invocation.ts`): the
+alarm is a top-level event with the full budget, and from then on the
+work's calls are charged to it. The alarm hands the work a lease and keeps
+itself open (`waitUntil`) until the lease ends. A wake armed only for the
+gate re-arms the pending deadline and skips the full housekeeping tick (and
+never boots a bare object). The room turn is claimed by event id before it
+waits, so a gateway replay of the same message attaches to it.
+`finishWorkStatus` answers the gateway at once and makes the card's closing
+post in the background, so it never holds one of the gateway's turn slots.
+The wait is normally a few milliseconds (devnet: the budget at the turn's
+first call out was 16 on every turn, against 13 → 0 before).
+
+Known limits:
+
+- While an alarm handler of the object is running (a scheduled task's turn,
+  a flush upload) no new alarm can be delivered: gateway work then runs
+  where it is at once and logs `[loop-limit] an alarm handler is running; …`.
+  If the alarm cannot be armed or does not come within 3 s it logs
+  `[loop-limit] no alarm within 3000 ms for …` and also runs where it is.
+- Between the gateway's call arriving and the alarm (milliseconds) that call
+  is the object's newest request, so other work the object does in that
+  window is charged to it. A Stop from the Portal for a room turn still
+  waiting for its alarm finds no run to stop.
+
+Safety nets and what the logs say:
+
+- `[loop-limit] gateway.<method> was refused by Cloudflare's loop limit;
+retrying once from a fresh invocation` — a user object → gateway call was
+  refused and retried once after a new alarm. Only reads and sends that
+  carry a transaction id (the homeserver deduplicates them) are retried: the
+  same refusal can come back from a call the gateway itself made after it
+  had started work. Calls that carry a stream are never retried.
+- `[loop-limit] turn <requestId> (<client>) failed: …` — a turn still failed
+  on a refusal (either form); the gateway posts the "Sorry — something went wrong…" notice
+  in the thread and the gateway log line `turn <requestId> failed: <reason>`
+  now carries the reason.
+- Any other `Subrequest depth limit exceeded` / `error code: 1019` in the
+  logs means a new call path back into the gateway or the user object that
+  bypasses the gate: find who called whom (the gateway's `[matrix-bot] turn
+…` line is logged inside the request it was charged to) and route the work
+  through the gate.
+
 ### Transcript: paging
 
 `GET /sessions/:id/messages?limit=20&before=<cursor>&after=<cursor>` reads a
@@ -505,6 +653,89 @@ thread's rows); an unknown cursor is a 400, an unknown session an empty page,
 client can fold the page in by message id. Cost: one indexed range read per
 80 rows plus one lookup per cursor; nothing is written.
 
+### Isolate memory: minify the bundle
+
+Every Durable Object of a script shares that script's isolate, and the
+isolate has 128 MB of heap. A large part of it is taken before any turn
+runs, and it grows with the bundle: the runtime ships TypeScript source and
+each oracle's own `wrangler deploy` bundles it, unminified unless the
+oracle's config says otherwise. Every oracle should
+set `"minify": true` in each of its wrangler configs (oracle and gateway
+script); the package cannot set it for them. The reference configs in
+`apps/qiforge-workers-example` do. Measured with wrangler 4.125.0:
+
+| Script                                    | Upload, unminified      | Upload, minified        |
+| ----------------------------------------- | ----------------------- | ----------------------- |
+| Oracle (`wrangler.devnet.jsonc`)          | 34,400 KiB (gzip 7,113) | 20,965 KiB (gzip 5,588) |
+| Gateway (`wrangler.gateway.devnet.jsonc`) | 11,633 KiB (gzip 2,821) | 9,429 KiB (gzip 2,519)  |
+
+The oracle script's JS heap after boot and one `GET /health` in local
+workerd (`wrangler dev`, read over the inspector with
+`Runtime.getHeapUsage`, two runs each) went from 92.5–95.8 MB unminified to
+64.8–64.9 MB minified. On the Companion oracle the same change took the
+upload from 35 to 21 MB and the boot heap from about 87 to about 54 MB; a
+WhatsApp thread of more than 90k tokens that had reset the isolate
+(`Durable Object's isolate exceeded its memory limit and was reset`) then
+compacted with no reset on devnet. The context budgets below bound what a
+turn adds on top; minifying is what leaves them room.
+
+Keep `"keep_names": true` (wrangler's default for `deploy` and `dev`; the
+example configs state it explicitly). Minifying renames classes and
+functions; `keep_names` restores their `.name`. LangChain's
+`Serializable.lc_name()` falls back to the class name for classes that do
+not override it, and the checkpoint serializer
+(`src/sqlite/serialization.ts`) stores an `Error` subclass by its
+`constructor.name`, so mangled names would end up in traces and in stored
+checkpoints, and change from one deploy to the next. The exported Durable
+Object classes keep their binding names either way (ES module exports are
+never renamed). Turning `keep_names` off would save 417 KiB of upload and
+about 2.5 MB of heap (62.4–62.8 MB): not worth the risk.
+
+V8 keeps the bundle's source text in the isolate for as long as it runs,
+and stores it with two bytes per character as soon as one character is
+above U+00FF. The runtime's comments use such characters (`—`, `→`, `×`),
+so an unminified bundle (27.3M characters, 2,966 of them wide) costs about
+52 MiB of heap for its source alone, a minified one (13.3M characters) about
+25 MiB. The runtime keeps its string and regex literals Latin-1 (an escape
+such as `☐` instead of the character), so a minified bundle's source is
+stored with one byte per character (about 13 MiB). Check a build with
+`wrangler deploy --dry-run --outdir dist` and count the characters above
+U+00FF in `dist/index.js`: with `minify` there should be none.
+
+### Isolate memory: long threads and tool turns
+
+What a turn holds grows with its thread. Three things used to make a turn
+with tool calls cost several times what a plain reply costs, and on a
+thread of about 480–540k tokens they reset a Companion user object
+(`Durable Object's isolate exceeded its memory limit and was reset`, always
+in the checkpoint write after the turn's last model call):
+
+- **One task per tool call.** `createAgent` used to send each tool call to
+  the tools node as its own graph task carrying a copy of the whole state,
+  serialized into the checkpoint writes and into every traced tools-node
+  run. For a while the main agent ran every call of a message in one tools
+  node (`version: 'v1'`) for that reason. Since langchain 1.5.19 a task
+  carries only its tool call (`{ lg_tool_call }`) and the tool reads the
+  state from the graph, so the main agent is back on one task per call
+  (`version: 'v2'` in `src/core/main-agent.ts`) for per-call checkpoints
+  (see "Finished calls keep their result" under durable runs); on a
+  1.2 MB, 183-message thread a three-call turn measured the same retained
+  heap and peak as `v1` within 1.4 MiB.
+- **Traces.** Every traced graph, node and middleware run carried the whole
+  thread, and the LangSmith client serialized each one for upload, in
+  batches of up to 24 MiB from a queue of up to 1 GiB. A trace now keeps the
+  newest `TRACE_STATE_TAIL_MESSAGES` (4) messages of such a run's state and
+  a `messagesOmitted` count; a chat model's run keeps its whole prompt.
+  Upload batches are at most 4 MiB; the queue keeps the library default, so
+  no run is dropped (`src/core/llm.ts`).
+- **Message rows.** Every checkpoint `put` serialized every message of the
+  thread again to prove it unchanged, and kept that JSON for each message
+  (a second copy of the thread). The saver now compares a fingerprint (the
+  identity of each large field and the JSON of the normalized
+  `additional_kwargs`), seeded when a checkpoint's messages are loaded, and
+  re-keys unchanged rows to the new checkpoint in one statement
+  (`src/sqlite/sqlite-saver.ts`).
+
 ### Turns: context budgets
 
 Every context limit of a turn is a fraction of the model's own context
@@ -514,7 +745,7 @@ operator sees:
 - **The window.** On every turn:
 
   ```
-  [context] model=openai/gpt-5.6-luna window=1050000 (catalog) summarizeAt=630000 pruneAt=367500 resultCap=200000c requestCap=989500 reserve=8000 summaryInput=985500
+  [context] model=openai/gpt-5.6-luna window=1050000 (catalog) summarizeAt=200000 pruneAt=100000 staleTurns=2 coldMs=2100000 pluginIdle=3 resultCap=64000c requestCap=989500 reserve=8000 summaryInput=985500
   ```
 
   `origin` (in brackets) is the source that answered, first hit wins:
@@ -548,12 +779,19 @@ operator sees:
   missing. Check `origin` on `/debug/context` afterwards. The live catalog
   still wins over the table, so a window OpenRouter changes is picked up at
   the next refresh (once per isolate-hour) without a release.
-- **Summarization** fires at 60% of the main model's window whatever its
-  size (tokens, chars/4; never above the request cap nor above what the
-  summarizer reads), keeps the last 10
+- **Token estimates** are chars/4 of a message's content everywhere the
+  runtime sizes a request (summarization, pruning, the request cap, the
+  budgeted adapter), except image blocks: each counts a flat
+  `IMAGE_BLOCK_TOKENS` (3,300, the most a 1568 px image costs on any
+  provider) instead of its base64, which made one resized photo look like
+  ~128k tokens (`src/core/context-budget.ts`). Native document blocks still
+  count by size.
+- **Summarization** fires at 60% of the main model's window (tokens,
+  chars/4; at most `CONTEXT_SUMMARIZE_MAX_TOKENS`, 200,000; never above the
+  request cap nor above what the summarizer reads), keeps the last 10
   messages, and no longer counts messages (set `CONTEXT_SUMMARIZE_MESSAGES`
   to add that trigger back). A 1,050,000-token window summarizes at
-  630,000, a 128k one at 76,800. The summary is written by the turn's own
+  200,000, a 128k one at 76,800. The summary is written by the turn's own
   model (the `summarizer` role: the same model id and lane as `main` — the
   platform default, a per-request choice, or the BYO model on the user's
   own key; on OpenRouter at `medium` reasoning effort), so no second, smaller window
@@ -565,9 +803,10 @@ operator sees:
   (the 32k drill pin summarizes at 18,400 instead of 19,200; a low
   `MODEL_CONTEXT_TOKENS` or a window learned small from a provider error
   behaves the same) or with a raised `CONTEXT_SUMMARIZE_FRACTION`; every
-  window in the built-in table (128k and up) gets the plain 60%.
+  window in the built-in table (128k and up) gets the plain 60% under the
+  ceiling.
 - **Spend envelope.** There is no per-turn token limit any more. On a
-  1,050,000-token window a single request can reach about 630,000 input
+  1,050,000-token window a single request can reach about 200,000 input
   tokens before the history is summarized (and up to the request cap,
   989,500, while one turn grows past the trigger). The only per-turn
   bounds left are `TURN_MAX_TOOL_CALLS` (120 tool attempts) and
@@ -588,10 +827,20 @@ full history for the rest of this turn`); it never replaces the
   turn carries the turn's earlier tool calls, so the repetition guard still
   refuses an identical write after it.
 - **Capped tool results.** A result above 12% of the window (×4 chars, at
-  most 200,000 chars — `CONTEXT_RESULT_CAP_MAX_CHARS`) is stored whole and
+  most 64,000 chars — `CONTEXT_RESULT_CAP_MAX_CHARS`) is stored whole and
   the model sees the first 40% and last 60% of the visible budget with a
   footer naming the saved id; `read_result` pages it back by
   byte range. `[result-cap] <tool>: N chars > cap …; saved as … (sqlite|r2)`.
+  The footer says to read a part only when the task needs it, and never to
+  read a result back to check that a call worked; `read_result`'s own
+  description says the same. A turn may make at most six reads
+  (`READ_RESULT_CALLS_PER_TURN`, counted on the model's own calls, so a
+  batch of parallel reads counts each one); a later read is not run and its
+  result says why. A read is at least 2,000 characters
+  (`READ_RESULT_MIN_CHARS`) and by default the largest chunk (at most
+  16,000). Before these limits, a model that distrusted its sub-agents'
+  results paged through an 87,000-character saved result 300 characters at
+  a time: 48 reads and about 2 million tokens in one turn.
   Results under 1 MB live in `tool_results` in the object's SQLite; larger
   ones in the tier bucket as `<object id>/results/<id>`. Rows expire after
   24 h (swept at boot), and identical results share one row.
@@ -607,10 +856,79 @@ full history for the rest of this turn`); it never replaces the
   end on UTF-8 character boundaries; `offset`, `length` and `next` say
   where a page really ended. Optionally add an R2 lifecycle rule on the
   `results/` prefix as a belt on top of the sweep.
-- **Pruning under pressure.** Above 35% of the window, tool results outside
-  the kept tail become one-line placeholders (a capped one keeps its
-  handle) and results identical to a later one become back-references —
-  on the request only, never in the checkpoint or the transcript.
+- **Prompt caching.** OpenAI models cache a repeated prompt prefix on their
+  own; their requests, and those of every other non-Anthropic model, carry
+  no caching field. Anthropic models cache only when asked, so every call
+  to an `anthropic/…` id on OpenRouter (`anthropic/claude-sonnet-5`,
+  `anthropic/claude-opus-4.8`; the deployment default or a per-request
+  choice, on any role) carries one top-level
+  `cache_control: {"type": "ephemeral"}` (`openRouterPromptCacheKwargs`,
+  `src/core/llm.ts`): OpenRouter caches the longest stable prefix (tools,
+  system message, history) and moves the breakpoint forward as the thread
+  grows. Anthropic's cache lives 5 minutes. A cache write costs 1.25 times
+  the input price and a read 0.1 times, so a cold turn with a single model
+  call pays about 25% more for its prompt, and the calls after it within
+  5 minutes about a tenth (Sonnet 5, a 14k-token prefix: $0.028 a call
+  uncached, $0.035 writing, $0.003 reading). OpenRouter reports the tokens
+  as `cached_tokens` and `cache_write_tokens`, both inside `prompt_tokens`.
+  When OpenRouter falls back from an Anthropic `main` model, the fallback
+  gets the same body and accepts the field. A BYO Anthropic key talks to
+  Anthropic's OpenAI-compatible endpoint, which does not support prompt
+  caching, and gets no `cache_control`. `CONTEXT_CACHE_COLD_MS` (35
+  minutes) was measured on OpenAI: an Anthropic thread idle for 5 to 35
+  minutes has lost its cache but still counts as warm.
+- **Provider routing.** Every call to a GPT-6 or GPT-5.6 model on
+  OpenRouter (`openai/gpt-6-luna`, `-sol`, `-astra`,
+  `openai/gpt-5.6-luna`, `-terra`, `-sol`;
+  `OPENROUTER_OPENAI_GPT_PINNED_IDS`), on any role (`main`, and the
+  summarizer, skills and sub-agent roles that run `openai/gpt-6-luna` by
+  default, or any role given one of these ids), carries
+  `provider: {"order": ["openai", "azure"], "allow_fallbacks": true}`
+  (`openRouterProviderRouting`, `src/core/llm.ts`). Any other model's `main`
+  call carries `provider: {"sort": "latency"}`; its calls on the other roles
+  (session titles and the guard on Llama, vision on Gemini, routing on
+  gpt-oss) carry no `provider` field and get OpenRouter's default routing.
+  Attachment extraction's raw request uses the fixed `vision` model and
+  carries none either. Latency sorting sent `gpt-5.6-luna` to Amazon
+  Bedrock, where a repeat of an 8.3k-token prefix seconds later hit the
+  cache on 0 of 5, 2 of 10, 6 of 12 and 5 of 5 calls in four runs, against
+  every call on OpenAI and on Azure (Nov 9 2026); a miss costs about 11
+  times a hit ($0.0021 against $0.00019). GPT-6 Luna has the same
+  providers (OpenAI, Azure, Bedrock, plus Google Vertex) and the same
+  pin. OpenAI
+  adds about 0.1 s to a non-streamed call and 0.4 s to the first streamed
+  token against Bedrock; Azure adds 1.3 s, so it is second. `terra` and
+  `sol` already went to OpenAI under latency sorting. With
+  `allow_fallbacks`, a call goes to the model's other providers (Bedrock,
+  without the cache) when OpenAI and Azure are both down, and then to the
+  `models` fallback list. `order` names no provider of the fallback models,
+  and OpenRouter ignores `sort` when `order` is set, so a fallback model is
+  routed by OpenRouter's default routing (load balancing by price and
+  uptime). The base slugs `openai` and `azure` leave out OpenAI's `flex`
+  and `fast` tier endpoints and the regional Azure endpoints, which cost 10%
+  more. Calls do not set OpenRouter's `provider.require_parameters`: it
+  would refuse every GPT-6 and GPT-5.6 call with a 404, because no
+  endpoint of these models accepts `temperature`.
+- **Stale results.** On a cold turn (one that opens at least
+  `CONTEXT_CACHE_COLD_MS` after the turn before it) tool results older than
+  the last `CONTEXT_STALE_RESULT_TURNS` finished turns become one-line stubs,
+  on the request only: the checkpoint and the transcript keep them whole, and
+  `read_result` reads one back from the thread by its tool call id (a capped
+  result by its saved id). The line stays put until the next cold turn, and
+  it is computed from the messages alone, so every call of a warm stretch and
+  a resumed attempt send the same bytes. A warm thread is never trimmed: on
+  the Bedrock route of `gpt-5.6-luna` rewriting one old message drops the
+  whole cached prefix, on the OpenAI route everything after it, and a miss
+  costs 12.5 times a cached read.
+  `[context] stale results: trimmed N tool result(s), ~A → ~B tokens` once per
+  turn; each counts in `prunes` and `prunedResults`, not in `hardPrunes`.
+- **Pruning under pressure.** Above 35% of the window (at most
+  `CONTEXT_PRUNE_MAX_TOKENS`, 100,000), tool results outside the kept tail
+  become one-line placeholders (a capped one keeps its handle) and results
+  identical to a later one become back-references — on the request only,
+  never in the checkpoint or the transcript. The tail moves with every
+  message, so past this point every call is a cache miss: it is a size
+  guard, not a saving.
   `[context] over the prune threshold: pruned N tool result(s), ~A → ~B tokens`.
 - **Refusal and recovery.** A request still above 95% of the window (minus
   the reply reserve) after a hard prune fails with "The conversation no
@@ -631,14 +949,15 @@ A → B`), prunes hard and retries once.
   to a parent process (only `warn`/`error`/`debug`), so never gate a test on
   a `[context]` or `[summarization]` line.
 - **Catalog fetch.** The `/models` fetch times out after 3 s
-  (`OPENROUTER_FETCH_TIMEOUT_MS`), concurrent callers share one fetch, an
-  expired listing is served while a fresh one loads in the background
-  (kept alive with the request's `waitUntil`, which `GET /models` and turns
-  both hand it), and after a failure the next attempt waits 60 s
-  (`OPENROUTER_FAILURE_TTL_MS`). A shared fetch that has not settled
-  within its timeout plus 1 s (`OPENROUTER_INFLIGHT_MARGIN_MS`) is
-  abandoned and the next caller starts a new one; no caller waits longer
-  than that.
+  (`OPENROUTER_FETCH_TIMEOUT_MS`), an expired listing is served while a
+  fresh one loads in the background (kept alive with the request's
+  `waitUntil`, which `GET /models` and turns both hand it), and after a
+  failure the next attempt waits 60 s (`OPENROUTER_FAILURE_TTL_MS`). A
+  running fetch is never shared between callers (on Workers a request
+  cannot wait on a promise another request started): each caller that
+  needs one runs its own, only the finished listing is shared, and no
+  caller waits longer than the timeout plus 1 s
+  (`OPENROUTER_INFLIGHT_MARGIN_MS`).
 - **Cost.** One `/models` fetch per isolate-hour (shared with prices); a KV
   read per model per boot; one row (or one R2 put plus an index row) per
   capped result, one delete at expiry. Pruning and guarding write nothing.
@@ -650,11 +969,16 @@ object fetches the six context slots (`identity`, `work`, `goals`,
 `interests`, `relationships`, `recent`) from the memory engine with one
 `POST /search-enhanced-batch` and the prompt composer renders them, so the
 agent does not have to call `search_memory_engine` to know who it is talking
-to. Settings and the measured latencies are in
+to. The request carries the user's UCAN invocation, the oracle room
+(`x-room-id`) and the oracle's domain entity (`x-oracle-entity-did:
+<ORACLE_ENTITY_DID>`, also every query's `oracle_dids`), which the engine
+keys the user's space and the shared knowledge by
+([memory engine contract](configuration.md#memory-engine-contract)).
+Settings and the measured latencies are in
 [configuration](configuration.md#first-turn-memory-prefetch).
 
 - **Waiting.** A thread with no checkpointed `userContext` (first contact)
-  waits for the result for at most 3 s (`USER_CONTEXT_PREFETCH_CAP_MS`);
+  waits for the result for at most 4 s (`USER_CONTEXT_PREFETCH_CAP_MS`);
   after that the turn runs without it and the request keeps going in the
   background, so the room's cache has it for the next session. The thread
   that missed it stays on first contact and asks again on its next turn (a
@@ -690,7 +1014,7 @@ memories…`. The client SDK does not render `router.update` frames yet, so
   A first contact that fetches nothing prints it too, with `waited=0ms` and
   the reason: `no-room`, `disabled` (`USER_CONTEXT_PREFETCH=off` or no
   `MEMORY_ENGINE_URL`), `not-booted`, `group-room`, `no-memory-grant`, or the
-  fetcher's `no-signing-key`, `no-invocation`, `recently-failed`; a `failed`
+  fetcher's `no-entity`, `no-signing-key`, `no-invocation`, `recently-failed`; a `failed`
   outcome carries its reason the same way. Task-run and supplied-context
   turns print nothing, and a thread that already holds a context prints
   nothing on its later turns),
@@ -707,7 +1031,11 @@ recent=missing)` (per slot: rendered fact, entity, episode and community
   dropped. It should not happen and is worth a look),
   `failed for room=…: <reason> (not retried for 60s)` and the fetcher's own
   `skipped: …` (no engine URL, no signing key, no invocation, a recent
-  failure). A user with no `ixo:memory` delegation gets
+  failure; a missing or malformed `ORACLE_ENTITY_DID` is warned about once
+  per user object, `skipped: ORACLE_ENTITY_DID is not a domain entity DID …`,
+  and every first contact then reads `reason=no-entity`). The session-history
+  indexer logs the same condition once as `[history-indexer] ORACLE_ENTITY_DID
+  is not a domain entity DID …` and uploads nothing. A user with no `ixo:memory` delegation gets
   `first contact … outcome=skipped reason=no-memory-grant` on every first
   turn and is not slowed. If every one of the six slots fails the batch
   counts as `failed` (`every slot failed`), not as an empty answer.
@@ -746,11 +1074,11 @@ the model natively or through the helper model's extraction:
   the model, never downloaded a second time. Usage of paid extractions is
   counted even when a later file is refused.
 - **Deadlines.** Every download, http(s) or Matrix media, has a 60 s
-  deadline (`DOWNLOAD_TIMEOUT_MS`) from the request to the last byte. The
-  gateway applies it to Matrix media on its side of the RPC (an
-  `AbortSignal` cannot cross a Durable Object RPC); when the turn is
-  aborted, the user object cancels the stream it reads, which stops the
-  gateway's download. A redirect without a `Location` header is reported
+  deadline (`DOWNLOAD_TIMEOUT_MS`) from the request to the last byte, and
+  the turn's abort ends it. Matrix media is read by the user object itself
+  (below), so both apply on its side; the gateway's `eventMediaInfo`
+  carries the deadline across the RPC (an `AbortSignal` cannot cross a
+  Durable Object RPC). A redirect without a `Location` header is reported
   as such.
 - **Type.** The content's magic bytes are checked against the declared
   type. A container format whose bytes are consistent with the claim keeps
@@ -763,6 +1091,93 @@ the model natively or through the helper model's extraction:
   native block, by a turn or by `view_attachment`: the turn hands the bytes
   it already downloaded to the extraction lane, whose content check notes
   the mismatch.
+- **Documents are routed by size, images are downscaled.** The same rule
+  for every source (Portal, Matrix rooms, chat channels;
+  `src/attachments/route.ts`): an image goes to the model natively whenever
+  it reads images, downscaled to at most 1568 px on its long edge when the
+  oracle binds Cloudflare Images (`IMAGES`, `configuration.md`; without the
+  binding the original bytes go as they are); a document goes natively
+  only when the model reads files and its downloaded length is at most
+  `NATIVE_DOCUMENT_MAX_BYTES` (20 KiB, about 7k tokens as a base64 block;
+  providers charge a native PDF per page, so this keeps one to a few
+  pages), a declared size over that skips the download, and a larger
+  document always takes the extraction lane: the helper model's text (cut at 50k characters), a
+  sandbox copy and a 500-character inline excerpt with the sandbox path.
+  Log line: `[attachments] "<name>" (<type>) kind=<kind> size=<bytes>
+model=<model> → <lane>`.
+- **Bytes are never stored.** A file the model reads natively is inline,
+  as base64, only in the turn's in-memory state. The checkpointer writes
+  every human message that carries such blocks (the person's message and
+  the re-attachment message `view_attachment` adds) with the blocks
+  replaced by one placeholder text, `[attachment offloaded] The attachment
+bytes of this message are not stored with the conversation. …`, that
+  lists each attachment with its reference (`src/sqlite/inline-payloads.ts`;
+  message rows, checkpoint blobs and pending writes, `Send` packets
+  included). The `attachment(s)` metadata is kept, so transcripts still
+  show the file chips. Every later turn loads the placeholder, and so does
+  a durable run resumed after a reset in the middle of its turn: from then
+  on the turn's own file comes back like an earlier one (below). Rows
+  stored with their bytes before this rule (the newest 2 user turns of a
+  session kept them, and rows summarised out of the state never get
+  written again) are rewritten once per thread, on the thread's first load
+  (the turn, the transcript): the human rows whose `message_content` holds
+  `"source_type":"base64"` are rewritten in place as their placeholder, 8
+  per transaction, and the thread is recorded in
+  `attachment_payload_sweeps`, so it is never scanned again. Log line:
+  `[sqlite-saver] thread <id>: N of M stored human message(s) with inline
+attachment bytes rewritten as their placeholder` (only when a row
+  matched); a failed sweep is logged as a warning and runs again on the
+  next load. A session that is never opened again keeps its old bytes in
+  the owner copy. **Limit:** only human messages are stripped. A tool or AI
+  message that carries base64 (an MCP tool's screenshot) is stored and
+  replayed as it is, since nothing could fetch its bytes again. Every write
+  whose serialized form still holds an inline payload — such a message, or
+  a human message in a shape the stripping does not reach (a plain
+  `{ role, content }` object, a `Map`, a value nested deeper than 12
+  levels) — logs one warning per write: `[sqlite-saver] a pending write of
+thread <id> (task <id>, channel <names>) still holds inline base64 after
+attachment stripping: …` or `[sqlite-saver] the checkpoint of thread <id>
+still holds inline base64 …`.
+- **Recent images are recalled per model call.** Right before each model
+  call, the images of the newest 2 user turns (a re-attachment message
+  counts with the turn before it) whose message holds the placeholder are
+  downloaded again from their source (Matrix media, the session's channel
+  links, http(s)), refused unless the bytes are an image, downscaled when
+  the oracle binds `IMAGES`, and put back into that request only
+  (`src/core/middlewares/attachment-recall.ts`). Limits: at most 4 per
+  request, newest first, fetched one at a time with a 15 s deadline each
+  (`ATTACHMENT_RECALL_TIMEOUT_MS`); an image whose recorded size is over
+  5 MiB (`ATTACHMENT_RECALL_MAX_IMAGE_BYTES`) is not fetched, one of unknown
+  size is cut off at 5 MiB and skipped; the recalled images of one request
+  hold at most 10 MiB of base64 together
+  (`ATTACHMENT_RECALL_MAX_TOTAL_BYTES`), an image that would pass it is
+  left out. An image the request already carries as bytes (the turn's own
+  message, a re-attachment) is not recalled, nor the same file twice (a
+  channel photo sent again matches by its channel reference). An image the
+  resize step reports `dropped` (malformed, too large, transformation
+  failed; `configuration.md`) is not recalled. The finished images
+  (resized, base64) are kept in a least-recently-used cache of the user
+  object (8 images, 10 MiB of base64), so the next turns neither download
+  nor transform them again; a failure is not cached across turns. When the
+  provider refuses a request carrying recalled images with a 4xx client
+  error that is not a context overflow, a credential, billing, timeout or
+  rate-limit status (401, 402, 403, 408, 429), the call is made once more
+  with the request as it came in, without the recalled images, and those
+  images are not recalled again in that run. Nothing is recalled when the
+  turn's model does not read images. Documents and older images are never
+  recalled: the model calls `view_attachment` with the reference the
+  placeholder lists. Log lines: `[attachments] recall: <ref> re-attached
+(<mimetype>, N base64 chars, N ms)` on each fetch (none on a cache hit);
+  warnings, once per reference per run, with the placeholder left in the
+  request: `[attachments] recall: <ref> failed (<reason>); the placeholder
+stays`, `[attachments] recall: <ref> is not available; the placeholder
+stays`, `[attachments] recall: <ref> is N bytes, over the N-byte recall
+limit; the placeholder stays`; `[attachments] recall: <ref> left out (…)`
+  when the request's total is reached; and `[attachments] recall: the
+provider refused a request with N recalled image(s) (<status>: <message>);
+retrying once without them, not recalled again this run: <refs>`. The
+  recalled images are added inside the context guard, which therefore
+  neither counts them nor sees the refusal that the retry answered.
 - **`view_attachment`** keeps the text it extracted in the user's SQLite
   (`attachment_text_cache`, per session, attachment and extraction model,
   at most 65,536 characters per entry, `VIEW_CACHE_MAX_CHARS`), so a second
@@ -772,6 +1187,75 @@ the model natively or through the helper model's extraction:
   session keeps its newest 50 (`VIEW_CACHE_MAX_PER_SESSION`), and the cache
   goes with its session. An unsupported file type is reported without a
   download.
+- **Channel files in the session thread** (`src/attachments/room-media.ts`,
+  [channels](channels.md#request)). Alongside a channel turn, the user
+  object streams each file once from the gateway's link to the homeserver
+  (encrypted, no name or type on the upload, with the oracle's plugin
+  device) and later posts it as a media event in the session thread, after
+  the person's text, at background priority; the Matrix gateway object only
+  sends the event. The turn never waits for the homeserver or the room: it
+  names the files by their `channel:` reference and takes the plaintext of
+  an image (at most 25 MB) or a small document (at most 20 KiB) the moment
+  its read passes the size and digest check, up to 16 MiB per turn
+  (`CHANNEL_MEDIA_KEEP_TOTAL_BYTES`); every other file is read from the
+  gateway by the extract lane as before. Limits: 3 files read at a time
+  (`CHANNEL_MEDIA_CONCURRENCY`), 60 s per read from opening the link to the
+  check (`DOWNLOAD_TIMEOUT_MS`), 120 s for all of a turn's reads and the
+  setup before them (`CHANNEL_MEDIA_TURN_TIMEOUT_MS`), then 60 s for the
+  homeserver's answer (`CHANNEL_MEDIA_UPLOAD_TIMEOUT_MS`) and 300 s per
+  event in the background (`CHANNEL_MEDIA_SEND_TIMEOUT_MS`); the events wait
+  up to 60 s for the person's text to be queued first
+  (`CHANNEL_MEDIA_TEXT_WAIT_MS`). Only a Megolm-encrypted room gets a file.
+  The lines:
+  - `[attachments] uploaded <n>/<m> channel file(s) of thread <session> in <ms> ms`
+    — one per channel turn whose uploads started (not on a resumed attempt).
+  - `[attachments] channel file channel:<16 hex> (<kind>, <bytes> bytes) not posted to thread <session>: <reason>`
+    — one per file that was not uploaded; the reason never carries the link.
+    `its bytes do not match the digest the channel sent` / `it is larger
+(smaller) than the channel announced`: the gateway served another file
+    (the upload never completed); `the homeserver refused the upload:
+<status> …`: a `413` is the homeserver's upload limit, a `401` makes the
+    user object report the token to the gateway (`botCredentials({ rejected
+})`), which re-validates its plugin device or logs it in again once; a
+    `429` also skips the turn's remaining files (`the homeserver
+rate-limited this turn`); `Reading the channel file timed out after 60 s`
+    / `Reading the turn's channel files timed out after 120 s` /
+    `Uploading the file to the homeserver timed out after 60 s`: a
+    deadline. The turn goes on as before this feature: a file whose copy
+    did not come is read from the gateway.
+  - `[attachments] channel files of <session> not posted to its thread; the turn reads them from the channel gateway: <reason>`
+    — the room's encryption check or the plugin device lookup
+    (`botCredentials`) failed or outlived the turn's deadline;
+    `… not posted to its thread: the room is not end-to-end encrypted`.
+  - `[attachments] the text of <request> was not queued within 60000 ms; its files are queued without it`
+    — the session's text mirrors are backing off; the room may show the
+    files before the text.
+  - `[user-do] Matrix replay (channel file) → <event id> in thread <session>`
+    and `… send failed (attempt n) — retrying …`: the event send, on the
+    same per-session chain as the text mirrors;
+    `[attachments] channel file channel:<16 hex> not posted to thread <session>: <reason>`
+    when it failed or ran out of its 300 s.
+  - `[attachments] could not keep the thread events of <session>'s channel files: …`
+    — the event ids were not stored next to the links; those files are
+    then served by their links alone, and not after the links expire.
+- **One account sends every mirror and file event.** The deployment's
+  oracle account sends the room mirrors of every Portal and channel turn,
+  every channel file event and every reply, through one gateway object.
+  Synapse's stock `rc_message` is 0.2 messages per second with a burst of
+  10 per user; the bot SDK paces the account's sends with its own token
+  bucket, 5/s with a burst of 20 by default (`MATRIX_SEND_RATE_PER_SECOND`,
+  `MATRIX_SEND_BURST`), which assumes the homeserver's limit was raised for
+  the bot and trims itself on `429`; and the gateway holds background sends
+  (mirrors, file events) to two at a time ahead of replies
+  (`BACKGROUND_SEND_CONCURRENCY`). A deployment that expects channel
+  traffic at volume (each file turn is one text event, one event per file
+  and one reply) needs a per-user override for the oracle account on the
+  homeserver (Synapse admin API `POST
+/_synapse/admin/v1/users/<user id>/override_ratelimit` with
+  `messages_per_second` and `burst_count`, or `0` / `0` for none) and a load
+  test at the expected rate before it relies on the room copy: past the
+  limit the homeserver answers `429`, the SDK backs off and the background
+  events fall behind their 300 s bound (logged, not retried).
 
 ### Tasks: the run ledger
 
@@ -887,12 +1371,23 @@ transient error.
 
 The gateway shares its isolate's 128 MB with the crypto WASM and every event
 being encrypted, and a crypto WASM's linear memory only grows inside one
-isolate. Two things keep it healthy: the encryption gate plus
-`MATRIX_TURN_CONCURRENCY` bound concurrent encryption sources, and after
-`MATRIX_RECYCLE_AFTER_SENDS` sends (default 300) the SDK recycles the object —
-only when nothing is in flight and no message arrived for 15 s, so nobody
-notices. The log line `planned recycle: N sends since boot` precedes every
-intentional instance change; an instance change without one is a kill worth
+isolate. The encryption gate plus `MATRIX_TURN_CONCURRENCY` bound concurrent
+encryption sources, and the SDK prunes fake-indexeddb's finished transactions
+(the ~250 KB per encrypted send that once killed the object every 300 sends);
+`cryptoStoreTransactions` in `/matrix/status` is the guard and stays at a
+handful whatever the number of sends.
+
+The planned recycle after `MATRIX_RECYCLE_AFTER_SENDS` sends is **off by
+default** (0). It restarts the bot in the same isolate, so it returns none of
+the crypto WASM's memory, and under steady load (300 sends every few minutes)
+it cancelled sends still waiting in the scheduler and held every gateway call
+until the bot was back, sometimes for minutes. With it off, a local gateway
+carried 2,000 encrypted sends in one instance with `cryptoStoreTransactions`
+at 0 and no growth in the worker's memory. Set a positive count only to bring
+it back on purpose; it then waits until nothing is in flight and no message
+arrived for 15 s, or forces itself at five times the count. The log line
+`planned recycle: N sends since boot` precedes such a restart; any other
+instance change (`/matrix/status` `instanceId`) is a reset or a kill worth
 investigating. Cloudflare's GraphQL analytics
 (`durableObjectsInvocationsAdaptiveGroups`, dimension `status`) show
 `exceededMemory` counts per five minutes and are the acceptance check after
@@ -904,11 +1399,19 @@ catch-up, but it stalls sends for ~30 s.
 - The gateway's own device is logged in with the password and its id is
   pinned in storage; the token is verified with `/account/whoami` on every
   boot and re-minted for the same device id when rejected.
-- Plugins that run their own client (editor, flows) use a second, crypto-less
-  device (`identity:bot-client` in gateway storage, display name "QiForge
-  oracle plugins (…)"), minted on first use. Deleting it turns page edits
-  into `401 Invalid access token` until the gateway re-logs it in; the
-  editor's Matrix client is rebuilt whenever the gateway hands out a
+- Plugins that run their own client (editor, flows) and the user objects'
+  own media transfers (channel file uploads, Matrix media downloads) use a
+  second, crypto-less device (`identity:bot-client` in gateway storage,
+  display name "QiForge oracle plugins (…)"), minted on first use and
+  cached by the gateway after one `/account/whoami`; concurrent first
+  callers share one lookup. The gateway does not notice a deleted device on
+  its own: a caller whose request was answered `401` reports the token
+  (`botCredentials({ rejected })`, which the user objects do for media), the
+  gateway drops its cache when that is still the cached token and
+  re-validates or logs the same device id in again, once for every caller
+  waiting. Plugins that do not report it see `401 Invalid access token`
+  until the gateway object restarts or a media transfer reports the token;
+  the editor's Matrix client is rebuilt whenever the gateway hands out a
   different access token or homeserver, so the next turn uses the new
   token without an isolate restart.
 - **One-time-key conflicts.** If a restored crypto store is behind the
@@ -919,14 +1422,35 @@ catch-up, but it stalls sends for ~30 s.
   `device_id`, the old snapshot discarded, room keys restored from the
   account backup, the old device drained and logged out. Each rotation costs
   a fresh boot with a backup restore. `POST /debug/matrix/rotate-device`
-  does it on demand.
-- **Media never sits in the gateway.** Snapshots (the legacy owner copy)
-  and attachments cross the RPC to the user object as streams, as stored:
-  the object decrypts them (`createAttachmentDecryptor`) and enforces the
-  size caps chunk by chunk. The SDK's whole-buffer download decrypted inside
-  the crypto WASM and grew its heap for good (a buffered 10 MiB round trip
-  took it from 7 to 41 MB); the streamed calls keep the gateway's memory
-  flat whatever the file size.
+  does it on demand. A rotation requested while the bot is still starting
+  waits for that start and then rotates (bot SDK 0.7.2); before, it left
+  the old device on the homeserver with its keys. After a rotation the
+  account's device list should hold one gateway device (plus the plugin
+  device).
+- **Media never sits in the gateway.** Attachment media (Portal and Matrix
+  files, channel files' room copies, image recall) never crosses it: the
+  gateway answers only the media event's small JSON (`eventMediaInfo`: the
+  `mxc://` and the `EncryptedFile` fields, decrypted from the event with
+  the room keys), and the user object downloads the media from the
+  homeserver itself with the plugin device's token
+  (`/_matrix/client/v1/media/download`, `/_matrix/media/v3/download` on a
+  `404`; a `401` makes it report the token and retry once), decrypts it
+  (`createAttachmentDecryptor`) and enforces the size caps chunk by chunk.
+  Snapshots (the legacy owner copy) still cross the RPC as a stream
+  (`downloadUserSnapshotStream`), as stored, and are decrypted the same
+  way. The SDK's whole-buffer download decrypted inside the crypto WASM and
+  grew its heap for good (a buffered 10 MiB round trip took it from 7 to
+  41 MB); reading media in the user object and streaming the snapshot keep
+  the gateway's memory flat whatever the file size. **Two-script
+  deployments:** this changed the RPC between the scripts, so deploy both
+  from the same release back to back, the oracle script first. An older
+  gateway script has no `eventMediaInfo`, so until it is deployed a file
+  referenced by its Matrix event (a Matrix room attachment, a channel
+  file's room copy) cannot be read and is noted for the model, while one
+  referenced by its `mxc://` URI is read directly as before; an older
+  oracle script reads every Matrix file through the download stream RPCs
+  (`downloadEventMediaStream`, `downloadMxcMediaStream`) that the new
+  gateway no longer has.
 - **Shared bot account.** Every extra client logged in as the oracle user is
   a separate device that also answers room messages and that every peer has
   to encrypt to. Keep the device list short: the gateway device (`deviceId`
@@ -1052,10 +1576,19 @@ becomes a turn (`src/matrix/group-chat.ts`):
   the Node runtime builds it. A decoupled
   deployment (users on one homeserver, the bot on another) resolves nothing
   otherwise. Room ids are cached per user for 30 minutes.
-- Room state right after an invite: `getRoomState` answers a 403 (not yet a
-  member) by accepting the pending invite and retrying for up to 5 s, so a
-  membership check that lands before the sync loop has joined a just-created
-  page room does not fail closed.
+- Room state right after an invite: `getRoomState`, `getRoomStateEvent` and
+  `sendStateEvent` answer a 403 (not yet a member) by accepting the pending
+  invite and retrying for up to 5 s, so a membership check, or the
+  delegation a new user's Hub deposit writes (`POST /delegation`), that
+  lands before the sync loop has joined a just-created room does not fail.
+  This happens while the bot restarts: an invite seen in the restart's first
+  sync is tried four times in about 3.5 s before the client is marked
+  running, gives up, and is joined only when the start finishes (the start
+  joins pending invites last), and a start sometimes takes 30 to 250 s after
+  its first sync (mainnet Yo, 14 Nov 2026: 194 starts in 10 h, median 1.3 s,
+  slowest 248 s). A call that still fails logs a warning
+  `[matrix-bot] <call> in <room> failed: <homeserver message>`; a join made
+  this way logs `[matrix-bot] <call>: joined <room> and trying again`.
 - Dedicated task rooms are created by the gateway (`createDedicatedRoom`:
   private, the user invited, a summary posted) for `before-action` tasks,
   on the `auto` heuristic or `dedicatedRoom: 'yes'`; replies there reach the
@@ -1176,8 +1709,23 @@ becomes a turn (`src/matrix/group-chat.ts`):
   fast path trusts, so an attached socket never delays them; a run's
   keep-alive deadline is what boots a reset object to recover its runs. `GET /debug/storage` shows `writeGeneration` /
   `uploadedGeneration`, `dirty`, `nextFlushAt` (the deadline, absent when
-  clean), `lastFlushAt`, `flushFailures`, `lastVacuumAt`, `legacyCleared`,
-  `indexingInFlight`, `flushInFlight` and the alarm.
+  clean), `lastFlushAt`, `flushFailures`, `flushWaitsForDelegation`,
+  `lastVacuumAt`, `legacyCleared`, `indexingInFlight`, `flushInFlight` and
+  the alarm.
+- **A user without a delegation.** The owner copy is written with the user's
+  delegation to the oracle (`ixo:filesystem` on `/.oracles`). When an upload
+  fails because there is none, or it carries no such capability
+  (`VfsNoDelegationError`), the copy is not retried every 10 min: the object
+  logs once (`owner copy for <did> waits for a delegation — working copy
+kept, no retry until one arrives`), drops the flush deadline and records
+  `meta:flushWaitsForDelegation` (`flushWaitsForDelegation` in
+  `/debug/storage`). The working copy stays in Durable Object storage and is
+  never evicted while it waits. The next delegation the object receives —
+  `POST /delegation`, a request's delegation header, or the room-state
+  deposit a header-less turn reads — clears the wait and uploads at once
+  (`has a delegation again — uploading the owner copy that waited for it`).
+  Before this, such users were retried every 10 min indefinitely (thousands
+  of `owner-store flush failed (N in a row)` lines each).
 - **Session titles** are generated in the background (`ctx.waitUntil`),
   bounded by a 15 s timeout and by the turn's abort, so `done` and the
   Matrix reply never wait for them. Restricted task sessions get no title.
@@ -1236,7 +1784,84 @@ copy removed`; `legacyCleared` in `/debug/storage`).
   or failed media download) fails the boot like any owner-copy load, and the
   next request retries; it never starts an empty history. Only a legacy
   copy proven unusable (its whole header arrived and is not SQLite) counts
-  as absent, logged at error as `legacy Matrix copy is unusable`.
+  as absent, logged at error as `legacy Matrix copy is unusable`; and a
+  legacy copy whose room key is provably gone lets the user start empty
+  (next section). A legacy copy is redacted only when a fresh check says it
+  can be decrypted right now: a copy that cannot be read was never imported,
+  so it is kept (`legacy Matrix copy … kept`).
+
+### Old history whose key is missing
+
+A user who comes from the Node runtime has their history in one encrypted
+Matrix media event of their room (`m.ixo.media_state` points at it). If the
+oracle account's key backup no longer holds the room key of that event, no
+retry can ever read it. Such a user is started with an **empty** history
+instead of being refused for good, under one rule and no other:
+
+- **The only trigger** is the gateway answering `key-missing-from-backup`
+  (`MatrixGatewayObject.checkUserSnapshotKey`, on
+  `MatrixBotDO.checkHistoricalKey` of `@ixo/matrix-bot-workers-sdk`). It
+  answers that only when, in one call: the event exists and is megolm; this
+  device cannot decrypt it and the failure is exactly
+  `HISTORICAL_MESSAGE_WORKING_BACKUP`; the server's current backup version
+  is the one the device has active; `GET /room_keys/keys/{room}/{session}`
+  for that version returned 404 `M_NOT_FOUND`; the backup read again
+  afterwards has the same version, etag and key count; the pointer still
+  names the same event; and the event still does not decrypt.
+- **Everything else refuses as before** (503 `OWNER_COPY_UNAVAILABLE`,
+  retryable): a network error, a timeout, a 5xx, a 429, a backup that is not
+  active, is being replaced or changed during the check, a key that IS in
+  the backup, any other decryption failure, an unreachable gateway, a
+  gateway build without the check, and a VFS that could not be read (no
+  delegation). Nothing is concluded from an error message, from a count of
+  attempts or from elapsed time.
+- **Recorded first.** Before the user starts, a record is written to the
+  user object's storage (`meta:legacyKeyMissing`) and read back; if that
+  fails the user is refused (503, "…the record that keeps it recoverable
+  could not be saved…"). The record holds the room, the event id, the
+  pointer content as found, the megolm session id, the sending user and
+  device, the backup version, etag and key count that were checked, the
+  times and the runtime version. No key material and no message content.
+  It is copied into the user's database (`user_kv`, namespace
+  `runtime.legacy-history`, key `key-missing`), which goes to their VFS with
+  the next save.
+- **Nothing is deleted.** The event, its media and the pointer stay in the
+  room. The runtime writes nothing to Matrix on this path, and the cleanup
+  that redacts a migrated copy skips a copy it cannot decrypt.
+- **Slack.** One alert per user and checkpoint (`SLACK_ALERT_WEBHOOK_URL`),
+  sent after the boot and starting with the network, like every runtime
+  alert (`[testnet] …`). A failed or unconfigured send is logged at error and
+  tried again on every boot until Slack has accepted it once. Workers Logs
+  carry one line: `[legacy-key] {"event":"legacy_history_key_missing",…}`.
+
+**What happens later.**
+
+- _The user has not chatted since._ Every boot asks the key check again
+  (a few requests). The day it stops confirming the key missing, the legacy
+  copy is read as for anybody else, imported, saved to the VFS and then
+  redacted as an ordinary migrated copy. A second alert says so
+  (`Old chat history recovered and imported`).
+- _The user has chatted since._ Nothing is probed and nothing is imported:
+  two histories cannot be merged, and the new one is the user's. The old
+  copy stays in the room.
+
+**Restoring an old history by hand** (the user has chatted since and wants
+the old history instead of the new one):
+
+1. Put the room key back into the oracle account's backup. The alert names
+   the megolm session; the room bot's backup, or the user's own, may still
+   hold it. The gateway fetches a key from the backup the first time it
+   needs it; nothing has to be restarted.
+2. Keep the new history: download the user's
+   `/.oracles/<oracleDid>/state.db.gz` from their VFS and store it aside.
+3. Remove that file from the VFS, then `POST /debug/storage/reset` for the
+   user. The object boots cold, finds no VFS file, reads the legacy copy and
+   imports it.
+4. Confirm with `GET /debug/storage` (turns present) and the boot log
+   (`imported N bytes from legacy Matrix media`).
+
+There is no step that merges the two. Until step 3 nothing is lost: both
+copies exist.
 
 ## Realtime channel
 
@@ -1315,10 +1940,105 @@ chunks stay SSE-only.
 
 Background work is bounded: the session-history indexer runs under
 `ctx.waitUntil` with at most two attempts, 3 s apart, each with a 20 s
-timeout on the memory-engine request; a failed session is retried on the
-next session create because its watermark did not move. Task-run sessions
+timeout on the memory-engine request; see
+[Session history uploads](#session-history-uploads-to-the-memory-engine)
+for the request rules, refusals and the catch-up. Task-run sessions
 (`task:<id>`) are never indexed: a session create indexes the user's most
 recent conversation, skipping task runs.
+
+### Session history uploads to the memory engine
+
+`src/memory/session-history-indexer.ts` sends a session's messages after its
+`last_processed_count` to `POST <MEMORY_ENGINE_URL>/messages` (triggers: a
+session create indexes the previous session, a delete, the last realtime
+disconnect, a channel session quiet for `CHANNEL_HISTORY_INDEX_DEBOUNCE_MS`,
+and the housekeeping catch-up below).
+
+Request rules (the engine's, `memory-engine-workers` docs/API.md): at most
+**50 messages per request, counted after the conversation filter**
+(`MEMORY_UPLOAD_MAX_MESSAGES`; tool results and flagged replies are not
+sent), at most 16 KiB of content per message
+(`MEMORY_UPLOAD_MAX_MESSAGE_BYTES`) and a body of at most 512 KiB (half the
+engine's 1 MiB cap). A longer backlog goes up as consecutive requests
+("parts"), oldest first; a part always holds whole transcript messages and
+the count advances after each accepted part, so a failure in part N keeps
+parts 1..N-1 and the next pass resumes at N. A message over 16 KiB is split
+into pieces marked `[part i/n] `; past 8 pieces (about 128 KiB) the rest is
+cut and the last piece ends `[message cut here: N more bytes not stored]`.
+Labels are cut to the engine's 500 characters. Every message carries a
+`uuid` (UUIDv8 over the session, the message's position and its text): a
+part sent again after a lost answer is stored once by the Workers engine,
+which deduplicates on it (the old engine ignores it).
+
+Before this fix a part was 200 transcript messages counted before the filter:
+any chat that passed about 50 messages without a quiet period was refused
+whole (`422 MESSAGES_INVALID` "Array must contain at most 50 element(s)"),
+retried, never advanced, and every later message of that session stayed out
+of memory (mainnet Yo, Nov 13–15 2026: 555 refusals, 222 sessions).
+
+Refusals follow the engine's error contract (`retryable`, `retry_after_ms`,
+and `reason` / `index` / `limit` when the engine sends them):
+
+| Refusal                                                                                            | What the indexer does                                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| count rule (`reason` `too_many:messages`, or "at most N element(s)/items")                         | sends at most N (else half) per request from then on (for the object's life) and goes on                                                                                                                                                                                                                                                                                                                         |
+| 413 `BODY_TOO_LARGE` / `body_too_large`                                                            | lowers the body size (strictly, by a tenth at least) and goes on                                                                                                                                                                                                                                                                                                                                                 |
+| 413 `EPISODE_TOO_LARGE` / `too_large:messages[].content`                                           | splits messages at the engine's limit (strictly smaller, by a tenth at least) and goes on                                                                                                                                                                                                                                                                                                                        |
+| other content refusal (422 `MESSAGES_INVALID` / `BODY_INVALID`, 400 `BAD_JSON`, code-less 422/413) | narrows down to the message (the one `index` names, else by halving) and **skips it with a warning** and advances, so it cannot block the session — but only with evidence that the refusal is about that message: a request accepted since the last skip, else the messages after it accepted in one request. Otherwise (an engine refusing every request for a shared reason) the pass stops and skips nothing |
+| `retryable: true`, a 429 (`QUEUE_FULL`, `USER_RATE_LIMITED`, `BUDGET_EXCEEDED`, …)                 | waits `retry_after_ms` / `Retry-After` (else 1 s, 2 s) and resends the same part: ≤ 3 tries, ≤ 10 s a wait, ≤ 30 s a pass; a longer wait ends the pass with that wait as the backoff floor                                                                                                                                                                                                                       |
+| plain 5xx, network error, timeout                                                                  | the pass's two attempts (3 s apart), resending the same part                                                                                                                                                                                                                                                                                                                                                     |
+| anything else non-retryable (401/403 auth, 400 entity headers, 404, 507, 508 `CALLER_DEPTH`, …)    | stops the pass at once: the same request is not retried, nothing is skipped, the count stays                                                                                                                                                                                                                                                                                                                     |
+| the engine's DID document cannot be read (engine down)                                             | a failed pass (backoff, backlog kept), not a skip; only a missing delegation (the mint fails) is a skip                                                                                                                                                                                                                                                                                                          |
+
+A pass also stops starting requests after 100 requests or 60 s; the rest
+follows on the next pass. After a failed pass the session backs off (1 min
+doubling to 1 h; a pass that moved the count starts again at 1 min).
+
+**Catch-up.** Every trigger writes `history:backlog:<sessionId>` to the
+object's storage before its pass; a pass that leaves a backlog (failed,
+deferred, out of budget) keeps it with a next time (5 min after progress,
+else doubling from 10 min to 6 h, never sooner than the engine's
+`retry_after_ms`) and arms the housekeeping alarm for it; a pass that
+reaches the end removes it. Each full housekeeping tick starts one
+background run (never two at once) over up to 3 due sessions (a session
+with a run in progress waits) and keeps the recorded deadline, at least a
+minute out, so an idle copy is not evicted before its history is uploaded.
+Taking a session counts as an attempt, so a pass that never reports (the
+isolate died, a call hung) counts too; after 8 attempts in a row without
+progress the session is dropped from the record (`… dropping it from the
+catch-up`): about a day at most. Its count stays, and its next trigger
+uploads from there. The first full tick after the upgrade records the 5
+most recent conversations updated in the last 14 days once
+(`meta:historyBacklogSeeded`), so sessions stuck before the fix are uploaded
+even if the person never writes again. A session with nothing new sends
+nothing, but on a fresh instance its pass reads the transcript from the
+start (the resume cursor lives in memory only). An evicted object is never
+woken for it: the catch-up runs on ticks the object has anyway or that a
+pass armed.
+
+Recovery of a stuck session: its count is where the refusals left it, so the
+next pass — the person's next message (after the quiet period), a session
+create or end, or the catch-up (the first full tick after the upgrade: a
+recently active user's daily flush, at the latest the idle-eviction tick
+5 days after their last message) — uploads the whole backlog in parts of 50.
+
+Log lines (counts and sizes only, never content; the engine's `detail` only
+from a body with a `code`):
+
+- `[history-indexer] session <id>: part <k> accepted (<n> messages from <m> transcript messages, <bytes> bytes; lastProcessedCount → <count>)`
+- `[history-indexer] session <id>: backlog done, <n> messages in <k> parts[, <s> transcript messages skipped] (lastProcessedCount <from> → <to>)` — info, when a pass that needed more than one part reaches the end; a one-part pass logs `indexed session <id> into the memory engine (lastProcessedCount <from> → <to>)`.
+- `[history-indexer] memory engine refused an upload for session <id> (<status> <code> reason=… retryable=… retry_after_ms=… detail="…"; rule=<count|body|message|invalid|retry|stop>): <n> messages from <m> transcript messages, <bytes> bytes, largest message <b> bytes; <what happens next>` — warn.
+- `[history-indexer] stopping the pass for session <id>: …` and `giving up on session <id> … (lastProcessedCount <from> → <to>, <k> parts accepted this pass); next try in <s>s at the earliest` — the pass ended with a backlog.
+- `[history-indexer] session <id>: pass budget spent (…); the rest follows on the next pass`.
+- `[history-indexer] <userDid>: looking at the <n> most recent conversations once …` — the one-time seed.
+
+Known limits: a message split into pieces gets piece ids that depend on the
+limits in force, so if the engine's answer to such a part is lost and the
+part is sent again after the indexer learned a lower limit (or on a fresh
+instance), its pieces can be stored twice. The memory-echo filter
+(`conversationReader`) starts afresh on each page the live path reads, so a
+reply that repeats a memory search can still be sent when a page boundary
+falls inside its turn.
 
 ## Anonymous response feedback
 
@@ -1413,6 +2133,24 @@ ids, outside the runtime's control).
 The constants named here are listed in
 [configuration](configuration.md#built-in-limits).
 
+- **External MCP skills** (the opt-in `ExternalSkillsPlugin`): a supplier
+  that cannot be reached leaves every approval as it was (the tool says so,
+  the owner routes answer `503`); only a definite refusal, a changed manifest
+  or a failed verification ends one. A run stops at its first limit and
+  names it. Each refusal is logged under `[external-skills]` as `transient`
+  or `refused`, without the owner's DID, the task or the answer. Details and
+  values in [external MCP skills](external-mcp-skills.md).
+
+- **Asks skills**: the model reads only the bundled release; the hosted
+  connector is compared in the background, once per isolate and network
+  folder, and a failed check is retried after `SKILLS_DRIFT_RETRY_MS`. A
+  difference is one `[asks] skills drift: …` warning naming the folder and
+  each path as `missing`, `extra` or `different`. A check that could not be
+  completed is one `[asks] skills drift check for <folder> could not be
+completed …` warning with the error's class, code and first line. A match
+  logs nothing. Details and how to promote a release:
+  [external MCP skills](external-mcp-skills.md#asks-and-ixo-capsules).
+
 - **VFS file tools** act only on the file whose path equals the one given:
   `*` and `?` are not wildcards there (a real file whose name contains them
   still resolves), and a path that matches two files is refused.
@@ -1435,22 +2173,105 @@ The constants named here are listed in
   `sandbox_write_blob` reports `success: false` for a failed write. A
   sandbox connect reads the user's secrets with one room-state read
   (`ctx.secrets.getAll()`).
-- **Memory.** `memory-engine__add_oracle_knowledge` is in the default tool
-  surface, so every user's agent lists it, and the Memory Engine decides who
-  may use it: the call is refused (`Forbidden: …`) unless the calling user is
-  a domain member of an entity whose linked entities include the oracle DID.
-  From memory engine 1.5.0 a domain member is a `controller` or the `owner`
-  of that entity, the `id` of a `linkedEntity` with `service: matrix` and
-  `relationship: admin` (not `support`), or a member with positive voting
-  power of a DAO group (`did:ixo:wasm:…`) among those; legacy `did:x:zQ3…`
-  keys count as their `did:ixo:<address>` account. Engine 1.4.x admitted
-  controllers and the owner only. The engine caches the member set for
+- **Memory.** The Memory Engine keys everything by the oracle's domain
+  entity: every request names it in `x-oracle-entity-did`
+  (`ORACLE_ENTITY_DID`), the user's personal space is per (user, entity)
+  and the shared knowledge is the entity's. The engine refuses a request
+  without the header (`400 ENTITY_HEADER_MISSING` / `ENTITY_HEADER_INVALID`),
+  an entity whose on-chain document does not list the oracle's agent
+  account (`ORACLE_DID`) as a `linkedEntity` with `service: matrix` and
+  `relationship: admin` (`403 ENTITY_NOT_VOUCHED`), and, fail closed, an
+  entity it could not read from Blocksync with nothing usable cached
+  (`403 ENTITY_UNVERIFIED`); there is no fallback to the agent DID. The
+  runtime refuses to boot the memory plugin without a well-formed
+  `ORACLE_ENTITY_DID` (`did:ixo:entity:` followed by 32 lower-case hex
+  characters), and the prefetch and the
+  history upload send nothing without one
+  ([memory engine contract](configuration.md#memory-engine-contract)).
+  `memory-engine__add_oracle_knowledge` is in the default tool surface, so
+  every user's agent lists it, and the Memory Engine decides who may use
+  it: the call is refused (`Forbidden: …`) unless the calling user is a
+  domain member of the oracle's entity itself: a `controller` or the
+  `owner` of that entity, the `id` of one of its `linkedEntity` items with
+  `service: matrix` and `relationship: admin` (not `support`), or a member
+  with positive voting power of a DAO group (`did:ixo:wasm:…`) among those;
+  legacy `did:x:zQ3…` keys count as their `did:ixo:<address>` account. The
+  engine caches the entity's document (members and vouched agents) for
   5 min and refuses while Blocksync is unreachable and nothing cached is
-  usable. The call is also refused without
+  usable. Because of that cache, an agent removed from the entity's
+  `matrix` / `admin` links keeps access for up to 5 minutes, and for up to
+  15 minutes during a Blocksync outage (the stale entry is served while
+  Blocksync cannot be read). The call is also refused without
   `confirmed_insertion_from_user: true`. The agent has to confirm the scope
   with the user first: `public` knowledge is read by every user of the
   oracle, `private` by its domain members only. A fork that does not want
   the tool passes `selectedTools` without it.
+- **Oracle documents.** `add_oracle_document`, `list_oracle_documents`
+  and `delete_oracle_document` are native tools of the memory plugin (on
+  unless `new MemoryPlugin({ documentTools: false })`), listed only next to
+  the upstream memory tools, so a user without an `ixo:memory` delegation
+  sees none of them. They call the engine's `/knowledge/documents` routes
+  with the same UCAN invocation as the prefetch plus
+  `x-oracle-entity-did` (`ORACLE_ENTITY_DID`, as on every engine path; never the `ORACLE_DID` fallback); the engine
+  decides who may write (the same domain-member rule as
+  `add_oracle_knowledge`) and the tool turns its refusals into plain
+  sentences (`DOMAIN_ACCESS_DENIED`, `DOCUMENT_EXISTS`,
+  `EPISODE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_LIMIT`, 429
+  queue/backlog/budget/rate with the retry hint). The source is a chat attachment (`source.kind` `attachment`, whose
+  `ref` is the `[source: …]` value of the attached file) or a Library file (kind `vfs`, `ref` the path); one field pair, because a
+  model asked to fill two optional source fields fills both. `group_as_document` is required with no default: `true` keeps the
+  file as one document under a document id (listable, replaced by adding the
+  same `document_id` again, removed whole; a replace or delete is accepted while the old text is still ingesting and finishes in the background), `false` stores each part as an
+  ordinary knowledge episode with no document (found by search, removed
+  one by one with `delete_episode`). The tool description tells the model to
+  group a coherent record (a board resolution, a contract, a report), to store a file of unrelated facts as loose facts, and to ask
+  the person when it cannot tell. It also refuses to write until
+  `confirmed_insertion_from_user` is `true`, and `delete_oracle_document`
+  until `confirmed_deletion_from_user` is. The text is read at most
+  `MEMORY_DOCUMENT_MAX_CHARS` (default parts × part size, 768,000
+  characters) and cut into parts of at
+  most `MEMORY_DOCUMENT_CHUNK_BYTES` (12,000 bytes) on paragraph, line, then
+  sentence boundaries, at most `MEMORY_DOCUMENT_MAX_CHUNKS` (64) parts; the
+  product never exceeds the engine's 900,000-byte document cap. A part that
+  would only name a page (`--- page 4 ---`) or hold only whitespace is
+  never sent. A
+  file needing more, or cut by the character cap, is refused with its size
+  and nothing is written, unless the call passes `allow_truncation: true`
+  (only the first parts are kept). A file without text is refused. A text-layer PDF or a text file may be up to 25 MB; a scanned PDF, an image or an Office file goes to the helper model only up to 10 MB, and a helper transcription the model cut off (`finish_reason: length`) counts as truncated. A PDF is read page by page and stops at the character cap. The extracted text is kept in memory for 10 minutes (4 files per user object), so the confirm-then-call round trip and a retry with `allow_truncation` do not download or parse the file again. A Library file needs the Files plugin on this oracle. After a
+  successful add or delete the room's prefetch cache is dropped, like any
+  memory write. The result string of a refused write is not an error
+  result, so a refused call also drops the cache; that only costs one
+  extra gather.
+  - **Tool choice.** The memory manifest says the oracle-knowledge line is
+    for knowledge typed in the chat, and that a file the person attached or
+    a Library file always goes to `add_oracle_document`, never to
+    `add_oracle_knowledge`, even when its text is visible in the
+    conversation; the tool description opens with the same rule and the
+    document tools are listed before the upstream ones.
+  - **Ids and retries.** A grouped write without `document_id` gets one
+    derived from the title (lowercase `[a-z0-9.-]`, at most 80 characters)
+    plus the first 8 hex digits of the SHA-256 of the part contents, and the
+    result reports it, so repeating the call after a timeout replaces
+    instead of duplicating. After a timeout a grouped write is told to call
+    again with the same id; a loose write is told not to retry and to search
+    for what landed. `PARTIAL_QUEUE` reports how many parts were stored
+    (grouped: call again with the same id; loose: do not retry). A 429
+    carries the engine's `Retry-After`. In loose mode `document_id`,
+    `if_exists` and `source_description` are ignored and the result lists
+    them under `ignored_in_loose_mode`. A `delete_failed` document shows the
+    engine's `delete_error` in `list_oracle_documents`, which also takes a
+    `status` filter and a `limit` (default 100, at most 500); calling
+    `delete_oracle_document` again retries it.
+  - **Trade-offs.** There is no two-turn confirmation gate: like `clear`
+    and `delete_episode`, a write or delete proceeds when the model passes
+    `confirmed_insertion_from_user` / `confirmed_deletion_from_user` true,
+    and the description tells it to ask the person first; a model that sets
+    the flag unasked defeats it, and the engine's domain-member check is the
+    real gate. A write holds the turn's write slot until the engine has
+    queued every part (up to the 30 s client timeout, longer when a large
+    file is read first), so another write tool of the same turn waits for
+    it. A refused call (the string is not an error result) still drops the
+    room's prefetch cache; that costs one extra gather.
 - **MCP call timeouts.** Sandbox, memory-engine and Firecrawl tools are
   MCP tools; each call carries its timeout as the MCP request's own
   (`metadata.timeoutMs`, which the MCP SDK clears when the response
@@ -1494,6 +2315,11 @@ The constants named here are listed in
   refused with 403 after a skipped join joins and retries once.
 - **Flows.** Flow writes go through the same guard and report the same
   three codes (`needs_access`, `error`, `write_not_saved`).
+  The tools bind their schemas without limits and patterns, and only
+  `create_template` carries a step's field descriptions (all 27 are bound
+  together); each handler parses the strict schema first, so a size limit, a
+  step id with a space or a secret literal comes back as `validation_failed`
+  with the schema's message.
   `create_template` refuses a room that already holds a flow
   (`validation_failed`) and points at the edit tools. `add_step` keeps the
   flow's title, owner and step order and refuses a step id that already
@@ -1597,27 +2423,56 @@ Responses-API id, a streaming turn delivering chunks as they are produced.
 ## BYO model the provider refuses
 
 The pre-turn checks (credential present, token fresh, backend reachable)
-cannot tell whether the user's provider serves the selected model. The
-ChatGPT backend answers a model id the subscription does not offer with an
-immediate `400` and an empty body (logged as
-`[byo-chatgpt] backend 400 Bad Request: <empty body>`); an API-key provider
-answers `404 model_not_found` or a "does not exist" text. Every BYO model the
-adapter hands out (`createByoLlmAdapter`) is wrapped in
-`ByoModelFallbackChatModel` (`src/llm/byo-model-fallback.ts`), which turns
-that into a fallback instead of a failed turn:
+cannot tell whether the user's provider serves the selected model, and the
+account's model listing (below) is advisory: it can lag the provider. Every
+BYO model the adapter hands out (`createByoLlmAdapter`) is wrapped in
+`ByoModelFallbackChatModel` (`src/llm/byo-model-fallback.ts`), which turns a
+refusal that names the model into a fallback instead of a failed turn.
 
+**Which models the picker offers.** `GET /byo-llm/status` lists, per connected
+provider, the curated models (`BYO_PROVIDER_MODELS`) narrowed to the ones the
+account's own listing contains: `GET https://api.openai.com/v1/models` for an
+OpenAI key, `GET <backend>/models?client_version=0.167.0` for a ChatGPT
+subscription (the Codex client's catalog call, through the same proxy as the
+model calls; the backend filters by plan and by `minimal_client_version`).
+The listing is read when the credential is connected, and again by `status`
+when none is kept (24 h) or with `?refresh=true`; it is kept per user and
+provider in the object's storage (`models:<provider>:<did>`), not inside the
+credential secret, whose shape is shared with the Portal. When it cannot be
+read (provider unreachable, HTTP error, unexpected shape, expired
+subscription) or the provider has none (Anthropic, Gemini, DeepSeek), the
+curated list is shown unchecked: `modelSource: 'catalog'` and a
+`modelSourceNote` say why, and a failure is retried after 5 minutes. With a
+listing, `modelSource: 'account'`; a provider whose list holds none of the
+curated models shows none. The ChatGPT endpoint was read from the Codex source,
+not yet exercised against a live subscription from this runtime.
+
+- **Long tool call ids.** The Responses API rejects a `call_id` over 64
+  characters, and stored history can hold longer ones: another provider's
+  id, or a sub-agent's forwarded call, which the runtime renames
+  `<parent call id>_<call id>` (`filterForwardedMessages`). The ChatGPT
+  lane's fetch (`byo-call-ids.ts`) replaces each over-long `input[].call_id`
+  in the outgoing body with `call_` + the base64url SHA-256 of the id
+  (48 characters, identical on every send, one per distinct id so a call and
+  its output still match). The stored messages, tool marks and transcript
+  keep the original id; a request where the replacement would equal another
+  call id is refused. Before this, such a 400 was shown as "doesn't offer
+  this model".
 - **When it fires.** A BYO model call fails before the provider produced any
   output (text, reasoning or a tool call) with an error
   `isModelUnavailableError` (`src/llm/provider-error.ts`) accepts: an explicit
   `model_not_found` / `unsupported_model` code or a "does not exist", "is not
-  supported", "unsupported model" text on a 400/403/404 or status-less error,
-  or a bare HTTP 400/404 that is nothing else known (not a context overflow,
-  not LangChain's `INVALID_TOOL_RESULTS`, not a billing / auth / rate-limit /
-  timeout / network / server text). A failure after output keeps the old
-  behaviour (`error` frame, `done { failed: true }`).
+  supported", "unsupported model", "not available" text naming the model, on a
+  400/403/404 or status-less error. A bare HTTP 400/404, an empty body, or a
+  body about something else (a field too long, a context overflow, a
+  tool-result history, billing, auth, rate limit) is not a refusal: the turn
+  fails as before. `@langchain/openai` appends "Troubleshooting URL: …/
+  MODEL_NOT_FOUND/" to every 404; it is cut off before matching. A failure
+  after output keeps the old behaviour (`error` frame, `done { failed: true }`).
 - **What the client sees.** The same `error`-channel notice the pre-turn
   fallbacks send — `kind: 'byo_fallback'`, `reason: 'model_unavailable'`,
-  `source: 'byo'`, `retryable: false`, plus `model` (the refused id) — e.g.
+  `source: 'byo'`, `retryable: false`, plus `model` (the refused id) and the
+  provider's `status` and `code` — e.g.
   "Your ChatGPT subscription doesn't offer GPT-5.6 Terra, so this reply used
   the platform model instead. Pick another model in your Personal Agent
   settings." (API-key providers: "Your OpenAI API account doesn't offer …";
@@ -1645,6 +2500,62 @@ that into a fallback instead of a failed turn:
   extraction while the turn is prepared) still falls back, but the notice has
   no stream to ride and is dropped.
 
+## Action cards
+
+What an operator sees of [action proposals](action-proposals.md) once
+`ACTION_PROPOSALS_ENABLED` is on:
+
+- **Boot** refuses the Worker when the feature is on without
+  `ACTION_PROPOSALS_PORTAL_ORIGIN` and a devnet or testnet RPC, or with an
+  `http`, credentialed or query-bearing URL (`validateEnv`, attributed to
+  `core`).
+- **Refusals** are one warn line each, `[action-proposals] preparation
+refused: <ErrorName>: <reason>`; the user gets a clarification. Policy
+  refusals (`Mainnet action proposals are disabled`, `Action cards are
+prepared in direct chats only`, chain id or signer mismatch) show the
+  reason to the user as well.
+- **Verification** of a signed card runs in the owner object's alarm with a
+  doubling cooldown (30 s → 10 min, ten attempts); each miss logs
+  `[action-proposals] verification of <id> pending: <reason>` (indexing lag,
+  `Chain verification unavailable`, `Transaction memo mismatch`, …). After
+  the tenth attempt the alarm stops; a Portal reconcile still verifies.
+  `[action-proposals] <id> execution blocked: Transaction subject mismatch`
+  means the recorded transaction carries the card's memo with other
+  messages: the card stays `unknown` with the hash listed and takes only a
+  revoke; the owner prepares another card.
+- **Receipts** into the originating Matrix thread or channel retry with the
+  same cooldown up to an hour apart and are `abandoned` after twelve
+  attempts; a row this build cannot read is `quarantined` with an error
+  line. Both states are visible in the owner copy's
+  `action_proposal_receipts` table and never wake the object again.
+- **Retention**: finished cards older than 90 days are deleted at the next
+  tick; a `/a/<id>` link then answers 404.
+- The alarm tick is guarded: an action-card failure logs
+  `[user-do] action proposal tick failed …` and re-arms in a minute; runs,
+  flush and tasks still run in the same tick. A row the build cannot read is
+  quarantined the first time it is met, so one bad row does not repeat the
+  failure every minute.
+- **Topic cards** (`ACTION_TOPIC_PROPOSALS_ENABLED`): a claim or step
+  request answers `409` when the card or the authority it was sealed on
+  changed, and `503 Topic authority is unavailable` when a room, DID or
+  chain read failed (reason in `[topic-actions] <id> authority
+unavailable: …`). Steps may start until an hour after the claim; a
+  started step with no reference is re-permitted to the same executor.
+  Other lines to know: `[topic-actions] authority content rejected …`
+  (room or chain content the contract refused, answered 409),
+  `[topic-actions] <id> <step> reference set aside …` (a hash proved to
+  be another card's transaction; the owner may record the right one),
+  `[topic-actions] <id> execution blocked: …` (a transaction with the
+  card's memo and other messages; the card stays `unknown` with the hash
+  listed and the owner should revoke it), `[topic-actions] verification of
+<id> quarantined: …` (a row this build cannot read; it leaves the
+  schedule), `[topic-actions] rebuilding pre-release … tables` (a
+  pre-release shape found at boot). A store that fails to open is logged
+  at boot and its routes answer `503` (`Action cards are unavailable` for
+  transfers, one `[action-proposals] <id> refused: card store unavailable`
+  line per request) while the other store keeps working.
+  See [topic-action-proposals](topic-action-proposals.md).
+
 ## Known limits
 
 - The per-DID rate limit (100 requests / 60 s in the example config) is the
@@ -1670,9 +2581,16 @@ that can handle the requested parameters` is the memory engine's own
   its pre-loaded context; the object's own cache (5 min by default) has the
   same effect for later sessions, and `search_memory_engine` always asks the
   engine.
-- Optional MCP tool parameters lose their enums before the model sees them
-  (`@langchain/mcp-adapters` simplifies `anyOf: [<real>, null]`);
-  `GET /debug/memory-schema` shows the schema as delivered.
+- MCP tool input schemas reach the model as the server declares them
+  (`@langchain/mcp-adapters` 2 no longer simplifies them), so optional
+  parameters keep their enums. Zod cannot express `not`, `if`/`then`/`else`
+  or `unevaluatedProperties`, so `mcpToolZodSchema` drops them (the
+  properties a `then` or `else` declares join the schema as optional ones)
+  and the model sees every property; the adapter still validates the
+  arguments against the full schema. A schema that still cannot be
+  converted falls back to a permissive one and logs a
+  `schema not convertible to Zod` warning. `GET /debug/memory-schema` shows
+  the memory schema as delivered.
 - Firecrawl: the IXO-hosted server serves Streamable HTTP at `/v2/mcp`;
   `/mcp` is a plain 404 from the ingress.
 - Crypto snapshots are not transactional with Olm ratchet advances (a hard
@@ -1697,6 +2615,7 @@ that can handle the requested parameters` is the memory engine's own
 | A plugin with `requires` is refused although the user authorized it; `[UCAN] the delegation expired at …` | `GET /debug/delegation` (the stored delegation's expiry)                                                                              | Validity is checked at use: an expired stored delegation grants nothing even while the object stays warm. The user re-authorizes (a new delegation).                                                         |
 | An admin tool (or its whole plugin) is missing for a user; `[main-agent] admin tools withheld from <did>` | `GET /debug/delegation`; the grants the user issued                                                                                   | Expected without the grant: the user delegates `admin-tool/invoke` on `ixo:qiforge:admin-tool/<plugin>[/<tool>]` (architecture → Admin-plane tools).                                                         |
 | `Network connection lost` on a gateway RPC                                                                | Gateway just restarted                                                                                                                | Expected once per restart; waited sends retry by themselves.                                                                                                                                                 |
+| `Subrequest depth limit exceeded` or `error code: 1019` in a turn                                         | `[loop-limit]` lines; which request the failing call was charged to                                                                   | Cloudflare's loop limit; see [the loop limit](#turns-the-loop-limit). Route the new call path through the fresh-invocation gate.                                                                             |
 
 ## Model calls: liveness and the call trace
 
@@ -1705,16 +2624,34 @@ stream liveness guard ([configuration](configuration.md#model-call-liveness)).
 The trace never carries message content, tokens or credentials — only the
 role, the model id, the tags and timings.
 
-| Line                                                                                          | Level | Meaning                                                                                                               |
-| --------------------------------------------------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------------------------------- |
-| `[llm] start role=<role> model=<id> tags=<tags>`                                              | debug | A call admitted by the turn budget.                                                                                   |
-| `[llm] end role=… model=… in N ms` / `[llm] error role=… model=… in N ms`                     | debug | The call returned or failed.                                                                                          |
-| `[llm] role=… model=… still running after N s`                                                | info  | Every 60 s while a call is open. A working long call shows it too: pair it with the absence of a stall line below.    |
-| `[llm] <label>: first byte after N ms`                                                        | debug | Time to the first body byte (`<label>` is `<lane> <role> <model>`, e.g. `openrouter subagent openai/gpt-5.6-luna`).   |
-| `[llm] <label>: no response for N s, retrying (attempt k)` / `no bytes for N s, retrying (…)` | warn  | A stall before anything reached the caller; the identical request is re-sent.                                         |
-| `[llm] <label>: no response/no bytes for N s; giving up after k attempts`                     | warn  | The retries are spent; the call fails (`kind: timeout`, "The model did not start responding").                        |
-| `[llm] <label>: no bytes for N s after B bytes (… s into the call); failing it — …`           | warn  | A stall mid-reply. Never retried: the call fails at once (`kind: timeout`, "The model stopped responding mid-reply"). |
-| `[tool-execution] <tool> (<callId>): ok in N ms` / `returned an error in N ms`                | debug | A tool call (a sub-agent's inner tools included) completed, timed from when it got its slot.                          |
+| Line                                                                                                                  | Level | Meaning                                                                                                               |
+| --------------------------------------------------------------------------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------------------------------- |
+| `[llm] start role=<role> model=<id> tags=<tags>`                                                                      | debug | A call admitted by the turn budget.                                                                                   |
+| `[llm] end role=… model=… in N ms` / `[llm] error role=… model=… in N ms`                                             | debug | The call returned or failed.                                                                                          |
+| `[llm] role=… model=… still running after N s`                                                                        | info  | Every 60 s while a call is open. A working long call shows it too: pair it with the absence of a stall line below.    |
+| `[llm] <label>: first byte after N ms`                                                                                | debug | Time to the first body byte (`<label>` is `<lane> <role> <model>`, e.g. `openrouter subagent openai/gpt-5.6-luna`).   |
+| `[llm] <label>: no response for N s, retrying (attempt k)` / `no bytes for N s, retrying (…)`                         | warn  | A stall before anything reached the caller; the identical request is re-sent.                                         |
+| `[llm] <label>: no response/no bytes for N s; giving up after k attempts`                                             | warn  | The retries are spent; the call fails (`kind: timeout`, "The model did not start responding").                        |
+| `[llm] <label>: no bytes for N s after B bytes (… s into the call); failing it — …`                                   | warn  | A stall mid-reply. Never retried: the call fails at once (`kind: timeout`, "The model stopped responding mid-reply"). |
+| `[tool-execution] <tool> (<callId>): ok in N ms` / `returned an error in N ms`                                        | debug | A tool call (a sub-agent's inner tools included) completed, timed from when it got its slot.                          |
+| `[tool-execution] <tool> (<callId>): threw after N ms[ (turn aborted)]: <first line>`                                 | warn  | A tool call threw (an MCP `isError` result arrives this way). An outer layer usually hands the error to the model.    |
+| `[tool-error] <sub-agent>: <tool> (<callId>) threw; the error is its result[ (write, outcome unknown)]: <first line>` | info  | Inside a sub-agent: the thrown error became the call's error result; the sub-agent carries on (see below).            |
+| `<sub-agent>: the sub-agent failed: <first line>`                                                                     | warn  | The sub-agent itself failed (its model call, its setup); the parent reads `Error running <name>: …` + its hint.       |
+
+A tool that throws never ends its agent. On the main agent the outer
+`toolRetryMiddleware` turns the error into an error result; inside a
+sub-agent `createToolErrorResultMiddleware` does (LangChain's
+`toolErrorMiddleware`, the outermost tool layer of each dispatch, so the
+marks, the repetition guard and the write claims see the thrown error
+first). Both let a turn out of budget and LangGraph's interrupt / drain /
+parent command through; the sub-agent layer lets the turn's abort through
+too (on the main agent the aborted turn stops at its next model call). A
+schema rejection reads `Invalid arguments for <tool>: <reason>` on both. A
+sub-agent's write whose failure leaves its outcome unknown (timeout,
+dropped connection, 5xx) says so in its result and keeps its claim. So one
+failed fetch (a site that refuses a Firecrawl scrape) leaves the sub-agent
+its other results. Log lines carry an error's first line, cut to 300
+characters, and a schema rejection without its arguments.
 
 A stall looks like this in the tail: `[llm] start …`, one or more `still
 running` heartbeats, then a `no bytes` warning and `[llm] error … in N ms`
@@ -1729,6 +2666,315 @@ the platform lane, none on BYO lanes; see
 The client may resubmit; nothing is resubmitted for it. A tool whose own
 model call stalls fails with an outcome treated as unknown, so a write it
 was making keeps its claim (below).
+
+## Model calls: routing record, fallbacks and analytics
+
+Every platform model call (OpenRouter or Nebius, any role) logs one line when
+it ends or fails (`src/llm/platform-chat-model.ts`, `src/llm/model-call.ts`):
+
+```
+[llm-call] {"role":"main","requestedModel":"openai/gpt-5.6-luna","servedModel":"openai/gpt-5.6-luna","provider":"OpenAI","generationId":"gen-…","fallback":false,"modelFallback":false,"providerFallback":false,"promptTokens":37000,"cachedTokens":31500,"cacheWriteTokens":0,"outputTokens":105,"reasoningTokens":30,"costUsd":0.0021,"durationMs":2400,"ok":true,"finishReason":"stop"}
+```
+
+- `servedModel` / `provider` are what OpenRouter reports on the stream (the
+  model and upstream provider that answered). `modelFallback` is true when a
+  model of the `models` list answered (`OPENROUTER_MAIN_FALLBACKS`),
+  `providerFallback` when the requested model answered from a provider other
+  than the first of `provider.order` (e.g. Amazon Bedrock after OpenAI and
+  Azure); `fallback` is either.
+- A failed call logs the same line at `warn`, with `ok: false`, `errorKind`
+  (`rate_limit`, `billing`, `auth`, `timeout`, `server`, `network`,
+  `unknown`), `errorStatus`, `errorCode` and `detail` (the provider's message,
+  cut to 300 characters).
+- After a fallback or a failure that has a generation id, the turn reads
+  OpenRouter's generation record in the background (`waitUntil`, 3 s and 7 s
+  after the call, never delaying the reply) and logs each provider OpenRouter
+  tried:
+  `[llm-call-attempts] {"generationId":"gen-…","attempts":[{"provider":"OpenAI","status":400,…},{"provider":"Azure","status":400,…},{"provider":"Amazon Bedrock","status":200,…}]}`.
+  A `400` on the first providers is a request the provider refuses (our bug);
+  a `429` or `5xx` is capacity.
+- The stored reply carries the record as `response_metadata.model_call`
+  (LangSmith shows it on the run), and `response_metadata.usage` is the
+  provider's usage once. Before 0.52.0 it was exactly twice the real value
+  (tokens and cost): OpenRouter's last streamed chunk carries the usage with
+  a choice, and LangChain added it to the message twice. `usage_metadata`
+  was always right.
+- Plugins get each record through `OraclePlugin.onModelCall(call, ctx)`, in
+  the background, with `purpose`, `paidBy` (`platform` or `user` for a BYO
+  call), `callId` and `startedAt` added; every model call the runtime makes
+  for a person is reported this way, attachment extraction, titles, group
+  summaries and Decisions included, and each turn attempt's calls once more
+  through `onTurnUsage` ([usage-metering](usage-metering.md)). The record
+  holds no message content, tool arguments or user ids.
+- A turn a plugin's `gateTurn` refused logs
+  `[turn-gate] refused {"plugin","trigger","requestId","status","code","ms"}`;
+  a gate that threw or timed out logs `[turn-gate] {…,"failure","policy"}`
+  at `warn`; a refusal status other than 402/403/429/503 answered as 403
+  logs `[turn-gate] {…,"status","answeredAs":403}`. A refused task run's
+  ledger detail reads `refused before it started (<status> <code>):
+<message>`; a refusal that ends the task posts `🛑 **<title>** could not
+run: <message>` in its room.
+- A turn a gate restricted to the person's own provider
+  (`platformModels: 'deny'`) that would not run on it fails with
+  `PlatformModelsDeniedError` before any model call; a channel request so
+  restricted is never classified (routing reason `platform-models-denied`).
+- A platform streamed call cut off after output started logs its
+  `[llm-call]` line with `"usageEstimated":true` and chars/4 token counts.
+- A plugin's wake (`ctx.requestWake`) is `meta:pluginWakeAt` in DO storage,
+  served by the housekeeping tick; `[user-do] plugin <name>: onWake failed:
+…` at `warn`. Deleted with an evicted idle copy.
+
+### Tool schemas OpenAI refuses
+
+OpenAI and Azure compile each function parameter's `pattern` with Python's
+`re` and refuse the whole request when one does not compile (HTTP 400
+`invalid_function_parameters`, "… is not a 'regex'"): a Unicode property
+escape (`\p{L}`, from a zod `.regex(/…/u)`), a JavaScript named group
+(`(?<name>…)`), `\k<name>`, `\cX`, `[^]`, a variable-width look-behind, a
+`\u{…}` escape. On OpenRouter the call then goes to the model's other
+providers and its fallback models. The platform model leaves such a pattern
+out of the schema the model is shown (the tool still checks its arguments
+against its own schema, the pattern included) and logs once per isolate:
+
+`[tool-schema] tool "set_chat_language": the pattern of properties.language is not shown to the model (bad escape \p; OpenAI and Azure refuse the whole request for it); the tool still checks it when called. Pattern: …`
+
+A pattern Python compiles is sent unchanged. The rules were measured on
+79 patterns against OpenAI and Azure (`src/llm/python-regex.test.ts`).
+
+### Reasoning and tool output never reach a chat
+
+A chat reply (WhatsApp, Matrix) never carries text inside `<think>`,
+`<thinking>` or `<reasoning>` tags, before an unmatched closing tag or
+after an unclosed opening one, and a model step whose text quotes a JSON tool
+result of the thread verbatim is not delivered at all (`src/delivery/leak-guard.ts`;
+`[delivery] run …: N model step(s) not delivered: …`). On 13 Nov 2026 a
+fallback model's provider split its stream wrongly and its thinking, quoting
+the turn's tool result, went to a person as the reply.
+
+### Channel turns the model could not answer
+
+When a channel turn fails because its model call failed (every provider and
+fallback failed, the key's limit `402`/`403`, a timeout), the person gets one
+short message instead of silence (`src/channels/busy-reply.ts`): a plugin's
+`channelFailureReply` (in the person's language), else `CHANNEL_BUSY_REPLY`,
+else "Sorry, I'm a bit busy right now. Please try again in a few minutes."
+At most one per chat (channel binding) per 10 minutes; a failure inside that
+time ends the run with nothing to send (and no gateway failure reply). The
+run ends `finished` with the message as its plan, its row keeps the error,
+and nothing is retried. Lines: `[channels] run …: the model could not answer
+(<kind> <status>); sent the busy reply` or `…; a busy reply went to this chat
+N s ago, so nothing is sent`. An event turn reaches the oracle only while the
+person's WhatsApp window is open, and the gateway checks the window again
+before sending. A tool or runtime failure keeps the run `failed`.
+
+### Channel turns whose reply came out empty
+
+A channel turn (a message, a tap or an event) whose model run ended with
+nothing to send (no text, no rich part, no file: the model answered a tool
+result with an empty message; three such turns on the Yo mainnet oracle on
+13 Nov 2026, one person waited 40 minutes) is never left silent
+(`src/channels/busy-reply.ts`). The model is asked once more on the same
+thread with a hidden note (a delivery notice: the transcript, memory and
+session titles skip it), and its answer is sent. When that answer is empty
+too, the person gets the oracle's short line: a plugin's
+`channelFailureReply` told `kind: "empty_reply"`, else `CHANNEL_BUSY_REPLY`,
+else "Sorry, I couldn't finish my reply just now. Please send your message
+again." There is no cooldown: it is one line per turn. Lines: `[channels]
+run …: the model's reply was empty (empty_reply); asking it once more` and
+`…: the model's reply was empty after a retry (empty_reply); sent the
+fallback line`. An event turn reaches the oracle only while the person's
+WhatsApp window is open, and the gateway checks the window again before
+sending.
+
+### Tracing clients are per Durable Object
+
+Each user object has its own LangSmith client (`resolveLangsmithTracing`
+with `owner`). Workers runs several Durable Objects in one isolate, and a
+client shared between them uploaded one object's runs with I/O another
+object created: `Cannot perform I/O on behalf of a different Durable Object
+… (I/O type: Writable)` and `Error queueing run for tracing` (22 lines in one
+turn on the Yo mainnet oracle, 13 Nov 2026 15:56Z; the reply was delivered,
+only that trace was incomplete).
+
+### Turn traces (IXO Traces) are per Durable Object too
+
+The turn tracer (`TRACES_API_KEY` + `TRACES` / `TRACES_ENDPOINT`, see
+[configuration](configuration.md#ixo-traces-turn-tracer)) is created per turn
+inside the user object, and its requests run in that object's own lane, one
+at a time, so no request is ever read by another object. A turn that does not
+arrive in the store shows in the logs as `[traces] turn <id>… not stored`,
+`refused` (with the service's error code and first issue path),
+`conflict: HTTP 409`, `dropped: HTTP 429` or `not sent`, with the count so
+far; a turn whose object died mid-turn has only its start marker, which the
+store shows as interrupted after 10 minutes. `[traces] the traces service
+does not accept contract version 1 …: turn traces of this isolate paused
+for 10 min` means the service was changed or rolled back to one that does
+not take this runtime's turns: nothing is sent from that isolate for 10
+minutes, then it tries again.
+
+### A gateway reset can leave the old instance running: it stands down
+
+A Durable Object reset with unchanged code (a `wrangler tail` or dashboard
+live log attaching, detaching or reconnecting; a platform reset) builds the
+new gateway instance in the same isolate while the old one runs on for
+seconds: Cloudflare lets its in-flight work finish as long as it stays away
+from storage. Until bot SDK 0.7.3 the old instance's 30 s crypto flush could
+run once after the new instance had restored the crypto store and attach
+itself to the new instance's store; every later crypto write then tried to
+save through the dead instance's storage handle: `[matrix-bot] flush(dirty)
+failed: Cannot perform I/O on behalf of a different Durable Object … (I/O
+type: ActorCacheInterface)`, every two seconds until the next reset (2,525
+lines in a week on four gateways, 8–15 Nov 2026). The live instance's own
+saves were not affected; the refused ones wrote nothing.
+
+From 0.7.3 a replaced instance stands down: one `warn` line, `[matrix-bot]
+instance <id> stood down: superseded by instance <id> of this Durable
+Object. It saves nothing more and has stopped syncing.` It ends its sync
+loop and timers, closes its crypto machine, and never writes the crypto
+store, the sync token or the alarm again. The gateway's own timers go with
+it (`onSuperseded`): debounce buffers, the sender-check retry, the typing
+refresh. A turn that was in flight on it sends no reply and no failure
+notice and keeps its inbox row; the live instance replays the row and the
+user's object serves the finished reply from its ledger (`turn …: this
+gateway instance was replaced while the turn ran; the live instance
+delivers the reply`).
+
+Do not keep `wrangler tail` running on a gateway: every attach, detach and
+reconnect is a reset about five minutes later (deferred code updates). Read
+the stored Workers Logs instead.
+
+## Channel request metrics
+
+Every request to `POST /channels/turn`, `/channels/control`,
+`/channels/history` and `/channels/media` writes one Workers Analytics Engine data point when the
+oracle binds the optional `OPS_ANALYTICS` dataset
+([configuration](configuration.md#ops-and-misc)), and every request the route
+refused or failed (status 400 or more) logs one line, bound or not
+(`src/channels/ops-analytics.ts`, the `/channels/*` middleware in
+`src/shell/app.ts`).
+
+- **Layout:** the IXO ops datasets' layout (`ixo_yo_ops`: Yo Rewards
+  `yo-rewards`, Yo Referrals `yo-referrals`, the Yo plugins `yo-agent`), under
+  the runtime's own index `oracle-runtime`. Bind it to the dataset the oracle
+  already writes, or to one of its own.
+- **Never in the way:** `writeDataPoint` is not awaited and is in a `try`;
+  the object calls are timed in a thunk (`timedObjectCall(op, async () =>
+stub.channelTurn(…))`), never through a Proxy around the stub.
+- **Nothing personal:** fixed names and codes only. Never a DID, binding id,
+  device id, session id, message text, cursor, URL or error message. A code
+  that does not look like one (`^[A-Za-z][A-Za-z0-9_.:-]{0,47}$`) is written
+  empty; a provider id other than `web`, `whatsapp` and `telegram` is
+  `other`. The log line carries a history read's request id only when it is
+  the gateway's `web-history:<uuid>`.
+- **Limits** ([Analytics Engine limits](https://developers.cloudflare.com/analytics/analytics-engine/limits/)):
+  one point per request (at most 250 per invocation), 9 short blobs, 6
+  doubles, one index; kept three months.
+
+| Column    | Meaning                                                                                                                                                                                                                     |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `index1`  | `oracle-runtime`                                                                                                                                                                                                            |
+| `blob1`   | Kind: `http`                                                                                                                                                                                                                |
+| `blob2`   | Route: `POST /channels/turn`, `POST /channels/control`, `POST /channels/history`, `POST /channels/media`                                                                                                                    |
+| `blob3`   | Outcome: `ok`, `client_error` (4xx), `server_error` (5xx), `exception` (an error the route did not expect; it answered 503 `unavailable`)                                                                                   |
+| `blob4`   | HTTP status                                                                                                                                                                                                                 |
+| `blob5`   | The refusal code (`ChannelErrorCode`: `session_conflict`, `control_not_supported`, `invalid_cursor`, `binding_inactive`, `rate_limited`, …) or, for `exception`, the error's class name                                     |
+| `blob6`   | Empty (campaign, Yo Rewards only)                                                                                                                                                                                           |
+| `blob7`   | Caller: `gateway`                                                                                                                                                                                                           |
+| `blob8`   | Channel: `web`, `whatsapp`, `telegram`, `other`; empty when the body did not parse                                                                                                                                          |
+| `blob9`   | Turn phase (`/channels/turn` only): `poll` (a warm object answered a poll of an existing run), `admit` (checked with the Auth Hub and admitted); for `/channels/media` what was asked for: `file` or `artifact`; else empty |
+| `double1` | Duration in milliseconds (the Workers clock moves on I/O only)                                                                                                                                                              |
+| `double2` | 1                                                                                                                                                                                                                           |
+| `double3` | History: items on the page (messages and dividers)                                                                                                                                                                          |
+| `double4` | History: items carrying a Reply Plan                                                                                                                                                                                        |
+| `double5` | History: turns asked for (`limit`, default 20)                                                                                                                                                                              |
+| `double6` | Milliseconds waiting on the person's object (its RPC calls); the rest of `double1` is the invocation check, the Auth Hub and the limiter                                                                                    |
+
+The log line, `warn` for 4xx and `error` for 5xx (an unexpected failure also
+keeps its `[channels] … failed unexpectedly: <cause>` line):
+
+```
+[channel-request] {"event":"channels.history","status":400,"outcome":"client_error","code":"invalid_cursor","provider":"web","ms":41,"objectMs":12,"limit":20,"requestId":"web-history:5b0c4f2e-…"}
+```
+
+Events: `channels.turn`, `channels.control`, `channels.history`. Search Workers
+Logs for `[channel-request]` and the event. A web control is always refused
+(`control_not_supported`, 403) and a turn naming a session its binding does
+not hold is `session_conflict` (409).
+
+Alerts: the runtime has no alert for these routes. The channel gateway alerts
+when the oracle is unreachable or answers 5xx, for turns and history reads;
+the runtime's Slack alerts (`SLACK_ALERT_WEBHOOK_URL`) are the storage
+watermark and the old history whose key is missing. Every one starts with
+the oracle's `NETWORK` in brackets, e.g. `[testnet] :warning: *Oracle user
+storage crossed 1 GB*` (no prefix when `NETWORK` is unset), so a single Slack
+channel can be shared by all networks.
+
+Queries ([SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/);
+counts are `SUM(_sample_interval)`, percentiles
+`quantileExactWeighted(q)(doubleN, _sample_interval)`; replace `ixo_yo_ops`
+with the dataset the oracle binds):
+
+History latency and page size, per day:
+
+```sql
+SELECT toStartOfDay(timestamp) AS day, SUM(_sample_interval) AS reads,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+  quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms,
+  quantileExactWeighted(0.95)(double6, _sample_interval) AS p95_object_ms,
+  round(SUM(double3 * _sample_interval) / SUM(_sample_interval), 1) AS mean_items,
+  round(SUM(double4 * _sample_interval) / SUM(_sample_interval), 1) AS mean_plans
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND blob2 = 'POST /channels/history' AND blob3 = 'ok'
+  AND timestamp > NOW() - INTERVAL '7' DAY
+GROUP BY day
+ORDER BY day DESC
+```
+
+History failures by code:
+
+```sql
+SELECT blob3 AS outcome, blob4 AS status, blob5 AS code,
+  SUM(_sample_interval) AS reads, toUnixTimestamp(max(timestamp)) AS last_seen
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND blob2 = 'POST /channels/history' AND blob3 != 'ok'
+  AND timestamp > NOW() - INTERVAL '7' DAY
+GROUP BY outcome, status, code
+ORDER BY reads DESC
+```
+
+Refusals by kind and channel (web controls, session conflicts, and every
+other code):
+
+```sql
+SELECT blob2 AS route, blob8 AS channel, blob5 AS code, blob4 AS status,
+  SUM(_sample_interval) AS requests
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND blob3 != 'ok' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY route, channel, code, status
+ORDER BY requests DESC
+```
+
+Requests, failures and latency per route and channel:
+
+```sql
+SELECT blob2 AS route, blob8 AS channel, blob9 AS phase,
+  SUM(_sample_interval) AS requests,
+  SUM(IF(blob3 = 'client_error', _sample_interval, 0)) AS refused,
+  SUM(IF(blob3 IN ('server_error', 'exception'), _sample_interval, 0)) AS failed,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+  quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms
+FROM ixo_yo_ops
+WHERE index1 = 'oracle-runtime' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY route, channel, phase
+ORDER BY requests DESC
+```
+
+The rich-message tools log, for each set that did not go out as asked, counts
+and the rule only: `[delivery] offer_choices as text: 4 options, longest title
+31, descriptions no` and `[delivery] send_cards as text (3 cards, whatsapp):
+card 2: title and text together must stay within 157 characters in a
+carousel`. A quoted link label is cut to `"…"`; never a title, a text or a
+link.
 
 ## Write claims and turn usage
 

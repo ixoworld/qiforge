@@ -18,6 +18,11 @@ export {
 } from './summarization';
 export type { SummarizationMiddlewareOptions } from './summarization';
 export { createByoHistorySanitizerMiddleware } from './byo-history-sanitizer';
+export { createAttachmentRecallMiddleware } from './attachment-recall';
+export type {
+  AttachmentRecallMiddlewareOptions,
+  RecallImageLoader,
+} from './attachment-recall';
 export {
   createDanglingToolCallRepairMiddleware,
   repairDanglingToolCalls,
@@ -39,3 +44,5 @@ export type {
   WriteClaim,
   WriteClaimStore,
 } from './tool-execution';
+export { createToolErrorResultMiddleware } from './tool-error-result';
+export type { ToolErrorResultOptions } from './tool-error-result';

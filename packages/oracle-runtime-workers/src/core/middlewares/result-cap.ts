@@ -102,7 +102,7 @@ export function capFooter(
   tail: number,
 ): string {
   const where = meta.id
-    ? `The full result is saved as ${meta.id}: call read_result({ id: "${meta.id}", offset: 0 }) and follow \`next\` to read it in chunks.`
+    ? `The full result is saved as ${meta.id}; if your task needs a part that is not shown, read_result({ id: "${meta.id}", offset }) reads it. Do not read it all to check that the call worked.`
     : 'The full result could not be saved.';
   return `\n\n[Result truncated: showing the first ${head} and last ${tail} of ${meta.size} characters. ${where}]`;
 }
@@ -128,7 +128,7 @@ export function truncateHeadTail(
   return `${text.slice(0, head)}\n\n… [${text.length - head - tail} characters omitted] …\n\n${text.slice(text.length - tail)}${capFooter(meta, head, tail)}`;
 }
 
-function contentToText(content: unknown): string {
+export function contentToText(content: unknown): string {
   if (typeof content === 'string') return content;
   try {
     return JSON.stringify(content) ?? '';
@@ -158,6 +158,8 @@ export function createResultCapMiddleware(
         name: toolName,
         status: output.status,
         content: capped.text,
+        // What the model never sees is not part of what was capped.
+        ...(output.artifact !== undefined ? { artifact: output.artifact } : {}),
         additional_kwargs: {
           ...output.additional_kwargs,
           [CAPPED_META_KEY]: capped.meta,

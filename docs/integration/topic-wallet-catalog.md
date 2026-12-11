@@ -1,9 +1,12 @@
 # Portal wallet Flow catalog
 
-Both runtimes pin the editor to Portal commit
-`94b743b4d1ab0c514417b3204134aa1940b36771`, the source in
+The Workers runtime pins the editor to Portal commit
+`a807bfc96a355fe6e9b9134a19f340a1cea9b205`, the source in
 [Portal PR #2016](https://github.com/ixoworld/ixo-portal/pull/2016). The exact git
 source is permitted to prepare its built package in `pnpm-workspace.yaml`.
+The reviewed editor is 7.26.0: registry `6.32.0-topic-actions.3`, 163 actions,
+manifest `sha256:7e40a2c46e437b229ee5b38ae780913219a6f71bdeb036bd47fed05511ef46a3`.
+The deprecated Node runtime keeps the base dependency and implementation.
 BlockNote's server utility and Yjs are aligned with that editor. Replace the git
 pin with the published editor version after its ordinary release; do not use a
 floating branch or silently substitute a sibling installation.

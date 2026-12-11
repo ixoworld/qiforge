@@ -18,12 +18,18 @@ export default defineConfig({
     include: [
       'src/core/**/*.test.ts',
       'src/plugins/*.test.ts',
-      'src/plugins/!(editor|flows|ixo-transaction|pod-creator)/**/*.test.ts',
+      'src/plugins/!(editor|flows|ixo-transaction|pod-creator|credentials)/**/*.test.ts',
       'src/secrets/**/*.test.ts',
       'src/memory/**/*.test.ts',
       'src/llm/**/*.test.ts',
       'src/attachments/**/*.test.ts',
+      // The turn tracer's unit suites: plain LangChain + fetch fakes (the
+      // DO-level traces test, `src/do/turn-traces.test.ts`, runs in workerd).
+      'src/traces/**/*.test.ts',
     ],
+    // Streams a file through `crypto.DigestStream` and `FixedLengthStream`,
+    // which only workerd has; runs in the Workers pool (`vitest.config.ts`).
+    exclude: ['src/attachments/room-media.test.ts', '**/node_modules/**'],
     testTimeout: 30_000,
     hookTimeout: 30_000,
   },

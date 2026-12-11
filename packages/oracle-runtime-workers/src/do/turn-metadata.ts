@@ -1,10 +1,11 @@
 /**
  * Request `metadata` → agent state, the Node runtime's `agent-builder` rules:
  *
- *  - `editorRoomId` / `spaceId` / `currentEntityDid` update the thread's
- *    checkpointed value when the request carries them, otherwise the prior
- *    value stands; an explicit `currentEntityDid: null` clears the selected
- *    subject (omitting it keeps the prior one);
+ *  - `editorRoomId` / `spaceId` / `currentEntityDid` apply when the request
+ *    carries them, otherwise the thread's checkpointed value would stand.
+ *    The agent's state declares none of these fields, so the checkpoint
+ *    never holds one: in practice a turn has exactly what its request
+ *    carries, and a turn without a subject has none;
  *  - `sessionRunId` follows the room: a request that names the editor room
  *    also defines its session run, and "no run" must not fall back to one
  *    remembered from an earlier flow — so it is written whenever
@@ -16,7 +17,11 @@
  * Metadata crosses the Durable Object boundary as a JSON string; only string
  * values are honoured (and `null` for `currentEntityDid`), anything else is
  * ignored.
+ *
+ * `hostApp` is not agent state: it names the app this one message was sent
+ * from and goes to `ctx.session.hostApp`, never to a later message.
  */
+import type { HostApp } from '../plugin-api/types';
 
 export const EDITOR_PLUGIN_NAME = 'editor';
 
@@ -26,6 +31,8 @@ export interface TurnMetadata {
   sessionRunId?: string;
   /** `null`: the request cleared the selected subject. */
   currentEntityDid?: string | null;
+  /** The app whose chat panel sent this message; any other value is ignored. */
+  hostApp?: HostApp;
 }
 
 const KEYS = [
@@ -52,16 +59,31 @@ export function parseTurnMetadata(json: string | undefined): TurnMetadata {
     if (typeof value === 'string' && value.length > 0) out[key] = value;
   }
   if (record.currentEntityDid === null) out.currentEntityDid = null;
+  if (record.hostApp === 'asks') out.hostApp = record.hostApp;
   return out;
 }
 
-/** The checkpointed values the mapping falls back to. */
+/**
+ * The checkpointed values the mapping falls back to. The four metadata
+ * fields are not part of the agent's state, so a checkpoint never holds
+ * them and they are always undefined here.
+ */
 export interface PriorMetadataState {
   editorRoomId?: string;
   spaceId?: string;
   sessionRunId?: string;
   currentEntityDid?: string;
   loadedPlugins?: string[];
+  /** The plugins whose operating guides the prompt carried (`operating-guides.ts`). */
+  promptGuides?: string[];
+  /** The plugins whose usage the thread's messages carry (`operating-guides.ts`). */
+  capabilityUsage?: string[];
+}
+
+function strings(value: unknown): string[] | undefined {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : undefined;
 }
 
 function priorString(
@@ -75,15 +97,17 @@ function priorString(
 export function priorMetadataState(
   prior: Record<string, unknown>,
 ): PriorMetadataState {
-  const loaded = prior['loadedPlugins'];
+  const loaded = strings(prior['loadedPlugins']);
+  const promptGuides = strings(prior['promptGuides']);
+  const capabilityUsage = strings(prior['capabilityUsage']);
   return {
     editorRoomId: priorString(prior, 'editorRoomId'),
     spaceId: priorString(prior, 'spaceId'),
     sessionRunId: priorString(prior, 'sessionRunId'),
     currentEntityDid: priorString(prior, 'currentEntityDid'),
-    ...(Array.isArray(loaded)
-      ? { loadedPlugins: loaded.filter((p) => typeof p === 'string') }
-      : {}),
+    ...(loaded ? { loadedPlugins: loaded } : {}),
+    ...(promptGuides ? { promptGuides } : {}),
+    ...(capabilityUsage ? { capabilityUsage } : {}),
   };
 }
 

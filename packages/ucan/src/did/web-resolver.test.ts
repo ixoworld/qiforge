@@ -148,7 +148,7 @@ describe('createWebDIDResolver', () => {
       expect(urls).toHaveLength(2);
     });
 
-    it('fetches once for concurrent and repeated resolutions inside the TTL, again after it', async () => {
+    it('fetches per concurrent miss (never sharing a running lookup), once for repeats inside the TTL, again after it', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
       const { fetch, urls } = await documentFetch();
@@ -160,15 +160,15 @@ describe('createWebDIDResolver', () => {
       ]);
       expect(a).toEqual(b);
       expect('ok' in a).toBe(true);
-      expect(urls).toHaveLength(1);
+      expect(urls).toHaveLength(2);
 
       vi.setSystemTime(new Date('2026-01-01T00:00:59Z'));
       await resolver('did:web:example.com');
-      expect(urls).toHaveLength(1);
+      expect(urls).toHaveLength(2);
 
       vi.setSystemTime(new Date('2026-01-01T00:01:01Z'));
       await resolver('did:web:example.com');
-      expect(urls).toHaveLength(2);
+      expect(urls).toHaveLength(3);
     });
 
     it('never caches a failure', async () => {
@@ -212,6 +212,41 @@ describe('createWebDIDResolver', () => {
         expect(() => createWebDIDResolver(options)).toThrow(RangeError);
       }
     });
+  });
+
+  describe('unavailable vs definitive failures', () => {
+    const statusFetch =
+      (status: number): typeof globalThis.fetch =>
+      async () =>
+        new Response('', { status });
+
+    it.each([500, 502, 503, 429])(
+      'marks HTTP %i unavailable',
+      async (status) => {
+        const result = await createWebDIDResolver({
+          fetch: statusFetch(status),
+        })('did:web:example.com');
+        expect('error' in result && result.error.unavailable).toBe(true);
+      },
+    );
+
+    it('marks a failed fetch unavailable', async () => {
+      const result = await createWebDIDResolver({
+        fetch: () => Promise.reject(new Error('ENOTFOUND')),
+      })('did:web:example.com');
+      expect('error' in result && result.error.unavailable).toBe(true);
+    });
+
+    it.each([404, 410, 403])(
+      'does not mark HTTP %i (the host answered about the DID)',
+      async (status) => {
+        const result = await createWebDIDResolver({
+          fetch: statusFetch(status),
+        })('did:web:example.com');
+        expect('error' in result).toBe(true);
+        expect('error' in result && result.error.unavailable).toBeUndefined();
+      },
+    );
   });
 
   it('uses the global fetch current at lookup time, not at creation', async () => {

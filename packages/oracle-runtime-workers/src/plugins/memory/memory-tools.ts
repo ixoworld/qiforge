@@ -1,14 +1,14 @@
-import { MultiServerMCPClient } from '@langchain/mcp-adapters';
+import { MCPAdapter } from '@langchain/mcp-adapters';
 import { clientSchemaToZod } from '../../core/utils';
 import { withCallTimeout } from '../mcp-call-timeout';
 import type { z } from 'zod';
 import type { PluginTool, RuntimeContext } from '../../plugin-api/types';
-import { adaptMcpClientTools } from '../mcp-tool-adapter';
+import { adaptMcpClientTools, mcpAdapterConfig } from '../mcp-tool-adapter';
 import { buildMemoryHeaders } from './memory-ucan';
 
 /**
  * Tool names the upstream Memory Engine MCP server exposes (prefixed with the
- * server name configured in `MultiServerMCPClient`). The plugin surfaces these
+ * server name, see `mcpAdapterConfig`). The plugin surfaces these
  * upstream tools as-is — name, description, and schema all come from the
  * upstream server. Wrapping them locally with a different shape (as an earlier
  * iteration did) caused upstream-side schema rejections at invoke time
@@ -28,11 +28,12 @@ export const MEMORY_CLEAR_MCP_NAME = 'memory-engine__clear';
  * destructive `clear` stays in the default set. `add_oracle_knowledge` is in
  * the set so the controllers and owners of any oracle can grow its shared
  * knowledge from chat without a per-oracle code change: the Memory Engine
- * itself checks on chain that the caller controls or owns an entity linked to
- * the oracle and refuses everyone else, so listing the tool for every user
- * costs one tool description and grants nothing. Forks that want a different
- * surface (drop `clear`, add `delete_edge`) pass an explicit list via plugin
- * options.
+ * itself checks on chain that the caller is a member (controller, owner,
+ * Matrix admin or DAO member) of the oracle's domain entity and refuses
+ * everyone else, so offering the tool to every user grants nothing. Forks
+ * that want a different surface (drop `clear`, add `delete_edge`) pass an
+ * explicit list via plugin options. Everything but search and add stays
+ * behind `load_capability` (the plugin manifest's `onDemandTools`).
  */
 export const DEFAULT_MEMORY_TOOLS = [
   MEMORY_SEARCH_MCP_NAME,
@@ -114,24 +115,15 @@ const MEMORY_TOOL_TIMEOUT_MS = 420_000;
 function createMemoryMcpClient(
   memoryMcpUrl: string,
   headers: Record<string, string>,
-): MultiServerMCPClient {
-  return new MultiServerMCPClient({
-    useStandardContentBlocks: true,
-    prefixToolNameWithServerName: true,
-    mcpServers: {
-      'memory-engine': {
-        type: 'http',
-        transport: 'http',
-        url: memoryMcpUrl,
-        headers,
-        reconnect: {
-          enabled: true,
-          maxAttempts: 3,
-          delayMs: 2000,
-        },
-      },
-    },
-  });
+): MCPAdapter {
+  return new MCPAdapter(
+    mcpAdapterConfig('memory-engine', {
+      url: memoryMcpUrl,
+      headers,
+      reconnect: { enabled: true, maxAttempts: 3, delayMs: 2000 },
+      toolNames: 'prefixed',
+    }),
+  );
 }
 
 /**
@@ -148,7 +140,7 @@ let schemaDump: MemorySchemaDump | null = null;
 export interface MemorySchemaDump {
   tool: string;
   toolCount: number;
-  /** `JSON.stringify` of the schema exactly as `client.getTools()` handed it over. */
+  /** `JSON.stringify` of the schema exactly as `client.listTools()` handed it over. */
   rawSchema: string;
   /** Whether `clientSchemaToZod` accepts it (false = permissive-record fallback). */
   convertible: boolean;
@@ -196,7 +188,7 @@ export async function fetchMemorySchemaDump(
 ): Promise<MemorySchemaDump | null> {
   const client = createMemoryMcpClient(memoryMcpUrl, headers);
   try {
-    const dump = buildMemorySchemaDump(await client.getTools());
+    const dump = buildMemorySchemaDump(await client.listTools());
     if (dump) schemaDump = dump;
     return dump;
   } finally {
@@ -239,7 +231,7 @@ async function listToolDefs(
 ): Promise<MemoryToolDef[]> {
   const client = createMemoryMcpClient(memoryMcpUrl, headers);
   try {
-    const raw = await client.getTools();
+    const raw = await client.listTools();
     dumpSchemaOnce(raw);
     const tools = adaptMcpClientTools(raw, console);
     return tools.map(({ name, description, schema }) => ({
@@ -267,7 +259,7 @@ function buildLazyUpstreamTools(
   onTurnEnd?: (dispose: () => void | Promise<void>) => void,
 ): UpstreamMcpTool[] {
   let connection: Promise<{
-    client: MultiServerMCPClient;
+    client: MCPAdapter;
     byName: Map<string, UpstreamMcpTool>;
   }> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -313,7 +305,7 @@ function buildLazyUpstreamTools(
       connection = (async () => {
         const client = createMemoryMcpClient(memoryMcpUrl, headers);
         try {
-          const tools = adaptMcpClientTools(await client.getTools(), console, {
+          const tools = adaptMcpClientTools(await client.listTools(), console, {
             requestTimeoutMs: MEMORY_TOOL_TIMEOUT_MS,
           });
           return { client, byName: new Map(tools.map((t) => [t.name, t])) };
@@ -370,7 +362,8 @@ function buildLazyUpstreamTools(
 
 /**
  * Default factory: authenticates with the per-request UCAN headers from
- * {@link buildMemoryHeaders}, then serves the upstream tool list.
+ * {@link buildMemoryHeaders} (which name the oracle's domain entity,
+ * `entityDid`), then serves the upstream tool list.
  *
  * The first request per isolate connects and lists tools exactly like the
  * old always-fetch path, then snapshots the definitions. Subsequent requests
@@ -384,9 +377,10 @@ function buildLazyUpstreamTools(
  */
 export function createDefaultMemoryMcpFactory(
   memoryMcpUrl: string,
+  entityDid: string,
 ): MemoryMcpFactory {
   return async (runCtx) => {
-    const headers = await buildMemoryHeaders(runCtx, memoryMcpUrl);
+    const headers = await buildMemoryHeaders(runCtx, memoryMcpUrl, entityDid);
     if (!headers) return null;
 
     const cached = toolDefsCache.get(memoryMcpUrl);

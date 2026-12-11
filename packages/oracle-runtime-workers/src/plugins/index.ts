@@ -1,19 +1,41 @@
+import { ActionProposalsPlugin } from './action-proposals/action-proposals.plugin';
+import { HubActionsPlugin } from './hub-actions/hub-actions.plugin';
+import { IxoChainPlugin } from './ixo-chain';
+import { IxoTransactionPlugin } from './ixo-transaction';
+export { ActionProposalsPlugin } from './action-proposals/action-proposals.plugin';
+export { HubActionsPlugin } from './hub-actions/hub-actions.plugin';
 /**
  * Bundled Workers-runtime plugins — ports of the Node runtime's MCP / fetch
  * plugins. Each is gated the same way as on Node: `autoDetect` on its env
  * key where one exists (memory / sandbox / firecrawl / composio), always-on
- * otherwise (domain-indexer; vfs self-gates on `ctx.ucan.hasSigningKey()`;
- * pod-creator is on-demand and stays hidden until `load_capability`).
+ * otherwise (domain-indexer; ixo-chain unless `IXO_CHAIN_TOOLS=off`; vfs
+ * self-gates on `ctx.ucan.hasSigningKey()`; sandbox, vfs, pod-creator,
+ * ixo-chain and ixo-transaction are on-demand and stay hidden until
+ * `load_capability`).
  *
  * A host opts in by spreading `BUNDLED_WORKERS_PLUGINS` into
  * `createOracleWorker({ plugins })` — plugins whose env keys are absent are
- * skipped by their `autoDetect`.
+ * skipped by their `autoDetect`. A plugin listed twice (by name) is loaded
+ * once, as its last instance: a host passes its own configured instance
+ * after the spread.
  *
- * Shipped but opt-in (not in the bundle): `IxoTransactionPlugin`, which asks
- * the user's Portal wallet to sign chain transactions; an oracle adds
- * `new IxoTransactionPlugin()` itself.
+ * `IxoTransactionPlugin` asks the user's Portal wallet to sign chain
+ * transactions (DAO DAO group proposal steps included). Its tools exist on
+ * Portal turns only, so Matrix and channel turns never see it (chain steps
+ * there go through hub-actions); mainnet signing stays off unless
+ * `IXO_TRANSACTION_ALLOW_MAINNET=true`.
+ *
+ * asks.world (`AsksPlugin`) self-gates on `ASKS_TOKEN_KEY`, `ORACLE_PUBLIC_URL`
+ * and `NETWORK`; the host also binds and exports `AsksConnectionDO`
+ * (`docs/asks.md`).
+ *
+ * Credentials (`CredentialsPlugin`, credential checks and the Hub's
+ * permission cards, WhatsApp only) is off unless `CREDENTIALS_ENABLED=true`
+ * and `AUTH_HUB_CHANNEL_SERVICE_KEY` are set
+ * (`src/plugins/credentials/README.md`).
  */
 import type { OraclePlugin } from '../plugin-api/oracle-plugin';
+import { AsksPlugin } from './asks';
 import { ComposioPlugin } from './composio';
 import { EditorPlugin } from './editor';
 import { TasksPlugin } from './tasks'; // pre-constructed object (defineOraclePlugin)
@@ -28,7 +50,9 @@ import { AGUIPlugin } from './agui';
 import { AttachmentsPlugin } from './attachments';
 import { MatrixGroupChatsPlugin } from './matrix-group-chats';
 import { PodCreatorPlugin } from './pod-creator';
+import { CredentialsPlugin } from './credentials';
 
+export * from './asks';
 export * from './composio';
 export * from './editor';
 export * from './flows';
@@ -42,7 +66,9 @@ export * from './user-preferences';
 export * from './portal';
 export * from './agui';
 export * from './ixo-transaction';
+export * from './ixo-chain';
 export * from './pod-creator';
+export * from './credentials';
 
 export const memoryPlugin = new MemoryPlugin();
 export const sandboxPlugin = new SandboxPlugin();
@@ -57,6 +83,9 @@ export const aguiPlugin = new AGUIPlugin();
 export const attachmentsPlugin = new AttachmentsPlugin();
 export const matrixGroupChatsPlugin = new MatrixGroupChatsPlugin();
 export const podCreatorPlugin = new PodCreatorPlugin();
+export const asksPlugin = new AsksPlugin();
+export const ixoTransactionPlugin = new IxoTransactionPlugin();
+export const credentialsPlugin = new CredentialsPlugin();
 /** TasksPlugin is already an object (defineOraclePlugin), not a class. */
 export const tasksPlugin = TasksPlugin;
 
@@ -66,6 +95,9 @@ export const tasksPlugin = TasksPlugin;
  * instances instead of using these singletons.
  */
 export const BUNDLED_WORKERS_PLUGINS = [
+  new ActionProposalsPlugin(),
+  new HubActionsPlugin(),
+  new IxoChainPlugin(),
   memoryPlugin,
   sandboxPlugin,
   firecrawlPlugin,
@@ -79,5 +111,8 @@ export const BUNDLED_WORKERS_PLUGINS = [
   aguiPlugin,
   attachmentsPlugin,
   matrixGroupChatsPlugin,
+  ixoTransactionPlugin,
   podCreatorPlugin,
+  asksPlugin,
+  credentialsPlugin,
 ] as const satisfies readonly OraclePlugin[];

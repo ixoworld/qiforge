@@ -1,16 +1,37 @@
+import { CallbackManager } from '@langchain/core/callbacks/manager';
 import { LangChainTracer } from '@langchain/core/tracers/tracer_langchain';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
+import { AIMessageChunk } from '@langchain/core/messages';
+import { ChatGenerationChunk } from '@langchain/core/outputs';
+import {
+  MODEL_CALL_METADATA_KEY,
+  type ModelCallRecord,
+  type ModelCallReport,
+  type TurnModelUsage,
+} from '../llm/model-call';
+import type { OraclePlugin } from '../plugin-api/oracle-plugin';
 import { MemorySaver } from '@langchain/langgraph';
 import { describe, expect, it, vi } from 'vitest';
 import { createRuntimeCore } from '../core';
+import {
+  langsmithEnvFromWorkerEnv,
+  resolveLangsmithTracing,
+} from '../core/llm';
 import { createNoopAmbient } from '../core/runtime-context';
-import { makeEnv } from '../core/test-fixtures';
+import { makeEnv, makePlugin } from '../core/test-fixtures';
+import { TurnModelCalls } from '../core/model-call-reporter';
+import { PlatformModelsDeniedError } from '../llm/platform-models-policy';
 import { ToolScheduler } from '../core/tool-scheduler';
+import {
+  LANGCHAIN_TRACING_SWITCHES,
+  removeLangChainTracingSwitches,
+} from '../core/tracing-env';
 import type { ModelRole } from '../plugin-api/types';
 import { UNTITLED_SESSION } from '../sqlite/sessions-store';
 import type { TurnRequest } from './contracts';
 import { storedRunRequest } from './run-request';
 import { createUserOracleDO } from './user-oracle-do';
+import { TurnTracer } from '../traces';
 
 const TASK_SESSION = 'task:task_brief_0000001a';
 
@@ -44,6 +65,9 @@ function restrictedObject(
     sessions?: SessionRow[];
     /** Runs while the turn is prepared (inside the awaited context-window lookup). */
     duringPrepare?: () => void;
+    plugins?: OraclePlugin[];
+    /** The turn model; default a fake that keeps no call record. */
+    model?: () => FakeListChatModel;
   } = {},
 ) {
   const forbidden = vi.fn((): never => {
@@ -51,14 +75,16 @@ function restrictedObject(
   });
   const core = createRuntimeCore({
     config: { name: 'Test', org: 'Test', description: 'Test' },
-    plugins: [],
+    plugins: opts.plugins ?? [],
     env: makeEnv(),
   });
   const platformGet = vi.spyOn(core.llm, 'get');
   const models: FakeListChatModel[] = [];
   const llmGet = vi.fn((_role: ModelRole, _params?: unknown) => {
     // A second response so a call moves the model's cursor (`i`) off 0.
-    const model = new FakeListChatModel({ responses: ['# Brief', '# Again'] });
+    const model =
+      opts.model?.() ??
+      new FakeListChatModel({ responses: ['# Brief', '# Again'] });
     models.push(model);
     return model;
   });
@@ -110,6 +136,8 @@ function restrictedObject(
   };
   const indexed = vi.fn(async (_sessionId: string) => {});
   const runStore = { update: vi.fn(async () => {}) };
+  /** Work the object kept alive (`ctx.waitUntil`): the background hooks. */
+  const background: Promise<unknown>[] = [];
   const Oracle = createUserOracleDO({
     core: () => core,
     hooks: { getRoomTitle: forbidden, safetyModel: forbidden },
@@ -118,7 +146,9 @@ function restrictedObject(
   Object.defineProperty(host, 'gateway', { get: forbidden });
   Object.assign(host, {
     env: opts.env ?? {},
-    ctx: { waitUntil: vi.fn() },
+    ctx: {
+      waitUntil: vi.fn((work: Promise<unknown>) => background.push(work)),
+    },
     userDid: 'did:ixo:owner',
     ambient,
     saver: Object.assign(new MemorySaver(), {
@@ -151,7 +181,6 @@ function restrictedObject(
     sandboxArchiveConfig: forbidden,
     ready: vi.fn(async () => {}),
     markDirty: vi.fn(),
-    retainAttachmentPayloads: vi.fn(async () => {}),
   });
   const call = async (method: string, ...args: unknown[]): Promise<unknown> =>
     Reflect.apply(Reflect.get(host, method), host, args);
@@ -165,6 +194,10 @@ function restrictedObject(
     scheduler,
     indexed,
     runStore,
+    /** Settle every background job so far (and those they start). */
+    settle: async () => {
+      for (let i = 0; i < background.length; i += 1) await background[i];
+    },
   };
 }
 
@@ -174,6 +207,8 @@ function attempt(resumed: boolean) {
     abortController: new AbortController(),
     resumed,
     continuation: null,
+    modelCalls: new TurnModelCalls(),
+    reportCall: () => undefined,
   };
 }
 
@@ -183,7 +218,12 @@ describe('supplied-context turn preparation', () => {
     async (resumed) => {
       const o = restrictedObject({
         // Global tracing on: a restricted turn still gets no tracer.
-        env: { LANGSMITH_API_KEY: 'test-key', LANGSMITH_TRACING: 'true' },
+        env: {
+          LANGSMITH_API_KEY: 'test-key',
+          LANGSMITH_TRACING: 'true',
+          TRACES_API_KEY: 'ixt_w_test',
+          TRACES_ENDPOINT: 'https://traces.test',
+        },
       });
       const prepared = await o.call(
         'prepareTurn',
@@ -201,6 +241,11 @@ describe('supplied-context turn preparation', () => {
       expect(prepared).not.toMatchObject({
         config: {
           callbacks: expect.arrayContaining([expect.any(LangChainTracer)]),
+        },
+      });
+      expect(prepared).not.toMatchObject({
+        config: {
+          callbacks: expect.arrayContaining([expect.any(TurnTracer)]),
         },
       });
       expect(o.forbidden).not.toHaveBeenCalled();
@@ -254,6 +299,318 @@ describe('a complete supplied-context run', () => {
         JSON.stringify(call).includes('usage'),
       ),
     ).toBe(false);
+  });
+});
+
+describe('a turn a gate restricted to the person’s own provider', () => {
+  it('fails before any model is built when it would not run on the person’s provider', async () => {
+    const usages: TurnModelUsage[] = [];
+    const o = restrictedObject({
+      plugins: [
+        makePlugin({
+          name: 'meter',
+          onTurnUsage: (usage) => {
+            usages.push(usage);
+          },
+        }),
+      ],
+    });
+    const restricted: TurnRequest = { ...taskRequest, platformModels: 'deny' };
+    const live = {
+      runId: 'run',
+      sessionId: TASK_SESSION,
+      requestId: restricted.requestId,
+      record: { request: JSON.stringify(storedRunRequest(restricted)) },
+      buffer: { isClosed: false, push: vi.fn() },
+      abort: new AbortController(),
+      continuation: null,
+    };
+    await expect(o.call('runAttempt', live, false)).rejects.toBeInstanceOf(
+      PlatformModelsDeniedError,
+    );
+    expect(o.llmGet).not.toHaveBeenCalled();
+    expect(o.platformGet).not.toHaveBeenCalled();
+    await o.settle();
+    // No call was made and the agent was never built: no usage report.
+    expect(usages).toEqual([]);
+  });
+});
+
+/** A turn model that keeps a call record, like the platform model. */
+const RECORD: ModelCallRecord = {
+  role: 'main',
+  paidBy: 'platform',
+  requestedModel: 'openai/gpt-5.6-luna',
+  fallback: false,
+  modelFallback: false,
+  providerFallback: false,
+  promptTokens: 120,
+  outputTokens: 8,
+  costUsd: 0.0007,
+  durationMs: 15,
+  ok: true,
+};
+
+class RecordedModel extends FakeListChatModel {
+  // The fake's own `bindTools` builds a plain `FakeListChatModel`; keep this
+  // one, as the platform model's `bindTools` does.
+  override bindTools(): ReturnType<FakeListChatModel['bindTools']> {
+    return this.withConfig({});
+  }
+
+  override async *_streamResponseChunks(
+    ...args: Parameters<FakeListChatModel['_streamResponseChunks']>
+  ): AsyncGenerator<ChatGenerationChunk> {
+    yield* super._streamResponseChunks(...args);
+    yield new ChatGenerationChunk({
+      text: '',
+      message: new AIMessageChunk({
+        content: '',
+        response_metadata: { [MODEL_CALL_METADATA_KEY]: RECORD },
+      }),
+    });
+  }
+}
+
+describe('model-call reports of a run', () => {
+  it('hands each call to onModelCall once, then the attempt to onTurnUsage with the same calls', async () => {
+    const order: string[] = [];
+    const calls: ModelCallReport[] = [];
+    const usages: TurnModelUsage[] = [];
+    const o = restrictedObject({
+      model: () => new RecordedModel({ responses: ['# Brief'] }),
+      plugins: [
+        makePlugin({
+          name: 'meter',
+          onModelCall: async (call, ctx) => {
+            // Delivered in the background: the turn does not wait for it.
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            order.push('call');
+            calls.push(call);
+            expect(ctx.user.did).toBe('did:ixo:owner');
+            expect(ctx.session.requestId).toBe(taskRequest.requestId);
+          },
+          onTurnUsage: (usage, ctx) => {
+            order.push('turn');
+            usages.push(usage);
+            expect(ctx.session.runId).toBe('run');
+          },
+        }),
+      ],
+    });
+    const live = {
+      runId: 'run',
+      sessionId: TASK_SESSION,
+      requestId: taskRequest.requestId,
+      record: { request: JSON.stringify(storedRunRequest(taskRequest)) },
+      buffer: { isClosed: false, push: vi.fn() },
+      abort: new AbortController(),
+      continuation: null,
+    };
+    expect(await o.call('runAttempt', live, false)).toMatchObject({
+      status: 'finished',
+    });
+    await o.settle();
+    expect(order).toEqual(['call', 'turn']);
+    expect(calls).toEqual([
+      {
+        ...RECORD,
+        purpose: 'reply',
+        callId: expect.any(String),
+        startedAt: expect.any(Number),
+      },
+    ]);
+    expect(usages).toEqual([
+      {
+        requestId: taskRequest.requestId,
+        runId: 'run',
+        sessionId: TASK_SESSION,
+        status: 'finished',
+        calls,
+        platformCostUsd: 0.0007,
+        unpricedPlatformCalls: 0,
+      },
+    ]);
+  });
+
+  it.each([false, true])(
+    "hands the run's own billing delegation, read from its stored request, to onModelCall and onTurnUsage (resumed=%s)",
+    async (resumed) => {
+      const billing = {
+        raw: 'billing-car',
+        issuer: 'did:ixo:owner',
+        audience: 'did:ixo:oracle',
+        expiration: 2_000_000_000,
+        facts: [{ billTo: 'did:ixo:entity:0123456789abcdef0123456789abcdef' }],
+      };
+      const seen: Array<{ hook: string; billing: unknown; ucan: unknown }> = [];
+      const o = restrictedObject({
+        model: () => new RecordedModel({ responses: ['# Brief'] }),
+        plugins: [
+          makePlugin({
+            name: 'meter',
+            onModelCall: (_call, ctx) => {
+              seen.push({
+                hook: 'call',
+                billing: ctx.user.billingDelegation,
+                ucan: ctx.user.ucanDelegation,
+              });
+            },
+            onTurnUsage: (_usage, ctx) => {
+              seen.push({
+                hook: 'turn',
+                billing: ctx.user.billingDelegation,
+                ucan: ctx.user.ucanDelegation,
+              });
+            },
+          }),
+        ],
+      });
+      const runOf = (req: TurnRequest) => ({
+        runId: 'run',
+        sessionId: TASK_SESSION,
+        requestId: req.requestId,
+        // What a restarted object reads back from the run row.
+        record: { request: JSON.stringify(storedRunRequest(req)) },
+        buffer: { isClosed: false, push: vi.fn() },
+        abort: new AbortController(),
+        continuation: null,
+      });
+      await o.call(
+        'runAttempt',
+        runOf({ ...taskRequest, billingDelegation: JSON.stringify(billing) }),
+        resumed,
+      );
+      await o.settle();
+      // A resumed attempt continues from the checkpoint; this object's
+      // saver holds none, so it makes no call but still reports its usage.
+      const hooks = resumed ? ['turn'] : ['call', 'turn'];
+      expect(seen.map((s) => s.hook)).toEqual(hooks);
+      for (const s of seen) {
+        expect(s.billing).toEqual(billing);
+        // The person's own delegation is not the billing one.
+        expect(s.ucan).not.toMatchObject({ raw: 'billing-car' });
+      }
+
+      // The next run of the same person, billed to another team (a queued
+      // run started after this one): its hooks see its own delegation.
+      seen.length = 0;
+      const other = {
+        ...billing,
+        raw: 'billing-car-other',
+        facts: [{ billTo: 'did:ixo:entity:ffffffffffffffffffffffffffffffff' }],
+      };
+      await o.call(
+        'runAttempt',
+        runOf({ ...taskRequest, billingDelegation: JSON.stringify(other) }),
+        resumed,
+      );
+      await o.settle();
+      expect(seen.map((s) => s.hook)).toEqual(hooks);
+      for (const s of seen) expect(s.billing).toEqual(other);
+
+      // The next run of the same person, without one: neither hook sees it.
+      seen.length = 0;
+      await o.call('runAttempt', runOf(taskRequest), resumed);
+      await o.settle();
+      expect(seen.map((s) => s.hook)).toEqual(hooks);
+      for (const s of seen) expect(s.billing).toBeUndefined();
+    },
+  );
+});
+
+describe('LangChain tracing switches in process.env', () => {
+  // workerd fills `process.env` from the Worker's vars and secrets.
+  const ENV = {
+    LANGSMITH_TRACING: 'true',
+    LANGCHAIN_TRACING: 'true',
+    LANGSMITH_TRACING_V2: 'true',
+    LANGCHAIN_TRACING_V2: 'true',
+    LANGSMITH_API_KEY: 'env-key',
+    LANGSMITH_TRACED_DIDS: 'did:ixo:someone-else',
+  };
+  const tracerNames = (manager: CallbackManager | undefined): string[] =>
+    (manager?.handlers ?? [])
+      .map((handler) => handler.name)
+      .filter((name) => name === 'langchain_tracer');
+
+  it('are removed, so neither a restricted turn nor an unlisted user’s turn is traced', async () => {
+    Object.assign(process.env, ENV);
+    // What reached LangSmith's default endpoint (its `/info` answers `{}`,
+    // so uploads are not gzipped).
+    const uploaded: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        if (request.url.includes('smith.langchain.com'))
+          uploaded.push(await request.text());
+        return Response.json({});
+      },
+    );
+    const sent = (text: string) => uploaded.some((body) => body.includes(text));
+    try {
+      // What the switches do: core attaches its own tracer to a run that
+      // carries none, and it uploads.
+      expect(tracerNames(CallbackManager.configure())).toEqual([
+        'langchain_tracer',
+      ]);
+      await new FakeListChatModel({ responses: ['control-reply'] }).invoke(
+        'hi',
+      );
+      await vi.waitFor(() => expect(sent('control-reply')).toBe(true), {
+        timeout: 5_000,
+      });
+
+      removeLangChainTracingSwitches();
+      for (const name of LANGCHAIN_TRACING_SWITCHES)
+        expect(process.env[name]).toBeUndefined();
+      expect(tracerNames(CallbackManager.configure())).toEqual([]);
+
+      // A restricted turn, start to finish.
+      const o = restrictedObject();
+      const outcome = await o.call(
+        'runAttempt',
+        {
+          runId: 'run',
+          sessionId: TASK_SESSION,
+          requestId: taskRequest.requestId,
+          record: { request: JSON.stringify(storedRunRequest(taskRequest)) },
+          buffer: { isClosed: false, push: vi.fn() },
+          abort: new AbortController(),
+          continuation: null,
+        },
+        false,
+      );
+      expect(outcome).toMatchObject({ status: 'finished' });
+      // A turn of a user the allowlist does not name, on an oracle that
+      // traces selectively (its `LANGSMITH_TRACING` is not set; a switch the
+      // runtime does not read is): the runtime attaches no tracer, and
+      // nothing else does.
+      const tracing = resolveLangsmithTracing({
+        userDid: 'did:ixo:owner',
+        client: 'portal',
+        env: langsmithEnvFromWorkerEnv({
+          LANGSMITH_API_KEY: ENV.LANGSMITH_API_KEY,
+          LANGSMITH_TRACED_DIDS: ENV.LANGSMITH_TRACED_DIDS,
+          LANGCHAIN_TRACING_V2: 'true',
+        }),
+      });
+      expect(tracing.callbacks).toBeUndefined();
+      await new FakeListChatModel({ responses: ['unlisted-reply'] }).invoke(
+        'hi',
+        { metadata: tracing.metadata },
+      );
+      // Longer than the tracing client's batch timer, which sent the
+      // control run above.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect(sent('# Brief')).toBe(false);
+      expect(sent('Only authorized text')).toBe(false);
+      expect(sent('unlisted-reply')).toBe(false);
+    } finally {
+      for (const name of Object.keys(ENV)) delete process.env[name];
+      vi.unstubAllGlobals();
+    }
   });
 });
 

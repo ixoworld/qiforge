@@ -11,7 +11,8 @@ graph LR
     Shell -->|per user DID| UserDO[UserOracleDO × N users]
     Matrix[(Matrix homeserver)] <-->|/sync, E2EE| Gateway[MatrixGatewayDO × 1]
     Gateway -->|decrypted turn| UserDO
-    UserDO -->|reply / media| Gateway
+    UserDO -->|reply / media events| Gateway
+    UserDO -->|media upload + download, plugin device| Matrix
     UserDO -->|export .db.gz| Owner[User-owned file in the IXO VFS]
 ```
 
@@ -46,6 +47,16 @@ writes about 5 chunk rows instead of 30–80 page rows.
 The object runs the agent turn (LangChain `createAgent`) and streams SSE
 straight from the object. It is single-threaded, which replaces the Node
 runtime's per-user ref-counting, busy-timeouts and cron locks outright.
+
+**Turn gate.** Before anything of a turn exists (run, stored message, room
+mirror, Matrix ledger entry, file read, model call), on every entry (Portal,
+Matrix direct and group rooms, task runs, channel messages, notices and
+events), every plugin's `gateTurn(ctx)` may refuse it
+(`src/core/turn-gate.ts`): concurrently, first refusal in plugin order, each
+bounded by its plugin's `turnGate` time limit and failing open unless the
+plugin declares `closed`. A Portal request gets the refusal's HTTP status, a
+Matrix room a notice, a channel request `turn_refused`, a task run is skipped.
+See [usage-metering](usage-metering.md).
 
 **Request admission.** Before the agent is prepared, a turn is offered to
 every plugin's `getRequestAdmission(ctx)`, in the order the plugins were
@@ -87,15 +98,44 @@ transcripts), session titles and memory indexing read the message through
 note off again. A supplied-context task's input gets no note, so it stays
 exactly as supplied.
 
+**Who the user is.** Right after the date (and the current entity, when
+one is selected) the system prompt carries a `## Who you are talking to`
+section (`renderUserIdentity`, `src/core/user-identity.ts`): the DID the
+user's delegation proved, the IXO account address that DID names
+(`ixoAddressOf`: the suffix of a `did:ixo:ixo1…` DID, validated with
+`IxoAddressSchema`) as their wallet on the `NETWORK`, to use for their
+balances, claims and transfers unless they name another and over anything
+recalled about their address. A `did:key:` or `did:web:` user is told they
+have no IXO account address and that the model asks for one before reading
+balances or claims. The last bullet names the oracle itself (`ORACLE_DID`,
+plus `ORACLE_ENTITY_DID` when it is set and differs), says the domain context
+describes the oracle, never the user, and that these DIDs are never given as
+the user's; the domain-context guidance opens with the same rule. A DID is
+printed only when it matches `did:<method>:<id>` (lower-case method, at most
+200 URL-safe characters in the id); anything else, such as a value with a
+backtick or a line break, is printed as `unrecognised DID`. Every value is
+fixed for the user's object, so the section stays inside the prompt cache;
+nothing per-turn (balances, chain state) is ever put in it. Sub-agents get
+the same section appended to their own prompt, ahead of the domain-context
+block.
+
 **First-turn user context.** When the memory engine is configured, a
 conversation's first turn is pre-loaded with the user's memory: the object
 starts one `POST /search-enhanced-batch` as soon as the turn's room is known
 (`UserContextFetcher`, `src/memory/user-context-fetcher.ts`), so it overlaps
 the preferences read, the attachments and the capability router (request
 admission runs before the build and is not part of that overlap), and awaits
-it for at most `USER_CONTEXT_PREFETCH_CAP_MS`. The result is written to the
+it for at most `USER_CONTEXT_PREFETCH_CAP_MS`. Like every memory-engine
+request it names the oracle's domain entity (`x-oracle-entity-did`, and the
+queries' `oracle_dids`), which the engine keys every memory space by
+([memory engine contract](configuration.md#memory-engine-contract)); without
+`ORACLE_ENTITY_DID` nothing is fetched. The result is written to the
 thread's `userContext` channel once, on first contact, and rendered by the
-prompt composer. A thread's context is stable for the thread's life: later
+prompt composer. The block is capped at 2,000 characters. Past that it fills
+kind by kind, facts first, then entities, topic clusters and raw episodes, one
+line from every bucket in turn, so no bucket waits behind an earlier one's list
+and a raw episode only takes room nothing else wants. A thread's context is
+stable for the thread's life: later
 turns never wait and never adopt a cached or refreshed answer, they only
 refresh the room's cache in the background, which the next session of the
 user benefits from. Matrix group rooms never prefetch (the reply goes to
@@ -106,19 +146,100 @@ built once per isolate and shared by every turn of every user, so they hold
 no request-time data. A turn's request-time tools are returned to that turn
 only, and `load_capability` lists the tools of the turn that calls it.
 
+**What a turn pays for, and when it may change.** Three measured facts on
+`openai/gpt-5.6-luna` shape everything from here to capability expiry: any
+change to the tool list or the system message leaves the next call with 0
+cached tokens (Amazon Bedrock and OpenAI routes alike); a cold token costs
+12.5 times a cached one ($0.25/M against $0.02/M); and messages appended at the
+tail keep the cache, which lives 20 to 35 minutes idle. So the runtime keeps the
+first call small, changes the prefix as rarely as it can, and saves its changes
+for a cold turn: a new thread, or one quiet for `CONTEXT_CACHE_COLD_MS`, where
+the miss has already happened.
+
+| Mechanism             | What it does                                                              | Where a change lands                                                                                          |
+| --------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Selective discovery   | Binds few tools on every call; the catalogue in the prompt names the rest | Nothing per thread: the catalogue does not depend on what is loaded                                           |
+| `load_capability`     | The model loads what it needs; the tools stay until expiry                | One tool-list change; usage and guide in the load result, at the tail                                         |
+| Capability gate       | A call to a hidden tool loads its plugin instead of running               | The same as `load_capability`                                                                                 |
+| Capability router     | A load made before the first model call, saving the round trip            | The same, once, with usage in a note on the turn's message; free on a cold turn, so a warm turn asks for more |
+| Operating guides      | In the system prompt from a cold turn on; at the tail until then          | The system message only on a cold turn                                                                        |
+| Capability expiry     | Unloads what the last turns did not touch                                 | Only on a cold turn                                                                                           |
+| Stale result trimming | Stubs old tool results (`context-guard.ts`)                               | Only on a cold turn                                                                                           |
+
+```mermaid
+stateDiagram-v2
+    NotLoaded --> LoadedTail: warm turn, a load or a preload (one tool-list change, guide at the tail)
+    NotLoaded --> LoadedPrompt: cold turn, a preload (no extra miss, guide in the prompt)
+    LoadedTail --> LoadedPrompt: cold turn, still in use
+    LoadedTail --> NotLoaded: cold turn, idle
+    LoadedPrompt --> NotLoaded: cold turn, idle
+```
+
 **Capability gate.** On-demand plugin tools and sub-agents are bound at
 build time but hidden from the model until the thread has loaded their plugin
-(`load_capability`) or the turn preloaded it. The gate
+(`load_capability`, the capability router or the gate itself). The gate
 (`src/core/middlewares/capability-gate.ts`) applies the same rule on both
 sides of the model: it trims the tools each model request advertises, and it
 checks every tool call before it runs. A call to a hidden tool (named from
-an earlier thread, guessed, or planted by injected text) is not executed: it
-is answered with an error tool message naming the capability to load, and
-logged as `[CapabilityGateMiddleware] refused a call to <tool>`. The check
-reads the graph state the tool node runs with, so a load from an earlier step
-of the run counts and a `load_capability` in the same model response as the
-call does not. The repetition guard lets the same call through again after a
-refusal, since the tool never ran.
+an earlier thread, guessed, or planted by injected text) is not executed,
+whatever its effect: the model has not seen the tool's schema. The gate
+answers with an error tool message and loads the capability on that call
+(`loadedPlugins`, the same update `load_capability` makes), so the tool is in
+the model's list on its next step, with the plugin's usage and operating guide
+in the message, and the refusal costs one step instead of two. It is logged as
+`[CapabilityGateMiddleware] refused a call to <tool> and loaded capability
+<plugin>`; loading grants nothing `load_capability` would not. The check reads
+the graph state the tool node runs with, so a load from an earlier step of the
+run counts and a `load_capability` in the same model response as the call does
+not. The repetition guard lets the same call through again after a refusal,
+since the tool never ran.
+
+**Selective discovery.** What the model has in hand on the first call of a
+turn is decided per tool, by `effectiveToolVisibility`
+(`src/core/manifest.ts`): the tool's own `visibility`, else the manifest's
+`onDemandTools`, else the plugin's `visibility`. `onDemandTools` holds tools
+back inside an `always` plugin: the plugin keeps its Tier-1 entry and its other
+tools, the listed names wait for `load_capability` with the plugin's name, and
+the names are matched at request time, so MCP-sourced tools can be listed with
+their upstream text untouched. A host undoes it with `manifestOverrides: {
+memory: { onDemandTools: [] } }`, and a manifest `visibility` set through
+`manifestOverrides` applies to everything the plugin does not list.
+
+The bundled split, for an oracle with these plugins enabled: bound on every
+call are `memory-engine__search_memory_engine`, `memory-engine__add_memory`,
+`list_oracle_documents`, `search_skills`, the meta-tools, `read_result`, the
+two domain tools on an observe turn, and whatever the host keeps `always`.
+`memory` holds back `add_oracle_knowledge`, `add_oracle_document`,
+`delete_oracle_document`, `delete_episode`, `delete_edge` and `clear`;
+`skills` holds back `list_skills`; `user-preferences` holds back
+`set_user_preferences` and keeps its Tier-1 entry, because a preference that
+is not saved fails silently. `sandbox` (including `load_skill` and the skill
+authoring tools) and `vfs` (including `vfs_search` and `vfs_read`) are wholly
+on-demand. `refresh_domain_context` stays bound: domain tools belong to no
+plugin, so nothing can load them.
+
+The system prompt names everything that can be loaded in `## On-demand
+capabilities` (`renderTier1`), one line per plugin from `manifest.brief`
+(a clipped `summary` for a plugin with none), so reaching a capability takes
+one `load_capability` and no `list_capabilities`. A plugin is listed when it
+has an `on-demand` tool or sub-agent this turn, or when the user's
+authorization lacks what it `requires`, marked as such, so a load can say what
+is missing. The list does not depend on what the thread loaded. That is
+deliberate: on `openai/gpt-5.6-luna` (OpenRouter, both the Amazon Bedrock and
+the OpenAI endpoints, measured Nov 2026) any change to the tool list, at any
+position, and any change inside the system message, tail included, leaves the
+next call with 0 cached tokens, while a change of the later messages does not.
+So a load costs one uncached call, tool order does not affect that, and
+nothing about loaded plugins goes in the system prompt except operating guides.
+
+`load_capability` returns the tool names, not their descriptions (the
+definitions reach the model in its tool list on the next step), the plugin's
+`summary`, `whenToUse`, `whenNotToUse` and `examples`, and its operating guide
+unless the plugin is `always` visible. A plugin with nothing left to load comes
+back as a no-op entry (`alreadyAvailable: true`, the tool names, a note saying
+to call them directly), including a repeat load in the same turn. Every name is
+judged before any is loaded: an unknown or `silent` name comes back as a
+`refused` entry naming what can be loaded, and the rest of the batch loads.
 
 **Plugin requirements.** Loading is discovery; authorization comes from the
 user's delegation to the oracle. A manifest may declare `requires: [{
@@ -156,7 +277,8 @@ Without the grant each already contributed no tools, as its mint failed; now
 the model is told why. The rest declare nothing: the vfs plugin proves
 through its own `ixo:filesystem` delegation from the UCAN store, skills
 fall back to public capsules without `ixo:skills`, and the others call no
-UCAN-guarded service.
+UCAN-guarded service — ixo-chain, for one, reads only public chain data
+(the chain REST gateway and Blocksync; [chain-tools](chain-tools.md)).
 
 **Admin-plane tools.** A tool is on the `orchestration` plane unless its
 author marks it `plane: 'admin'` (`tool(handler, { …, plane: 'admin' })`).
@@ -181,19 +303,15 @@ manifest `examples` naming a withheld tool from the Tier-1 prompt and the
 `load_capability` result. A plugin that contributed tools or sub-agents and
 is left with none is treated like one whose `requires` are unmet — out of
 the prompt, refused by `load_capability` (which answers exactly as for an
-unknown name and loads nothing), void as a router preload — except that it
-is hidden outright: `list_capabilities` never lists it, not even as
-`unavailable`, and the capability router is not offered it. A call naming a
+unknown name and loads nothing), not offered to the capability router —
+except that it is hidden outright: `list_capabilities` never lists it, not even
+as `unavailable`. A call naming a
 withheld tool is refused by the gate ("not available in this
 conversation", logged `refused a call to <tool>: an admin tool …`), and
 `wrapPluginTool` checks the capability once more right before the handler
 (`requireToolPlane`), so a host that binds an admin tool past the turn's
 filtering still cannot run it; the editor's inner content agent, which calls
-its tools' handlers directly, applies the same check. The router decides
-before the turn's request-time tools are collected, so it judges from the
-boot-time tools (`bootHiddenPlugins`): it may skip a plugin that only its
-request-time tools would make usable, and a preload of a plugin the build
-then hides is dropped.
+its tools' handlers directly, applies the same check.
 
 The delegation every one of these checks reads is the one the **user**
 issued to the oracle (the request's, or on a Matrix turn the stored one;
@@ -209,37 +327,131 @@ action guard still applies to an admin tool's real-world effect).
 
 **Capability router.** Loading a plugin with `load_capability` costs a
 model round trip. With `CAPABILITY_ROUTER=on` the turn build
-(`prepareTurn`) first evaluates the shared `capabilityRouteDecision`
-(`src/core/capability-router.ts`) over the user's message and the on-demand
-plugins the thread has not loaded — leaving out every plugin whose
-`requires` the turn's delegation does not grant, and computing the hidden
-plugins only when it actually evaluates — and hands the routed plugin to
-`createMainAgent` as `preloadedPlugins`. The gate admits its tools and tool
-handlers see it in `ctx.loadedPlugins` for that turn only: the preload is
-never written to the checkpointed `loadedPlugins` channel, which stays the
-monotonic record of what `load_capability` loaded. The router fails open — a
-missing provider, an ambiguous multi-provider configuration (no route or
-default for `runtime.route-capabilities`), a timeout or a malformed verdict
-preloads nothing and warns
-`[capability-router] … status=fallback reason=<error name>`; a preload logs
-`[capability-router] request=… preloaded=[…] candidates=<n>`. `shadow` runs
-the same evaluation under `waitUntil` without awaiting it, logs
-`[capability-router-shadow] … wouldPreload=[…] calibrationProfile=<profile id>`
-(the provisional calibration profile whose threshold decided the verdict),
-and after the turn compares
+(`createMainAgent`, through `MainAgentArgs.routeCapabilities`) evaluates the
+shared `capabilityPreloadDecision` (`src/core/capability-router.ts`) after it
+has collected the turn's tools, over the user's message, the thread's latest
+visible turns and what a `load_capability` could load right now: the catalogue
+of the prompt minus what is loaded. That offers an `always` plugin with
+`onDemandTools` until they are loaded, and never a plugin with nothing left to
+load this turn, one whose `requires` the delegation does not grant, one the
+tool planes left with nothing, or one whose manifest says `routable: false`.
+`memory` does: recall and saving are always bound, and on the first full lab run
+none of its 31 preloads was used. So does `editor`, which an open document loads
+by itself. Both stay in the catalogue, one `load_capability` away.
+
+A preload is a normal load. It goes into the turn's graph input
+(`MainAgentBuildResult.stateUpdate`), so the gate reads it from
+`state.loadedPlugins`, the tool list changes once and stays until a cold turn
+unloads the plugin, and `load_capability` answers it as a no-op. What that call
+would have returned goes in a note on the turn's message (see Operating
+guides). It costs the miss a `load_capability` would and saves the extra call.
+A plugin the router
+misses is still one `load_capability` away, and a resumed attempt does not
+route: it keeps what the run started with.
+
+Which turns preload is a matter of what a wrong one costs. On a cold turn the
+prefix is being paid for anyway, so a wrong preload costs its tools and usage
+and the calibrated threshold applies (0.7, `CAPABILITY_ROUTER_COLD_THRESHOLD`).
+On a warm turn it costs a full cache
+miss, about 11 times the one cached round trip a right one saves, so a preload
+needs a score of `CAPABILITY_ROUTER_WARM_THRESHOLD` (default 0.8; above 1 the
+router does not evaluate on a warm turn at all). Both are provisional. Over
+two full lab runs (372 turns) preloads scored 0.6 to 0.7 were used 10 times in
+43, 0.7 to 0.8 10 in 19, 0.8 to 0.9 25 in 30 and above 0.9 83 in 83. A wrong
+preload also steers: its usage note sits on the user's message, and a model
+handed the library's tools searched the library for the oracle's handbook
+before the memory search it already had. They have not been measured on real
+traffic.
+
+A preload does not cost the first call a shared cache prefix. With Companion's
+model (`openai/gpt-5.6-luna`, then served by Amazon Bedrock through OpenRouter) every
+cached read in both lab runs, 490 of them, covered a whole earlier request
+(everything but its last two tokens): the previous call of the turn, or the
+same question asked again. None covered part of one, so the first call of a new
+session is cold whatever its tool list, and a changed tool list misses even
+when the old tools lead it (17 of 17 within-turn changes). Ordering tools or
+prompt sections for a shared prefix pays only on a provider that caches
+partial prefixes.
+
+The Decision asks one yes/no question per candidate, so a message that needs
+two plugins preloads both and plain chat scores low everywhere, with no
+separate "needs a tool?" question. Each candidate is described by its
+manifest `summary` plus its `whenToUse` lines: the threshold
+(`CAPABILITY_PRELOAD_CALIBRATION_PROFILE`, provisional) only holds for
+descriptions that name what a plugin does, so a plugin that is hard to route
+needs a better `whenToUse`, not a lower threshold. The recent turns are the
+last four visible ones, cut to 300 characters each, read from a bounded
+number of rows (`listRecentThreadMessages`, `recentTurnTexts`). Only what the
+user sees in the transcript counts (`visibleToUser`, the transcript's own rule,
+so never the extracted text of an attached file), without summaries, and it
+goes to the Decision provider with the message. Candidates past the 16-question limit of one Decision are evaluated
+in parallel batches. The evaluation budget is one second.
+
+The router fails open — a missing provider, an ambiguous multi-provider
+configuration (no route or default for `runtime.route-capabilities`), a
+timeout or a malformed verdict preloads nothing and warns
+`[capability-router] … status=fallback reason=<error name>`; recent turns
+that cannot be read warn `status=degraded` and the message routes alone.
+Every evaluated turn logs
+`[capability-router] request=… mode=on status=ok|none preloaded=[…] top=<name:score,…> threshold=<profile|n> candidates=<n> recentTurns=<n> latencyMs=<n>`
+(names and scores, never message text), so the threshold can be refitted from
+real traffic. `shadow` runs the same evaluation, with the threshold the turn
+would use, under `waitUntil` without awaiting it, logs
+`[capability-router-shadow] … top=… wouldPreload=[…] threshold=<profile|n> calibrationProfile=<profile id or ->`
+(the provisional calibration profile whose threshold decided the verdict, `-`
+on a warm turn, whose threshold no profile backs), and after the turn compares
 the prediction with what the turn actually loaded (`agree=<bool>`).
 
-**Operating guides.** A plugin's working rules (`OraclePlugin.operatingGuide`,
-plain markdown starting at a `###` heading) are never part of the manifest,
-the Tier-1 capability block or `list_capabilities`. The system prompt
-carries the guides of the plugins in use when the turn starts — loaded on
-the thread (the checkpointed `loadedPlugins`) or `always` visible — that
-are not `silent` and that the user's delegation can use. A one-turn router
-preload does not change the system prompt (it would enter it and leave it
-again on the next turn, breaking the prompt cache); `load_capability`
-returns the guide instead, for a plugin it loads now and for one the router
-only preloaded, at most once per turn however often the plugin is loaded.
-A plugin loaded mid-turn has its guide in the prompt from the next turn on.
+**Operating guides and usage.** A plugin's working rules
+(`OraclePlugin.operatingGuide`, plain markdown starting at a `###` heading) are
+never part of the manifest, the Tier-1 capability block or `list_capabilities`.
+Its usage is the manifest's `summary`, `whenToUse`, `whenNotToUse` and
+`examples`. The model has both when it first uses the tools, and the system
+message does not change for them on a warm turn
+(`src/core/operating-guides.ts`):
+
+- The system prompt carries the guides of `always` plugins, and those of the
+  plugins recorded in the graph's `promptGuides` channel. That record is set on
+  a cold turn to what is loaded then, the turn's preloads included, and held
+  until the next one. A thread from before the record counts as carrying what
+  it had loaded.
+- Usage, and a guide outside the prompt, go at the tail of the messages: in the
+  result of `load_capability` or of the gate's refusal, or, when nothing called
+  a load (a router preload, the editor context), in a note on the turn's
+  message holding what `load_capability` would have returned. The model reads
+  the note; everything that reads the person's own words takes it off again
+  (`userContent`, `turn_guide_note`). This holds on a cold turn too: only a
+  guide goes in the prompt, so a preload's usage is on the message either way.
+- The graph's `capabilityUsage` channel records which plugins the thread's
+  messages carry, so a turn knows without reading them. A load adds to it, a
+  cold turn drops what it unloaded, and a summary replaces it with what the
+  messages it kept still carry (their `capability_usage` kwarg); the next turn
+  sends the rest again in a note. The context guard does not prune or stub a
+  load result while its plugin is loaded, so after a cold turn a guide can
+  stand both in the prompt and in its load result.
+
+Between a summary that fires mid-turn and the next turn the model can be left
+without what it was given in that turn's history; the note restores it on the
+next turn.
+
+**Capability expiry.** A loaded plugin's tools and guide go out with every
+model call. On a turn that opens after `CONTEXT_CACHE_COLD_MS` of quiet, the
+object reads the thread's messages and drops the plugins none of the last
+`CONTEXT_PLUGIN_IDLE_TURNS` turns touched, from the tool list, the guides and
+what handlers see as loaded, and writes the same change to the channel
+(`src/core/capability-expiry.ts`). A warm thread never loses a plugin: any
+change to the tool list or the system prompt drops the provider's whole cached
+prefix, which costs more than the plugin's tools cost at the cached price. The
+gate's refusal tells the model to load it again. A preload is idle like any
+other plugin: on a thread with at least `CONTEXT_PLUGIN_IDLE_TURNS` finished
+turns, a wrong one leaves on the next cold turn if none of the last turns used
+it, however recently it loaded. A resumed attempt keeps what the run started
+with, and the editor stays while its context is active.
+
+A cold turn is a turn on a new thread or one that opens at least
+`CONTEXT_CACHE_COLD_MS` after the thread's last checkpoint. The context guard's
+stale line reads the time between two turn openings instead, so after a very
+long turn the two can disagree; it never affects a loaded plugin's load result.
 
 ### `MatrixGatewayDO` — one per oracle
 
@@ -260,8 +472,8 @@ an E2EE Matrix bot on Workers:
   outbox that survives restarts, poison-row eviction after three hung
   attempts;
 - resumable catch-up of rooms that had events while the bot was down;
-- invite handling, room upgrades, hot-room memory bounds, the idle recycle
-  and the one-time-key conflict detector.
+- invite handling, room upgrades, hot-room memory bounds, an opt-in idle
+  recycle (off in the gateway) and the one-time-key conflict detector.
 
 The subclass adds only what is specific to the oracle:
 
@@ -319,7 +531,11 @@ migrate a deployment between layouts is in
 
 The Durable Object only ever holds a **working copy**. The durable file the
 user owns is `/.oracles/<oracleDid>/state.db.gz` in the user's IXO VFS — the
-system of record.
+system of record. qiforge's own state stays under the agent account's folder
+(`/.oracles/<ORACLE_DID>/`). The Memory Engine keeps its own owner copy of the
+user's memory beside it, keyed by the oracle's domain entity:
+`/.oracles/<ORACLE_ENTITY_DID>/memory.tar.gz` (the engine writes and restores
+it; the runtime never touches it).
 
 - **One delegation, no other grant channel.** Every VFS request is a
   single-use invocation minted from the delegation the user deposited for
@@ -357,7 +573,11 @@ system of record.
   only when it holds no turns. The exact rules are in
   [operations → user objects](operations.md#user-objects-and-the-owner-copy).
 - Blobs are gzipped per row (`sqlite/blob-codec.ts`; gzip magic detected on
-  read, so uncompressed legacy rows coexist) and a background compactor
+  read, so uncompressed legacy rows coexist) with node:zlib's one-shot
+  `gzipSync` / `gunzipSync`, never a `CompressionStream` per row: a stream
+  keeps its zlib state outside the JS heap until it is collected, and a
+  turn opens one per message row, which cost a few-hundred-message thread
+  tens of MiB of the isolate's 128 MB. A background compactor
   rewrites and `VACUUM`s files imported from the Node runtime, one
   transaction per step of at most 300 rows and 8 MiB of blobs
   (`COMPACT_STEP_MAX_BYTES`; a step always takes at least one row). A step
@@ -383,6 +603,15 @@ system of record.
   rewrote the latter); the one query that used the former runs the same
   `thread_id` search on a remaining index. A Node-written `.db` loads here; a compressed file
   is no longer readable by the Node runtime.
+- **Pending writes keep their task path.** `putWrites` stores the path
+  LangGraph gives each task (`writes.task_path`), and a checkpoint's
+  pending writes are returned in `writesSortKey` order
+  (`task_path, task_id, idx`), sorted in JS with LangGraph's comparator,
+  as the upstream savers do. Migration 004 adds the column with
+  `ADD COLUMN … DEFAULT ''`, which changes only the schema entry, so it
+  costs the same on any file at object start-up; rows written before it
+  read with path `''` and sort first, by task id, which is the order the
+  previous code returned them in.
 
 ### R2 page tier
 
@@ -558,7 +787,9 @@ the tool boundary, so the checkpoint and the transcript carry the capped
 text and the whole text is kept for 24 h in `tool_results` or R2
 ([context budgets](operations.md#turns-context-budgets)); and a turn cut
 off by an isolate reset resumes from its checkpoint without repeating a
-write tool ([durable runs](operations.md#turns-durable-runs)).
+write tool, and without re-running any tool call of the interrupted step
+that had already returned: each call is its own graph task whose result is
+checkpointed when it returns ([durable runs](operations.md#turns-durable-runs)).
 
 ## Object lifetime and cost
 
@@ -681,8 +912,9 @@ Future improvements, in the order they pay off:
 4. **Shorter loaded time per turn.** The model wait is billed as loaded
    time. Long tool chains belong in sub-agents, and after-turn work (titles,
    history indexing) should not extend the tail. The summary is written by
-   the turn's own model (the `summarizer` role), at 60% of its window, so on
-   a large window it runs rarely but each call reads a large history.
+   the turn's own model (the `summarizer` role), at 60% of its window and
+   at most 200,000 tokens, so on a large window it runs rarely but each call
+   reads a large history.
 5. **Resident task holders.** A recurring task keeps its user's working copy
    resident; once task users are a large share of storage, a lighter
    representation for idle-but-scheduled users (the R2 tier again, or a
@@ -751,6 +983,27 @@ and an object stops hibernating or a request dies with an opaque error.
   no-op store instead. Tools register cleanups with `RuntimeContext.onTurnEnd`. With debug
   routes on, `GET /debug/realtime` → `pendingTimers` lists every live timer
   with its creation stack.
+- **Gateway work starts from a fresh invocation.** Cloudflare refuses a call
+  once a chain of Worker and Durable Object invocations has looped back into
+  the Workers runtime 16 times ("loop limit", error 1019; the refusal reads
+  `Subrequest depth limit exceeded. This request looped back into the
+Workers runtime too many times.`). Each DO RPC, service-binding call and
+  fetch to a Worker-backed host (OpenRouter, the memory engine, other IXO
+  Workers) spends one; a Matrix homeserver fetch does not. A Durable
+  Object's outgoing calls are charged to its **newest** in-flight incoming
+  request, whatever code makes them (workerd `IoContext::getIoChannelFactory()`
+  → `getCurrentIncomingRequest()`), and an object with work pending keeps its
+  last request current until the next arrives. The gateway and the user
+  objects call each other, so without care their budgets ratchet down about
+  four hops per Matrix turn until the turn's model and gateway calls are
+  refused. Rule: work another object hands to the user object (a room turn,
+  closing a status card, a group summary) first waits for an alarm
+  invocation of the user object (`src/do/fresh-invocation.ts`) — the alarm
+  is the object's only top-level event and carries the full budget. Any new
+  gateway → user RPC whose handler calls out again must go through the same
+  gate; never call back into the caller from inside its own request chain
+  when the work can be handed over instead. See
+  [operations](operations.md#turns-the-loop-limit).
 - **No MCP client may outlive a call.** A streamable-HTTP MCP client keeps a
   server→client stream open for as long as it exists, which counts as
   in-flight I/O: the object never hibernates and is billed around the
@@ -765,13 +1018,43 @@ and an object stops hibernating or a request dies with an opaque error.
   180 s, memory 420 s, Firecrawl 120 s. Every upstream call also races our
   own always-cleared timer (`src/plugins/mcp-call-timeout.ts`), which
   closes the client when it fires.
+- **Nothing that needs a request at module scope.** Global scope forbids I/O,
+  timers and random values, and workerd before 1.20260825 (wrangler before
+  4.126) also refused `new AbortController()`, whatever the compatibility date.
+  The Workers test pool evaluates modules inside a request, so `pnpm test`
+  passes either way; only a real boot (`wrangler dev`, the e2e drills) shows it.
+- **A tool result reaches the model once.** `@langchain/mcp-adapters` hands a
+  plugin a result's content only: one text block is a plain string, and
+  `structuredContent` and `_meta` stay in the tool's artifact, which a
+  plugin's call never receives. Every plugin connects through
+  `mcpAdapterConfig` (`src/plugins/mcp-tool-adapter.ts`), whose
+  `afterToolCall` hook `keepStructuredContent` (`src/core/mcp-result.ts`)
+  leaves a text that is a copy of the structured value alone, adds the
+  structured value as a second text block beside a text that says something
+  else, and gives a result without content its structured value as JSON.
+  The model never sees `_meta`. Every other block becomes text, because the
+  Chat Completions API takes only text in a tool message: a resource link
+  as its address, an image, audio clip or embedded file as a line naming
+  its kind and mime type, never its data.
+- **MCP servers are connected in legacy mode, Streamable HTTP only.**
+  `mcpAdapterConfig` sets `mode: 'legacy'`: the servers speak the 2025
+  protocol, the default `auto` mode would send a `server/discover` probe
+  before every connect (and plugins connect per turn or per call), and
+  legacy mode offers the server no elicitation, so no tool can pause a run
+  to ask the user. `automaticSSEFallback: false` makes a 4xx at connect (an
+  expired token, a 403, a 429) fail on the first request instead of being
+  retried over SSE. Tool names keep their upstream form, bare or
+  `<server>__<tool>`.
 - **Never store the global `fetch`.** workerd rejects `fetch` called with a
   foreign `this` ("Illegal invocation"). Wrap it:
   `(input, init) => globalThis.fetch(input, init)`. matrix-js-sdk clients
   and the BYO reachability probe both went through this.
-- **No code generation from strings.** The MCP SDK's default Ajv validator
-  compiles schemas to code, which workerd forbids; the repo patches
-  `@langchain/mcp-adapters` (`patches/`) to use the cfworker validator.
+- **No code generation from strings.** Ajv compiles schemas to code, which
+  workerd forbids. `@modelcontextprotocol/client` picks its JSON Schema
+  validator by export condition: the `workerd` condition (set by wrangler and
+  the Workers test pool) selects the cfworker validator, which validates tool
+  arguments and `outputSchema` results without generating code; Node gets
+  Ajv. `src/core/mcp-result.test.ts` checks which one answers inside workerd.
   jsdom needs `node:vm`, so the editor plugin aliases it to a linkedom shim.
 - **Typed errors do not cross the DO RPC boundary.** The caller gets a plain
   `Error` with only the message, so owner-copy failures travel as a JSON
@@ -795,9 +1078,9 @@ and an object stops hibernating or a request dies with an opaque error.
   evicted first).
 
 - **An `AbortSignal` cannot cross a Durable Object RPC.** A deadline the
-  other object must honour travels as a number (`timeoutMs`), and a caller
-  that reads a stream stops the far side by cancelling the stream (the
-  Matrix media downloads do both).
+  other object must honour travels as a number (`timeoutMs`, as the
+  gateway's `eventMediaInfo` lookup takes it), and a caller that reads a
+  stream stops the far side by cancelling the stream.
 
 ### What the shell relies on from `@ixo/ucan`
 
@@ -825,9 +1108,10 @@ depend on:
   caches a valid invocation's verdict per isolate, keyed by the token's
   SHA-256, until the invocation expires (a delegation's for at most
   3 minutes; at most 5,000 entries each, oldest dropped first), and
-  concurrent requests carrying a token not yet in the cache share one
-  verification (`pendingInvocations`); a failed verification reaches only
-  the callers already waiting on it, and the next request verifies again.
+  concurrent requests carrying a token not yet in the cache each run their
+  own verification (a running one is never shared between requests: on
+  Workers a request cannot wait on a promise another request started); a
+  failure is never cached, and the next request verifies again.
   A token whose verdict left the cache is simply verified again. On the
   channel route a repeated body is idempotent by its `requestId`.
 - **Key resolution.** The did:ixo resolver aborts after 3 s
@@ -835,17 +1119,42 @@ depend on:
   the signal) and turns only Ed25519 keys into `did:key`s; other
   verification methods are skipped. The did:web resolver uses plain HTTP
   only for `localhost`, `127.0.0.1` and `[::1]`, also aborts after 3 s, and
-  both resolvers read the global `fetch` at lookup time. The channel route
-  keeps one did:web resolver per isolate for its service identity, cached
-  60 s like did:ixo keys (failures never cached). The runtime keeps one
-  did:ixo resolver per isolate and Blocksync URL (`sharedIxoDIDResolver`,
-  used by the shell and the channel validator) with the resolver's cache on
-  for 60 s (`IXO_DID_RESOLUTION_CACHE_TTL_MS`): concurrent lookups of one
-  DID share a request, and failures are never cached. A key rotated out of
-  a DID document on-chain is therefore still trusted by a new validation
-  for up to 60 s, and a verdict already cached stays valid until that
-  invocation expires (at most `UCAN_AUTH_MAX_TTL_SECONDS`) or, for a
-  delegation, for at most 3 minutes.
+  both resolvers read the global `fetch` at lookup time. The shell keeps
+  one did:ixo resolver per isolate and Blocksync URL (`sharedIxoDIDResolver`)
+  with the resolver's cache on for 60 s (`IXO_DID_RESOLUTION_CACHE_TTL_MS`):
+  concurrent lookups of one DID share a request, and failures are never
+  cached. A key rotated out of a DID document on-chain is therefore still
+  trusted by a new validation for up to 60 s, and a verdict already cached
+  stays valid until that invocation expires (at most
+  `UCAN_AUTH_MAX_TTL_SECONDS`) or, for a delegation, for at most 3 minutes.
+  The channel route keeps its own keys per isolate (`src/channels/key-lookup.ts`,
+  [channels](channels.md#key-lookups)): the same 60 s, plus the last good
+  keys standing in for a failed lookup for at most 10 minutes, the oracle's
+  own DID refreshed in the background, and one retry for a cold lookup.
+
+## Tool definition size
+
+A bound tool's name, description and schema are paid on every model call of
+the session, so a definition says how to choose and call the tool and nothing
+else. Four tools repeating one schema pay for it four times, so a tool whose
+handler parses its input strictly itself may bind `modelFacingSchema(schema)`
+(`src/plugins/compact-schema.ts`): the same properties, required keys, types,
+enums, constants and nesting, without limits and patterns, and without
+descriptions on request. Three rules keep that safe:
+
+- The bound schema declares every field. A provider drops a field its schema
+  does not declare, so a loose `{ kind, args }` object is not an alternative.
+- A strict schema stays strict and a `z.object` stays one that ignores unknown
+  keys: the bound schema is built from the input side of the JSON Schema.
+- The handler's refusal names the field: input the bound schema lets through
+  reaches it. The Flow Builder (`validation_failed`), `request_hub_action`
+  (the kind's whole protocol schema, then `parseOperation`), `prepare_action`
+  and `create_task` / `update_task` all parse the full schema first.
+
+MCP tools are never rewritten here: a tool's text belongs to the server that
+publishes it (the Memory Engine's are in `memory-engine-ts/src/mcp/`, the
+sandbox's in `ai-sandbox`). `src/plugins/tool-budget.test.ts`,
+`flows.plugin.test.ts` and `ixo-chain.plugin.test.ts` hold the sizes.
 
 ## Tasks
 
@@ -893,10 +1202,16 @@ request) and keeps the source and result inside the turn:
   not on the next session create, not on a realtime drain, not on delete.
   The next session create indexes the user's latest conversation instead.
 - No tracing. The turn gets no LangSmith tracer and no tracing metadata,
-  whatever `LANGSMITH_TRACING` or `LANGSMITH_TRACED_DIDS` say. LangChain's
-  own env-driven tracer is outside this switch: it attaches only when
-  `LANGSMITH_TRACING=true` is visible through `process.env`, so a deployment
-  that runs restricted tasks must not rely on that variable being hidden.
+  whatever `LANGSMITH_TRACING` or `LANGSMITH_TRACED_DIDS` say, and no IXO
+  Traces turn tracer whatever `TRACES_API_KEY` or `TRACES_TRACED_DIDS`
+  say. LangChain's
+  own env-driven tracer cannot attach either: workerd fills `process.env`
+  from the Worker's vars and secrets, and the runtime's entry
+  (`src/index.ts`, through `src/core/tracing-env.ts`) removes the four names
+  that switch it on (`LANGSMITH_TRACING`, `LANGCHAIN_TRACING`,
+  `LANGSMITH_TRACING_V2`, `LANGCHAIN_TRACING_V2`) from `process.env` when
+  the isolate loads. The runtime's own tracing reads the Worker `env`, which
+  keeps them.
 - Task tools. `list_my_tasks` and `get_task` label the task `restricted`;
   `get_task` returns metadata only (no intent, no result text) and
   `suggest_spec_fix` refuses. The task cannot be updated, paused or resumed —

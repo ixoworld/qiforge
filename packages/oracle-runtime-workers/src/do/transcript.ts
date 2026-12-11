@@ -1,3 +1,4 @@
+import { isDeliveryNoticeMessage, userContent } from '../channels/replies';
 /**
  * Transcript → client DTO. Port of `@ixo/common`'s
  * `transformGraphStateMessageToListMessageResponse` so `GET /messages/:id`
@@ -13,13 +14,10 @@ import {
   isAttachmentViewMessage,
 } from '../attachments/retention';
 import { SUMMARY_PREFIX } from '../core/middlewares/summarization';
-import {
-  stripTurnTimeNote,
-  TURN_TIME_NOTE_KWARG,
-} from '../core/turn-time-note';
-import { ChannelOrigin } from '../channels/contract';
+import { ChannelOrigin, ChannelReplyReference } from '../channels/contract';
 import { CREATE_ARTIFACT_TOOL, createArtifactParts } from '../artifacts/tool';
-import { planText } from '../delivery/schema';
+import { planText, planTextForModel } from '../delivery/schema';
+import { SEND_FILE_TOOL, sentFile } from '../plugins/sandbox/send-file';
 import type {
   ThreadMessageAnchor,
   ThreadMessageRow,
@@ -39,6 +37,8 @@ export interface AttachmentMeta {
   size?: number;
   mxcUri?: string;
   eventId?: string;
+  /** A channel file's opaque reference (`channel:<16 hex>`). */
+  channelRef?: string;
   category?: string;
 }
 
@@ -59,7 +59,10 @@ export interface MessageDto {
   createdAt?: string;
   attachment?: AttachmentMeta;
   attachments?: AttachmentMeta[];
-  metadata?: { 'org.ixo.qi.origin': ChannelOrigin };
+  metadata?: {
+    'org.ixo.qi.origin': ChannelOrigin;
+    'org.ixo.qi.reply'?: ChannelReplyReference;
+  };
 }
 
 export interface ListMessagesResponse {
@@ -110,7 +113,7 @@ export function contentToText(content: BaseMessage['content']): string {
         if (typeof part === 'string') return part;
         if (part && typeof part === 'object' && 'text' in part) {
           const text = (part as { text?: unknown }).text;
-          // The retention placeholder is model-facing only; the transcript
+          // The attachment placeholder is model-facing only; the transcript
           // keeps listing the attachment from its metadata.
           return typeof text === 'string' && !isAttachmentPlaceholderText(text)
             ? text
@@ -131,15 +134,51 @@ export function contentToText(content: BaseMessage['content']): string {
  */
 export function visibleContent(message: BaseMessage): BaseMessage['content'] {
   if (message.type !== 'human') return message.content;
-  return stripTurnTimeNote(
-    message.content,
-    message.additional_kwargs?.[TURN_TIME_NOTE_KWARG],
-  );
+  return userContent(message.content, message.additional_kwargs);
 }
 
 /** `visibleContent` as text (titles, mirrors, indexing). */
 export function visibleText(message: BaseMessage): string {
   return contentToText(visibleContent(message));
+}
+
+/**
+ * Whether a stored message is one the user sees in the transcript. System and
+ * tool messages never are, nor a failed reply, nor anything the runtime wrote
+ * for the model about an attachment: the extracted text of a file (an AI
+ * message with an `attachment`) and `view_attachment` re-attaching a payload,
+ * nor a chat gateway's delivery notice.
+ */
+export function visibleToUser(message: BaseMessage): boolean {
+  if (message.type === 'system' || message.type === 'tool') return false;
+  const kw = (message.additional_kwargs ?? {}) as Record<string, unknown>;
+  if (kw.isError) return false;
+  if (message.type === 'ai' && Boolean(kw.attachment)) return false;
+  // A chat gateway's delivery notice: the model's, never a user message.
+  return !isAttachmentViewMessage(message) && !isDeliveryNoticeMessage(message);
+}
+
+/**
+ * The latest turns as the user saw them, oldest first and each as
+ * `user: …` or `assistant: …` cut to `maxChars`, from messages listed newest
+ * first. Only what `visibleToUser` lets through, without summaries and rows
+ * with no visible text.
+ */
+export function recentTurnTexts(
+  newestFirst: readonly BaseMessage[],
+  limit: number,
+  maxChars: number,
+): string[] {
+  const turns: string[] = [];
+  for (const message of newestFirst) {
+    if (turns.length === limit) break;
+    if (isSummarizationMessage(message) || !visibleToUser(message)) continue;
+    const text = visibleText(message).trim();
+    if (!text) continue;
+    const speaker = message.type === 'human' ? 'user' : 'assistant';
+    turns.push(`${speaker}: ${text.slice(0, maxChars)}`);
+  }
+  return turns.reverse();
 }
 
 /**
@@ -169,19 +208,12 @@ export async function transformTranscript(
   // The first listed reply that made each tool call: a tool result folds
   // into it (looked up, not searched, so long transcripts stay linear).
   const callers = new Map<string, MessageDto>();
+  const filesOnly = new Set<MessageDto>();
   for (const message of messages) {
     const toolMsg = message.type === 'tool' ? (message as ToolMessage) : null;
     const kw = (message.additional_kwargs ?? {}) as Record<string, unknown>;
-    const isExtractionContext = message.type === 'ai' && Boolean(kw.attachment);
 
-    if (
-      message.type !== 'system' &&
-      message.type !== 'tool' &&
-      !kw.isError &&
-      !isExtractionContext &&
-      // `view_attachment` re-attaching an offloaded payload — model-facing.
-      !isAttachmentViewMessage(message)
-    ) {
+    if (visibleToUser(message)) {
       const reasoning = reasoningToText(kw.reasoning);
       const attachments =
         message.type === 'human'
@@ -216,7 +248,13 @@ export async function transformTranscript(
       if (attachments?.length) dto.attachments = attachments;
       if (message.type === 'human') {
         const origin = ChannelOrigin.safeParse(kw['org.ixo.qi.origin']);
-        if (origin.success) dto.metadata = { 'org.ixo.qi.origin': origin.data };
+        if (origin.success) {
+          const reply = ChannelReplyReference.safeParse(kw['org.ixo.qi.reply']);
+          dto.metadata = {
+            'org.ixo.qi.origin': origin.data,
+            ...(reply.success ? { 'org.ixo.qi.reply': reply.data } : {}),
+          };
+        }
       }
       acc.push(dto);
       for (const call of dto.toolCalls ?? [])
@@ -245,6 +283,20 @@ export async function transformTranscript(
               contentToText(toolMsg.content),
             ),
           });
+        // A reply of files alone lists them by name: the link has expired.
+        if (
+          call?.name === SEND_FILE_TOOL &&
+          (filesOnly.has(el) || !el.content.trim())
+        ) {
+          const sent = sentFile(toolMsg.artifact);
+          if (sent) {
+            const named = planTextForModel({
+              parts: [{ kind: 'file', file: sent.file }],
+            });
+            el.content = el.content ? `${el.content}\n\n${named}` : named;
+            filesOnly.add(el);
+          }
+        }
         el.toolCalls = el.toolCalls?.map((t) =>
           t.id === toolCallId
             ? {
@@ -302,6 +354,8 @@ export interface TranscriptRowSource {
       anchor?: ThreadMessageAnchor | null;
       inclusive?: boolean;
       limit: number;
+      /** Only rows of these message types; the others are never decoded. */
+      messageTypes?: readonly string[];
     },
   ): Promise<ThreadMessageRow[]>;
 }
@@ -314,9 +368,17 @@ export class TranscriptCursorError extends Error {
   }
 }
 
-/** A turn starts at a user message; the summarizer's bookkeeping row is not one. */
+/**
+ * A turn starts at a user message; the summarizer's bookkeeping row is not
+ * one, nor is a delivery notice (hidden, so its reply pages with the turn
+ * before it, where the Portal shows it).
+ */
 function startsTurn(row: ThreadMessageRow): boolean {
-  return row.message.type === 'human' && !isSummarizationMessage(row.message);
+  return (
+    row.message.type === 'human' &&
+    !isSummarizationMessage(row.message) &&
+    !isDeliveryNoticeMessage(row.message)
+  );
 }
 
 /** `GET /sessions/:id/messages` query → options, or the 400 to answer with. */
@@ -419,6 +481,263 @@ async function pageOlder(
     nextCursor: rows.length ? rows[rows.length - 1]!.messageId : null,
     hasOlder,
     hasNewer: before !== undefined,
+  };
+}
+
+// ── Paging across sessions (a channel binding's conversations) ──────────────
+
+/** A message of one session, as a cross-session cursor names it. */
+export interface SessionMessageCursor {
+  sessionId: string;
+  messageId: string;
+}
+
+/** The rows one session contributes to a cross-session page, oldest first. */
+export interface SessionRowsSegment {
+  sessionId: string;
+  rows: ThreadMessageRow[];
+  /** The segment starts at the session's first row (a divider belongs before it). */
+  fromStart: boolean;
+}
+
+export interface SessionsTranscriptPage {
+  /** Oldest session first; a session with no rows in the page is absent. */
+  segments: SessionRowsSegment[];
+  /** Continue older from here; null once the oldest session's first row is in the page. */
+  prev: SessionMessageCursor | null;
+  /** Continue newer from here; null when no session has rows. */
+  next: SessionMessageCursor | null;
+  hasOlder: boolean;
+  hasNewer: boolean;
+}
+
+/**
+ * One page of several sessions read as one conversation (oldest session
+ * first in `sessionIds`), aligned to turns exactly as `pageThreadTranscript`
+ * is within one session: without a cursor the newest `limit` turns; `before`
+ * the `limit` turns older than a message; `after` what follows a message,
+ * the turn the cursor split re-sent from its start. Every read is a bounded
+ * range read of one session's person and agent rows (`TRANSCRIPT_ROW_BATCH`
+ * at a time; tool and system rows are never read), and a page stops reading
+ * once it holds its turns. A cursor whose session is not
+ * listed, or whose message the session does not hold, throws
+ * `TranscriptCursorError`.
+ */
+export async function pageSessionsTranscript(
+  source: TranscriptRowSource,
+  sessionIds: readonly string[],
+  options: {
+    limit: number;
+    before?: SessionMessageCursor;
+    after?: SessionMessageCursor;
+  },
+): Promise<SessionsTranscriptPage> {
+  const limit = Math.max(1, Math.min(options.limit, TRANSCRIPT_PAGE_MAX));
+  // Only the person's and the agent's rows: tool results and system rows
+  // (often the largest) are skipped by SQLite and never decoded.
+  const chatRows: TranscriptRowSource = {
+    findThreadMessageAnchor: (threadId, messageId) =>
+      source.findThreadMessageAnchor(threadId, messageId),
+    listThreadMessageRows: (threadId, opts) =>
+      source.listThreadMessageRows(threadId, {
+        ...opts,
+        messageTypes: SESSIONS_ROW_TYPES,
+      }),
+  };
+  if (options.after !== undefined)
+    return sessionsNewer(chatRows, sessionIds, options.after, limit);
+  return sessionsOlder(chatRows, sessionIds, options.before, limit);
+}
+
+/** The message types a cross-session page reads. */
+const SESSIONS_ROW_TYPES = ['human', 'ai'] as const;
+
+async function cursorAnchor(
+  source: TranscriptRowSource,
+  sessionIds: readonly string[],
+  cursor: SessionMessageCursor,
+): Promise<{ index: number; anchor: ThreadMessageAnchor }> {
+  const index = sessionIds.indexOf(cursor.sessionId);
+  const anchor =
+    index < 0
+      ? null
+      : await source.findThreadMessageAnchor(
+          cursor.sessionId,
+          cursor.messageId,
+        );
+  if (!anchor) throw new TranscriptCursorError(cursor.messageId);
+  return { index, anchor };
+}
+
+/** Whether a session holds any row older than `anchor` (any row without one). */
+async function hasRowsBefore(
+  source: TranscriptRowSource,
+  sessionId: string,
+  anchor: ThreadMessageAnchor | null,
+): Promise<boolean> {
+  return (
+    (
+      await source.listThreadMessageRows(sessionId, {
+        direction: 'older',
+        anchor,
+        limit: 1,
+      })
+    ).length > 0
+  );
+}
+
+async function sessionsOlder(
+  source: TranscriptRowSource,
+  sessionIds: readonly string[],
+  before: SessionMessageCursor | undefined,
+  limit: number,
+): Promise<SessionsTranscriptPage> {
+  let start = sessionIds.length - 1;
+  let startAnchor: ThreadMessageAnchor | null = null;
+  if (before !== undefined) {
+    const found = await cursorAnchor(source, sessionIds, before);
+    start = found.index;
+    startAnchor = found.anchor;
+  }
+  const segments: SessionRowsSegment[] = []; // newest session first
+  let turns = 0;
+  let full = false;
+  let hasOlder = false;
+  for (let s = start; s >= 0 && !full; s -= 1) {
+    const sessionId = sessionIds[s]!;
+    const collected: ThreadMessageRow[] = []; // newest first
+    let cursor = s === start ? startAnchor : null;
+    let fromStart = false;
+    for (;;) {
+      const batch = await source.listThreadMessageRows(sessionId, {
+        direction: 'older',
+        anchor: cursor,
+        limit: TRANSCRIPT_ROW_BATCH,
+      });
+      for (let i = 0; i < batch.length; i += 1) {
+        const row = batch[i]!;
+        collected.push(row);
+        if (!startsTurn(row)) continue;
+        turns += 1;
+        if (turns < limit) continue;
+        full = true;
+        const moreHere =
+          i + 1 < batch.length ||
+          (await hasRowsBefore(source, sessionId, row.anchor));
+        fromStart = !moreHere;
+        hasOlder = moreHere;
+        for (let t = s - 1; t >= 0 && !hasOlder; t -= 1)
+          hasOlder = await hasRowsBefore(source, sessionIds[t]!, null);
+        break;
+      }
+      if (full) break;
+      if (batch.length < TRANSCRIPT_ROW_BATCH) {
+        fromStart = true; // the session's first row is in the page
+        break;
+      }
+      cursor = batch[batch.length - 1]!.anchor;
+    }
+    if (collected.length)
+      segments.push({ sessionId, rows: collected.reverse(), fromStart });
+  }
+  segments.reverse();
+  const oldest = segments[0];
+  const newest = segments[segments.length - 1];
+  const firstRow = oldest?.rows[0];
+  const lastRow = newest?.rows[newest.rows.length - 1];
+  return {
+    segments,
+    prev:
+      hasOlder && oldest && firstRow
+        ? { sessionId: oldest.sessionId, messageId: firstRow.messageId }
+        : null,
+    next:
+      newest && lastRow
+        ? { sessionId: newest.sessionId, messageId: lastRow.messageId }
+        : null,
+    hasOlder,
+    hasNewer: before !== undefined,
+  };
+}
+
+async function sessionsNewer(
+  source: TranscriptRowSource,
+  sessionIds: readonly string[],
+  after: SessionMessageCursor,
+  limit: number,
+): Promise<SessionsTranscriptPage> {
+  const { index, anchor } = await cursorAnchor(source, sessionIds, after);
+  const segments: SessionRowsSegment[] = []; // oldest first
+  let turns = 0;
+  let hasNewer = false;
+  for (let s = index; s < sessionIds.length && !hasNewer; s += 1) {
+    const sessionId = sessionIds[s]!;
+    const fresh: ThreadMessageRow[] = [];
+    let cursor: ThreadMessageAnchor | null = s === index ? anchor : null;
+    outer: for (;;) {
+      const batch = await source.listThreadMessageRows(sessionId, {
+        direction: 'newer',
+        anchor: cursor,
+        limit: TRANSCRIPT_ROW_BATCH,
+      });
+      for (const row of batch) {
+        if (startsTurn(row)) {
+          turns += 1;
+          if (turns > limit) {
+            hasNewer = true;
+            break outer;
+          }
+        }
+        fresh.push(row);
+      }
+      if (batch.length < TRANSCRIPT_ROW_BATCH) break;
+      cursor = batch[batch.length - 1]!.anchor;
+    }
+    if (fresh.length)
+      segments.push({ sessionId, rows: fresh, fromStart: s !== index });
+  }
+  if (segments.length === 0)
+    return {
+      segments: [],
+      prev: null,
+      next: after,
+      hasOlder: false,
+      hasNewer: false,
+    };
+  // The cursor split a turn of its own session: re-send that turn from its
+  // start, as `pageThreadTranscript` does.
+  const first = segments[0]!;
+  if (first.sessionId === after.sessionId && !startsTurn(first.rows[0]!)) {
+    const head: ThreadMessageRow[] = []; // newest first, the cursor row included
+    let back: ThreadMessageAnchor | null = anchor;
+    let inclusive = true;
+    outer2: for (;;) {
+      const batch = await source.listThreadMessageRows(after.sessionId, {
+        direction: 'older',
+        anchor: back,
+        inclusive,
+        limit: TRANSCRIPT_ROW_BATCH,
+      });
+      for (const row of batch) {
+        head.push(row);
+        if (startsTurn(row)) break outer2;
+      }
+      if (batch.length < TRANSCRIPT_ROW_BATCH) break;
+      back = batch[batch.length - 1]!.anchor;
+      inclusive = false;
+    }
+    first.rows = [...head.reverse(), ...first.rows];
+  }
+  const newest = segments[segments.length - 1]!;
+  return {
+    segments,
+    prev: null,
+    next: {
+      sessionId: newest.sessionId,
+      messageId: newest.rows[newest.rows.length - 1]!.messageId,
+    },
+    hasOlder: false,
+    hasNewer,
   };
 }
 

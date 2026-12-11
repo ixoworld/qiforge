@@ -30,10 +30,34 @@ export default defineConfig({
     },
   },
   plugins: [
+    {
+      // Mirror Wrangler's text imports for bundled skill files under Vite.
+      name: 'bundled-skill-markdown',
+      enforce: 'pre',
+      transform(source, id) {
+        if (id.includes('/skills/') && id.endsWith('.md')) {
+          return {
+            code: `export default ${JSON.stringify(source)}`,
+            map: null,
+          };
+        }
+      },
+    },
     cloudflareTest({
       wrangler: { configPath: './test/wrangler.test.jsonc' },
       // Never open a remote Cloudflare session from tests.
       remoteBindings: false,
+      miniflare: {
+        serviceBindings: { SKILLS_SUPPLIER: 'external-skill-supplier' },
+        workers: [
+          {
+            name: 'external-skill-supplier',
+            modules: true,
+            scriptPath: resolve(here, 'test/external-skill-supplier.mjs'),
+            compatibilityDate: '2026-07-15',
+          },
+        ],
+      },
     }),
   ],
   test: {
@@ -50,9 +74,16 @@ export default defineConfig({
     // workerd, wallet-signing round trip included.
     exclude: [
       'src/plugins/*.test.ts',
-      'src/plugins/!(editor|flows|ixo-transaction|pod-creator)/**/*.test.ts',
+      'src/plugins/!(editor|flows|ixo-transaction|pod-creator|credentials)/**/*.test.ts',
       // Plain-Node suite (fake fetch); runs in vitest.core.config.ts.
       'src/memory/**/*.test.ts',
+      // Spawns a Node child process; runs in vitest.core.config.ts.
+      'src/core/topic-protocol-runtime.test.ts',
+      // Reads the source tree with node:fs and the TypeScript compiler;
+      // runs in vitest.core.config.ts.
+      'src/core/latin1-literals.test.ts',
+      // Plain-Node suites (timing and fetch fakes); run in vitest.core.config.ts.
+      'src/traces/**/*.test.ts',
       '**/node_modules/**',
     ],
     testTimeout: 60_000,

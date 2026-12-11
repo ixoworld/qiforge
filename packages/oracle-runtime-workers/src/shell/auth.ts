@@ -17,6 +17,12 @@
  *    expires: a delegation with no expiry anywhere in its chain is refused,
  *    since the runtime stores it and mints on it long after the request,
  *    and nothing else would ever end it.
+ *  - `x-ucan-billing-delegation` (Portal turns only, `validateBillingDelegation`):
+ *    who pays for that one turn. Checked like `x-ucan-delegation` and more
+ *    strictly (issuer = the invocation signer, an expiry on every UCAN of
+ *    the chain, at least `MIN_BILLING_DELEGATION_LIFETIME_SECONDS` left); a
+ *    bad one refuses the request instead of being ignored, and one whose
+ *    DIDs cannot be resolved right now answers 503 (try again).
  *
  * The returned `userDid` is always the cryptographically recovered signer,
  * never a client-claimed value. `did:ixo` keys resolve through Blocksync.
@@ -27,9 +33,11 @@ import {
   createIxoDIDResolver,
   createUCANValidator,
   defineCapability,
+  parseDelegation,
   type DIDKeyResolver,
   type InvocationStore,
 } from '@ixo/ucan';
+import type { BillingDelegation } from '../plugin-api/types';
 
 /**
  * The shell keeps no replay marks. An auth invocation is a bearer token the
@@ -58,7 +66,8 @@ const ixoResolvers = new Map<string, DIDKeyResolver>();
 
 /**
  * The isolate's did:ixo resolver for one Blocksync GraphQL URL, built once and
- * reused so its resolution cache and in-flight de-duplication span requests.
+ * reused so its resolution cache spans requests (a running lookup is never
+ * shared between requests).
  * Each lookup keeps the library's default timeout.
  */
 export function sharedIxoDIDResolver(indexerUrl: string): DIDKeyResolver {
@@ -144,17 +153,40 @@ class TtlCache<T> {
     }
     return hit.value;
   }
-  set(key: string, value: T, ttlMs: number): void {
+  set(key: string, value: T, expiresAt: number): void {
     if (this.map.size >= this.max) {
       const oldest = this.map.keys().next().value;
       if (oldest !== undefined) this.map.delete(oldest);
     }
-    this.map.set(key, { value, expiresAt: Date.now() + ttlMs });
+    this.map.set(key, { value, expiresAt });
   }
 }
 
+/** A delegation the validator accepted for this oracle. */
+interface DelegationVerdict {
+  /** The delegation's issuer. */
+  userDid: string;
+  /** Effective expiry (Unix seconds; the earliest across the chain). */
+  expiration: number;
+  /** The top-level delegation's facts as the validator decoded them. */
+  facts: readonly Record<string, unknown>[];
+  /**
+   * The first UCAN of the chain without an expiry of its own
+   * (`issuer → audience`), or null when every one has one. The validator
+   * only requires that SOME UCAN of the chain expires.
+   */
+  unboundedUcan: string | null;
+}
+
+/**
+ * A delegation the validator did not accept. `unavailable`: it was neither
+ * accepted nor found bad, because a DID of its chain could not be resolved
+ * right now (`DID_RESOLUTION_UNAVAILABLE`); the same token may pass later.
+ */
+type DelegationRefusal = { ok: false; error: string; unavailable?: true };
+
 const invocationCache = new TtlCache<{ userDid: string; expiration: number }>();
-const delegationCache = new TtlCache<{ userDid: string; expiration: number }>();
+const delegationCache = new TtlCache<DelegationVerdict>();
 
 async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest(
@@ -170,29 +202,24 @@ type InvocationVerdict =
   | { ok: true; userDid: string; expiration: number }
   | { ok: false; error: string };
 
-/**
- * Verifications in progress, by token hash. Concurrent requests carrying one
- * invocation (a page load firing several queries with the same token) share
- * one verification; the entry is dropped as soon as it settles, so a failure
- * reaches only the callers that were already waiting on it.
- */
-const pendingInvocations = new Map<string, Promise<InvocationVerdict>>();
-
 async function validateInvocation(
   invocation: string,
   cfg: AuthConfig,
 ): Promise<InvocationVerdict> {
-  const key = await sha256(invocation);
+  const key = JSON.stringify([
+    cfg.oracleDid,
+    cfg.blocksyncUri,
+    cfg.maxTtlSeconds ?? DEFAULT_UCAN_AUTH_MAX_TTL_SECONDS,
+    await sha256(invocation),
+  ]);
   const cached = invocationCache.get(key);
   if (cached) return { ok: true, ...cached };
 
-  const pending = pendingInvocations.get(key);
-  if (pending) return pending;
-  const verification = verifyInvocation(invocation, key, cfg).finally(() => {
-    pendingInvocations.delete(key);
-  });
-  pendingInvocations.set(key, verification);
-  return verification;
+  // Never shared between requests while it runs: on Workers a request cannot
+  // wait on a promise another request started (it fails once that request
+  // ends). Concurrent requests carrying one invocation each verify it; only
+  // the finished verdict is shared, through `invocationCache`.
+  return verifyInvocation(invocation, key, cfg);
 }
 
 async function verifyInvocation(
@@ -223,6 +250,8 @@ async function verifyInvocation(
   }
   const nowSeconds = Math.floor(Date.now() / 1000);
   const maxTtl = cfg.maxTtlSeconds ?? DEFAULT_UCAN_AUTH_MAX_TTL_SECONDS;
+  if (result.expiration <= nowSeconds)
+    return { ok: false, error: 'Auth invocation has expired' };
   if (result.expiration > nowSeconds + maxTtl) {
     return {
       ok: false,
@@ -230,11 +259,7 @@ async function verifyInvocation(
     };
   }
   const verdict = { userDid: result.invoker, expiration: result.expiration };
-  invocationCache.set(
-    key,
-    verdict,
-    Math.max(1000, (result.expiration - nowSeconds) * 1000),
-  );
+  invocationCache.set(key, verdict, result.expiration * 1000);
   return { ok: true, ...verdict };
 }
 
@@ -250,10 +275,65 @@ export async function validateDelegation(
   | { ok: true; userDid: string; expiration: number }
   | { ok: false; error: string }
 > {
-  const key = await sha256(header);
+  const verdict = await verifyDelegation(header, cfg);
+  if (!verdict.ok) return { ok: false, error: verdict.error };
+  return { ok: true, userDid: verdict.userDid, expiration: verdict.expiration };
+}
+
+type DelegationCheck = ({ ok: true } & DelegationVerdict) | DelegationRefusal;
+
+/**
+ * `validateDelegation`'s checks, with the top-level facts kept and the
+ * chain's UCANs without an expiry found. Cached per token; a failure is
+ * never cached.
+ */
+async function verifyDelegation(
+  header: string,
+  cfg: AuthConfig,
+): Promise<DelegationCheck> {
+  const key = JSON.stringify([
+    cfg.oracleDid,
+    cfg.blocksyncUri,
+    await sha256(header),
+  ]);
   const cached = delegationCache.get(key);
   if (cached) return { ok: true, ...cached };
 
+  // Never shared between requests while it runs, like an invocation's
+  // verification: concurrent requests carrying one token each verify it;
+  // only the finished verdict is shared, through `delegationCache`.
+  return verifyDelegationOnce(header, key, cfg);
+}
+
+/**
+ * The first UCAN of `token`'s chain without a finite expiry of its own
+ * (`issuer → audience`), or null. A proof that is a bare CID link is not a
+ * UCAN here (the validator refuses a chain with one anyway).
+ */
+async function unboundedUcanIn(token: string): Promise<string | null> {
+  type Ucan = Awaited<ReturnType<typeof parseDelegation>>;
+  const seen = new Set<Ucan>();
+  const visit = (ucan: Ucan): string | null => {
+    if (seen.has(ucan)) return null;
+    seen.add(ucan);
+    // ucanto reads a UCAN without `exp` as Infinity.
+    if (!Number.isFinite(ucan.expiration))
+      return `${ucan.issuer.did()} → ${ucan.audience.did()}`;
+    for (const proof of ucan.proofs) {
+      if (!('issuer' in proof)) continue; // a CID link, not a UCAN
+      const found = visit(proof);
+      if (found) return found;
+    }
+    return null;
+  };
+  return visit(await parseDelegation(token));
+}
+
+async function verifyDelegationOnce(
+  header: string,
+  key: string,
+  cfg: AuthConfig,
+): Promise<DelegationCheck> {
   const validator = await createUCANValidator({
     serverDid: cfg.oracleDid,
     rootIssuers: [],
@@ -266,6 +346,9 @@ export async function validateDelegation(
     return {
       ok: false,
       error: `[${result.error?.code}] ${result.error?.message}`,
+      ...(result.error?.code === 'DID_RESOLUTION_UNAVAILABLE'
+        ? { unavailable: true as const }
+        : {}),
     };
   if (!result.invoker)
     return { ok: false, error: 'Delegation validated without an invoker DID' };
@@ -274,10 +357,174 @@ export async function validateDelegation(
   if (typeof result.expiration !== 'number' || !isFinite(result.expiration)) {
     return { ok: false, error: 'Delegation must declare an expiration' };
   }
-  const verdict = { userDid: result.invoker, expiration: result.expiration };
-  const ttlMs = Math.max(1000, result.expiration * 1000 - Date.now());
-  delegationCache.set(key, verdict, Math.min(ttlMs, THREE_MINUTES_MS));
+  let unboundedUcan: string | null;
+  try {
+    unboundedUcan = await unboundedUcanIn(header);
+  } catch (err) {
+    // The validator decoded this token a moment ago; a token it accepted
+    // but this walk cannot read is refused, never assumed bounded.
+    return {
+      ok: false,
+      error: `Delegation could not be read: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const verdict: DelegationVerdict = {
+    userDid: result.invoker,
+    expiration: result.expiration,
+    facts: result.facts ?? [],
+    unboundedUcan,
+  };
+  const now = Date.now();
+  const expiresAt = result.expiration * 1000;
+  if (expiresAt <= now) return { ok: false, error: 'Delegation has expired' };
+  delegationCache.set(
+    key,
+    verdict,
+    Math.min(expiresAt, now + THREE_MINUTES_MS),
+  );
   return { ok: true, ...verdict };
+}
+
+/**
+ * The header a Portal turn names its billing delegation in: a UCAN
+ * delegation (base64 CAR, the `x-ucan-delegation` encoding) the person
+ * issued to this oracle, whose facts say who pays for the turn. The runtime
+ * validates it and hands it to the plugins of that turn only
+ * (`RuntimeContext.user.billingDelegation`); it never reads the facts.
+ */
+export const BILLING_DELEGATION_HEADER = 'x-ucan-billing-delegation';
+/** The stable code of a refused billing delegation (HTTP 400). */
+export const BILLING_DELEGATION_INVALID = 'billing_delegation_invalid';
+/**
+ * The stable code of a billing delegation that could not be checked right
+ * now (HTTP 503, `retryable: true`): a DID of its chain could not be
+ * resolved. Never "absent", never the token's fault.
+ */
+export const BILLING_DELEGATION_UNAVAILABLE = 'billing_delegation_unavailable';
+/** `Retry-After` / `details.retryAfterSeconds` of `BILLING_DELEGATION_UNAVAILABLE`. */
+export const BILLING_DELEGATION_RETRY_AFTER_SECONDS = 5;
+/**
+ * Least remaining life a billing delegation must have when a turn is
+ * admitted (30 minutes). Nothing re-checks it later, and the billing engine
+ * refuses an expired source token, so a turn admitted on a nearly dead token
+ * could never be billed. The Companion billing plugin enforces the same 30
+ * minutes. Portal: mint it for days, renew it when under an hour is left.
+ */
+export const MIN_BILLING_DELEGATION_LIFETIME_SECONDS = 30 * 60;
+/**
+ * Longest billing delegation accepted, in characters. A delegation with a
+ * short proof chain is 1 to 3 KiB; the bound keeps the token (forwarded to
+ * the user object and stored with the run) small.
+ */
+export const MAX_BILLING_DELEGATION_CHARS = 16 * 1024;
+
+/**
+ * `unavailable`: not checked, because a DID of its chain could not be
+ * resolved right now (answer 503 `BILLING_DELEGATION_UNAVAILABLE`); without
+ * it the token is bad (400 `BILLING_DELEGATION_INVALID`).
+ */
+export type BillingDelegationOutcome =
+  | { ok: true; delegation: BillingDelegation }
+  | { ok: false; error: string; unavailable?: true };
+
+function isFactList(value: unknown): value is Record<string, unknown>[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (fact) =>
+        typeof fact === 'object' && fact !== null && !Array.isArray(fact),
+    )
+  );
+}
+
+/**
+ * Validate a billing delegation for the request `auth` authenticated: the
+ * checks of `x-ucan-delegation` (signatures of the whole chain, audience
+ * this oracle, proof-chain bounds, an effective expiry that is required and
+ * not passed), and on top of them: the request was authenticated by a
+ * signed invocation (never the bare-delegation fallback), the token's issuer
+ * is that invocation's signer (also compared, unverified, BEFORE the chain is
+ * verified, so a token issued by someone else is refused without DID
+ * lookups), EVERY UCAN of its chain carries an expiry
+ * (as the billing engine requires of a source token), at least
+ * `MIN_BILLING_DELEGATION_LIFETIME_SECONDS` of it are left, and it fits
+ * `MAX_BILLING_DELEGATION_CHARS`. Revocation is NOT checked: no revocation
+ * checker is configured (as for `x-ucan-delegation`); the expiry bounds the
+ * token instead. Any failure is the caller's refusal, never "no billing
+ * delegation"; a chain whose DIDs cannot be resolved right now is
+ * `unavailable` (retry), never refused as bad.
+ */
+export async function validateBillingDelegation(
+  header: string,
+  auth: AuthResult,
+  cfg: AuthConfig,
+): Promise<BillingDelegationOutcome> {
+  if (auth.via !== 'invocation')
+    return {
+      ok: false,
+      error: 'a billing delegation is accepted only beside a signed invocation',
+    };
+  if (header.length === 0) return { ok: false, error: 'the header is empty' };
+  if (header.length > MAX_BILLING_DELEGATION_CHARS)
+    return {
+      ok: false,
+      error: `the token is longer than ${MAX_BILLING_DELEGATION_CHARS} characters`,
+    };
+  // Early refusal on the UNVERIFIED issuer: a token someone else issued is
+  // refused before its chain is verified, so it never costs DID lookups and
+  // an indexer outage cannot turn it into a 503. A token that does not parse
+  // goes on to the verifier, which refuses it (as malformed) without a
+  // lookup. This is not the issuer check: the one after verification is.
+  let claimedIssuer: string | null;
+  try {
+    claimedIssuer = (await parseDelegation(header)).issuer.did();
+  } catch {
+    claimedIssuer = null;
+  }
+  if (claimedIssuer !== null && claimedIssuer !== auth.userDid)
+    return {
+      ok: false,
+      error: 'it was not issued by the authenticated user',
+    };
+  const verdict = await verifyDelegation(header, cfg);
+  if (!verdict.ok) return verdict;
+  if (verdict.userDid !== auth.userDid)
+    return {
+      ok: false,
+      error: 'it was not issued by the authenticated user',
+    };
+  if (verdict.unboundedUcan !== null)
+    return {
+      ok: false,
+      error: `every UCAN in its chain must expire; ${verdict.unboundedUcan} has no expiry`,
+    };
+  const remaining = verdict.expiration - Math.floor(Date.now() / 1000);
+  if (remaining <= 0) return { ok: false, error: 'it has expired' };
+  if (remaining < MIN_BILLING_DELEGATION_LIFETIME_SECONDS)
+    return {
+      ok: false,
+      error: `it expires too soon (in ${remaining} s); it must be valid for at least ${MIN_BILLING_DELEGATION_LIFETIME_SECONDS} s more when the turn starts`,
+    };
+  // The facts as JSON, the form they are stored with the run in: a resumed
+  // attempt reads exactly what the first one read.
+  let facts: unknown;
+  try {
+    facts = JSON.parse(JSON.stringify(verdict.facts));
+  } catch {
+    return { ok: false, error: 'its facts cannot be represented as JSON' };
+  }
+  if (!isFactList(facts))
+    return { ok: false, error: 'its facts are not a list of objects' };
+  return {
+    ok: true,
+    delegation: {
+      raw: header,
+      issuer: verdict.userDid,
+      audience: cfg.oracleDid,
+      expiration: verdict.expiration,
+      facts,
+    },
+  };
 }
 
 function extractInvocation(headers: Headers): string | null {

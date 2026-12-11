@@ -1,5 +1,4 @@
 ---
-'@ixo/oracle-runtime': minor
 '@ixo/oracle-runtime-workers': minor
 ---
 

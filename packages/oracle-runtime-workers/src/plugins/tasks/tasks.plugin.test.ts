@@ -3,6 +3,7 @@
  * gate's deterministic reply classification, and the plugin wiring.
  */
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { makeBuildCtx, makeRuntimeContext } from '../../core/test-fixtures';
 import type {
   OracleTaskInput,
@@ -18,7 +19,7 @@ import {
   lastHumanText,
   userDidFromContext,
 } from './middleware';
-import { createTaskTools } from './tasks-tools';
+import { createTaskTools, taskCardSummary } from './tasks-tools';
 import {
   createTasksPlugin,
   TaskSurfaceRegistry,
@@ -201,6 +202,25 @@ describe('task tools', () => {
     expect(result.schedule).toBe('cron `0 7 * * *` (UTC)');
     expect(String(result.note)).toMatch(/oracle chat room/);
     expect(surface.records.size).toBe(1);
+  });
+
+  it('binds create_task and update_task without the words preview_task carries, with the same fields', () => {
+    const tools = createTaskTools();
+    const bound = (name: string) =>
+      JSON.stringify(
+        z.toJSONSchema(tools.find((t) => t.name === name)!.schema, {
+          io: 'input',
+        }),
+      );
+    expect(bound('preview_task')).toContain('NO memory of this conversation');
+    expect(bound('create_task')).not.toContain('description');
+    expect(bound('update_task')).not.toContain('description');
+    for (const name of ['create_task', 'update_task']) {
+      // The flat schedule every provider honours, never a oneOf.
+      expect(bound(name)).toContain('"enum":["once","cron","interval"]');
+      expect(bound(name)).not.toContain('oneOf');
+    }
+    expect(bound('create_task')).toContain('"before-action"');
   });
 
   it('create_task surfaces validation errors instead of throwing', async () => {
@@ -689,4 +709,34 @@ describe('per-user surfaces (one plugin instance serves every user object of the
     await turn.end();
     expect(registry.size).toBe(0);
   });
+});
+
+it('shares safe current task summaries with cards without exposing restricted source or result', () => {
+  const record = makeRecord(
+    {
+      title: 'Private task',
+      intent: 'restricted source',
+      schedule: { kind: 'once', at: '2027-01-01T00:00:00Z' },
+    },
+    {
+      executionProfile: 'supplied-context-markdown',
+      pendingApprovalAt: '2026-10-21T00:00:00Z',
+      lastResult: {
+        ok: true,
+        summary: 'restricted result',
+        at: '2026-10-21T00:00:00Z',
+      },
+    },
+  );
+  const summary = taskCardSummary(record);
+  expect(summary).toMatchObject({
+    taskId: record.id,
+    awaitingApprovalSince: record.pendingApprovalAt,
+    restricted: true,
+    lastResult: { ok: true, at: record.lastResult?.at },
+  });
+  expect(summary).not.toHaveProperty('intent');
+  expect(summary.lastResult).not.toHaveProperty('summary');
+  expect(JSON.stringify(summary)).not.toContain('restricted source');
+  expect(JSON.stringify(summary)).not.toContain('restricted result');
 });

@@ -64,6 +64,7 @@ export type {
   KeyDID,
   SupportedDID,
   DIDKeyResolutionResult,
+  DIDKeyResolutionFailure,
   DIDKeyResolver,
   InvocationStore,
   RevocationChecker,
@@ -85,9 +86,22 @@ export {
 // Validator
 // =============================================================================
 
+// Canonical form of the UCANs in a CAR archive, for services that read
+// delegations outside the validator (e.g. a store that records revocations).
+export {
+  canonicalCid,
+  nonCanonicalBlock,
+  signedForm,
+} from './validator/canonical.js';
+
 export {
   createUCANValidator,
+  resourceNamesIssuer,
+  DEFAULT_PROOF_CHAIN_LIMITS,
+  DEFAULT_MAX_ERROR_MESSAGE_CHARS,
   type CreateValidatorOptions,
+  type ValidateInvocationOptions,
+  type ProofChainLimits,
   type ValidateResult,
   type UCANValidator,
 } from './validator/validator.js';
@@ -159,4 +173,4 @@ export {
 // Version
 // =============================================================================
 
-export const VERSION = '2.2.0';
+export const VERSION = '2.4.0';

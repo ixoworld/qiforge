@@ -1,5 +1,37 @@
 # @ixo/ixo-transaction
 
+## 0.3.0
+
+### Minor Changes
+
+- [#503](https://github.com/ixoworld/qiforge/pull/503) [`6a05f6f`](https://github.com/ixoworld/qiforge/commit/6a05f6ff8536cec363b614ca035f428045b35788) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Add DAO DAO governance groups to the catalog. An oracle can now ask the user's Portal wallet to create a DAO DAO group (`/ixo daodao create-group`, the same multisig group the Portal creates: members with one vote each, an absolute number of yes votes to pass, the network's DAO DAO code ids; 7 days to vote and vote changes allowed unless the caller chooses otherwise: a voting time from 1 hour to 30 days, and vote changes on or off) and to propose, vote on, carry out and close proposals of such a group (`/ixo daodao propose|vote|execute|close`). Each message must be exactly one of these shapes, so an arbitrary contract instantiate or execute is refused, and a group is checked against its network's code ids. The wallet still shows every member, threshold and proposal action in readable form; the Portal encoder turns them into the bytes the contracts read. New helpers build these messages (`buildDaoDaoGroupInstantiate`, which takes `votingPeriodSeconds` and `allowRevoting` with the bounds and defaults in `DAODAO_VOTING_PERIOD_SECONDS` and `DAODAO_DEFAULT_ALLOW_REVOTING`, `buildDaoDaoProposalMessage`, `buildDaoDaoGroupLinkMessages`), read the new group's address from the transaction (`findDaoDaoCoreAddress`) and find a message's catalog entry from its content (`findMessageForValue`), since the four proposal steps share one type URL. A proposal discloses what it would do: its risks are its own and those of each action it holds, and its risk level the highest of them (a proposal that would send the group's funds is `high`, one that would retire credits `critical`), in a batch, a single draft and the Portal's consent sheet alike, so the user accepts each action's risks word for word before signing. `daoDaoProposalActions` reads a proposal's actions, and `describeMessageValues` / `describeDaoDaoProposalAction` word a message with its values (recipient and amount of a send, token ids and amounts of a token move). `validateMessage` takes the network as an optional second argument. A linked entity's id may now also be `{id}#<address>`, as the Portal writes it for a group.
+
+## 0.2.0
+
+### Minor Changes
+
+- [#362](https://github.com/ixoworld/qiforge/pull/362) [`5bac08b`](https://github.com/ixoworld/qiforge/commit/5bac08bdf4707f36544a4b94cb02931ae9517610) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Add an opt-in durable action proposal contract and owner lifecycle for conversational token transfers. Bind Portal consent to immutable values, deliver friendly channel action links and scoped verified outcomes, and reuse one canonical Decision-subject hashing implementation across browser and Workers consumers.
+
+  The card's id is the transaction memo (`inputs.memo`, required by the contract) and chain verification accepts no other memo, so one signed transaction confirms exactly one card; a hash is recorded for one card per owner. The owner object enforces the card policy itself (owner, signer, non-mainnet, configured chain id, 15-minute expiry) and refuses cards asked for in group rooms. Evidence checks match whole addresses, amounts with their unit and whole token ids, and ignore the turn-time note. Unconfirmed transactions are re-verified from the alarm with a doubling cooldown, receipts back off and are abandoned or quarantined instead of retrying for ever, finished cards are pruned after 90 days, and the action-card settings are validated at boot. A recorded hash the verifier proved is another transaction may be replaced; a transaction carrying the card's memo with other messages blocks the card (`lifecycle.executionBlockedAt` on the `unknown` card; revoke is the one command it still takes). The field is additive, but the lifecycle schema is strict: a consumer pinned to an earlier build rejects a blocked card, so the Portal must pin a build with this field (this branch or the published 0.2.0) before a runtime with this change serves its cards. `MsgSend` joins the shared message catalogue.
+
+  Topic cards (`ACTION_TOPIC_PROPOSALS_ENABLED`, v2 contract): discussion drafts and claim-access grants run as step journals with one-use permits. The switch gates claims and permits, not reads. The card expiry bounds the first step only and an hour-long execution window after the claim bounds the rest; a started step with no reference is re-permitted to the same executor; a second grant for the same account while one is in flight is refused; a grant is merged into an existing authorization only under its existing expiry; authority fingerprints cover the contract head, the pinned body and room policy, not thread activity; changed authority answers 409 and an unavailable read 503 (every authority read is typed on leaving its budget; 409 bodies carry the runtime's sentences, never schema dumps); a grant reference the verifier proved is another transaction is set aside so the right hash can replace it, while a transaction carrying the card's memo with other messages blocks the card; an object whose topic store failed to open still serves transfer cards, turns and the alarm; unreadable reference rows are quarantined, never retried every second; grant reads run in parallel. Step records and permits carry the identity-only executor (`TopicExecutorIdentitySchema`); the begin-step request adds `deviceId`. `@ixo/ixo-transaction` no longer bundles the chain SDK (peer dependency). The runtime requires a `@ixo/topic-protocol` build with precompiled validators (1.0.0-rc.8 or later); `src/core/topic-protocol-runtime.test.ts` fails the suite on a build that would generate code on Workers.
+
+### Patch Changes
+
+- [#381](https://github.com/ixoworld/qiforge/pull/381) [`02f293c`](https://github.com/ixoworld/qiforge/commit/02f293cc55da175cbc50d9de9939bad007306ed2) Thanks [@ig-shaun](https://github.com/ig-shaun)! - Add `hub_action_options` (service-tagged v2 discovery of the owner's
+  connections and targets) and prepare Gmail connect, disconnect and one
+  plain-text email send, plus signed-statement, Calendar, document-access-request
+  and private-text operations, from verified channel turns. Derive the tool
+  schema from action-protocol 0.4.1 (declaring protocol version 2 to Auth Hub;
+  `ixo.auth-outcome/2` with terminal `expired` / `cancelled`) and retain the original-turn outcome and
+  owner review boundaries. Only one Gmail send per mailbox is in flight at a time
+  (authorized, submitted or unconfirmed), and a Gmail operation must name one of the
+  owner's listed connections.
+
+  Depend on the published `@ixo/action-protocol` 0.4.1 and
+  `@ixo/topic-protocol` 1.0.0-rc.8 (Worker-safe validators) from npm in both
+  consumers; no vendored archive or workspace override remains.
+
 ## 0.1.0
 
 ### Minor Changes

@@ -14,9 +14,12 @@
  *
  * Every turn reads it (the context-window resolver), so it never holds a
  * turn up for long: the fetch is cut off after `OPENROUTER_FETCH_TIMEOUT_MS`,
- * concurrent callers share one fetch, an expired listing is served while a
- * fresh one is fetched in the background, and a failure is remembered for
- * `OPENROUTER_FAILURE_TTL_MS` before the next attempt.
+ * an expired listing is served while a fresh one is fetched in the
+ * background, and a failure is remembered for `OPENROUTER_FAILURE_TTL_MS`
+ * before the next attempt. A running fetch is never shared between callers:
+ * on Workers a request cannot wait on a promise another request started (it
+ * fails once that request ends), so each caller that needs a fetch runs its
+ * own and only the finished listing is shared, through the cache.
  */
 import { z } from 'zod';
 import type { ModelPrice } from './llm';
@@ -27,11 +30,7 @@ export const OPENROUTER_PRICE_CACHE_TTL_MS = 60 * 60 * 1000;
 export const OPENROUTER_FETCH_TIMEOUT_MS = 3_000;
 /** How long a failed fetch is remembered before the next one is attempted. */
 export const OPENROUTER_FAILURE_TTL_MS = 60_000;
-/**
- * Past its timeout plus this, a shared fetch that never settled (the runtime
- * dropped the request that started it, its timer with it) is abandoned and
- * the next caller starts a new one.
- */
+/** How much longer than the fetch timeout a caller waits for its own fetch. */
 export const OPENROUTER_INFLIGHT_MARGIN_MS = 1_000;
 
 /**
@@ -68,16 +67,6 @@ interface PriceCache {
 }
 
 let cache: PriceCache | null = null;
-interface InflightFetch {
-  done: Promise<void>;
-  /** When it started, by the caller's clock. */
-  startedAt: number;
-  /** How long it may stay shared (its timeout plus the margin). */
-  limitMs: number;
-}
-
-/** The fetch in flight, shared by every caller that needs it. */
-let inflight: InflightFetch | null = null;
 /** When the last fetch failed (by the caller's clock); `null` after a success. */
 let failedAt: number | null = null;
 /** Bumped by a reset: a refresh started before it settles without writing. */
@@ -230,32 +219,12 @@ export async function fetchOpenRouterPrices(
     const limitMs =
       (opts.timeoutMs ?? OPENROUTER_FETCH_TIMEOUT_MS) +
       OPENROUTER_INFLIGHT_MARGIN_MS;
-    if (inflight) {
-      const age = now() - inflight.startedAt;
-      if (age < 0 || age > inflight.limitMs) inflight = null;
-    }
-    const shared = inflight ?? startRefresh(opts, now(), limitMs);
-    if (!cache) await settledWithin(shared.done, limitMs);
-    else opts.waitUntil?.(shared.done);
+    // This caller's own fetch, never one another request started.
+    const done = refresh(opts);
+    if (!cache) await settledWithin(done, limitMs);
+    else opts.waitUntil?.(done);
   }
   return cache?.prices ?? new Map<string, ModelPrice>();
-}
-
-function startRefresh(
-  opts: FetchOpenRouterPricesOptions,
-  startedAt: number,
-  limitMs: number,
-): InflightFetch {
-  const entry: InflightFetch = {
-    done: refresh(opts).finally(() => {
-      // An abandoned fetch that settles late leaves its successor alone.
-      if (inflight === entry) inflight = null;
-    }),
-    startedAt,
-    limitMs,
-  };
-  inflight = entry;
-  return entry;
 }
 
 /** Waits for `work`, or for `ms` on this caller's own timer, whichever is first. */
@@ -287,12 +256,11 @@ export async function fetchOpenRouterContextLengths(
 }
 
 /**
- * Test seam: clear the in-memory price cache, the shared fetch and the
- * remembered failure. A refresh still running settles without writing.
+ * Test seam: clear the in-memory price cache and the remembered failure. A
+ * refresh still running settles without writing.
  */
 export function resetOpenRouterPriceCache(): void {
   cache = null;
-  inflight = null;
   failedAt = null;
   generation += 1;
 }

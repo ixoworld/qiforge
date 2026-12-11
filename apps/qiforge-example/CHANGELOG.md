@@ -1,5 +1,61 @@
 # qiforge-example
 
+## 0.0.12
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracle-runtime@1.99.9
+
+## 0.0.11
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracle-runtime@1.99.8
+
+## 0.0.10
+
+### Patch Changes
+
+- Updated dependencies [[`7a246d9`](https://github.com/ixoworld/qiforge/commit/7a246d95830a1d5bb5dee9150e0e059b0a2382d1)]:
+  - @ixo/oracle-runtime@1.99.7
+
+## 0.0.9
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracle-runtime@1.99.6
+
+## 0.0.8
+
+### Patch Changes
+
+- Updated dependencies [[`1e0203e`](https://github.com/ixoworld/qiforge/commit/1e0203eb8fda7f17bf266a0e99c1f3a39326a783)]:
+  - @ixo/oracle-runtime@1.99.5
+
+## 0.0.7
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracle-runtime@1.99.4
+
+## 0.0.6
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracle-runtime@1.99.3
+
+## 0.0.5
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracle-runtime@1.99.2
+
 ## 0.0.4
 
 ### Patch Changes

@@ -1,3 +1,4 @@
+import type { BundledSkills, PublicMcpReadTool } from '../../../mcp/types';
 import { z } from 'zod';
 import {
   OraclePlugin,
@@ -18,6 +19,8 @@ import { buildWeatherPlannerSubAgent } from './weather-sub-agent';
 import {
   buildCurrentWeatherTool,
   buildForecastTool,
+  forecastTool,
+  readForecast,
   type LastQueryStore,
   type LastWeatherQuery,
 } from './weather-tools';
@@ -87,6 +90,7 @@ const manifest: PluginManifest = {
   ],
   category: 'data',
   visibility: 'on-demand',
+  brief: 'current weather and forecasts',
   stability: 'experimental',
 };
 
@@ -143,6 +147,20 @@ export class WeatherPlugin extends OraclePlugin {
 
   private units(config: unknown): Units {
     return configSchema.parse(config).WEATHER_DEFAULT_UNITS;
+  }
+
+  constructor(override readonly skills?: BundledSkills) {
+    super();
+  }
+
+  override getPublicMcpTools(ctx: PluginContext): PublicMcpReadTool[] {
+    const units = this.units(ctx.config);
+    return [
+      {
+        ...forecastTool,
+        read: (args, signal) => readForecast(args, units, 'auto', signal),
+      },
+    ];
   }
 
   override getTools(ctx: PluginContext): PluginTool[] {
