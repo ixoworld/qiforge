@@ -38,6 +38,9 @@ jobs:
           ssh-private-key: ${{ secrets.PORTAL_EDITOR_READ_KEY }}
           log-public-key: false
 
+      - name: Verify read-only editor source access
+        run: git ls-remote --exit-code https://github.com/ixoworld/ixo-portal.git HEAD > /dev/null
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

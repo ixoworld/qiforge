@@ -32,6 +32,9 @@ jobs:
           ssh-private-key: ${{ secrets.PORTAL_EDITOR_READ_KEY }}
           log-public-key: false
 
+      - name: Verify read-only editor source access
+        run: git ls-remote --exit-code https://github.com/ixoworld/ixo-portal.git HEAD > /dev/null
+
       - run: pnpm install --frozen-lockfile
       # The Workers runtime resolves @ixo/ucan, @ixo/common/ai/decisions and
       # @ixo/ixo-transaction through their built `dist`, so they (and their
