@@ -1,5 +1,19 @@
 # @ixo/oracles-chain-client
 
+## 2.2.0
+
+### Minor Changes
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - `Authz` loads its default authz query client (`createRpc` + the authz `QueryClientImpl`, and with them `@cosmjs/tendermint-rpc`) on first use with `import()`, so a browser bundle that only imports `Authz` no longer carries the RPC client. Same endpoint, same timing (the client is still created when `Authz` is constructed).
+
+  Requires `@ixo/impactxclient-sdk@3.2.0` (the tree-shakable SDK with the `queries/rpc` subpath); the published 3.1.0 does not have the subpaths this client imports.
+
+### Patch Changes
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Use `@ixo/impactxclient-sdk@3.2.0` through exact-module imports instead of its root namespaces, so bundlers keep only the codecs the client uses and an app with SDK 3.2.0 holds one copy. `Authz` builds only the authz query module by default (`createRpc` + the authz `QueryClientImpl`; the full `QueryClient` is still accepted) and loads the full Msg registry only to decode an unknown authorization type.
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Fewer bytes and round trips for browser clients. `@ixo/oracles-chain-client` adds the `GetEntityByIdLean` query (`id`, `service`, `linkedResource`), used by the settings-resource lookup (authz config, pricing, agent card); `@ixo/oracles-client-sdk`'s `useOraclesConfig` reads the oracle's services with it instead of the full entity document. `Entities.getEntityById` and `GetEntityById` are unchanged. The Workers shell answers CORS preflights with `Access-Control-Max-Age: 7200`, and `GET /models` is sent with `Cache-Control: public, max-age=300, stale-while-revalidate=3600`.
+
 ## 2.1.7
 
 ### Patch Changes
