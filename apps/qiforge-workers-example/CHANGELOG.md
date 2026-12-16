@@ -1,5 +1,12 @@
 # qiforge-workers-example
 
+## 0.0.93
+
+### Patch Changes
+
+- Updated dependencies [[`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2)]:
+  - @ixo/oracle-runtime-workers@0.69.3
+
 ## 0.0.92
 
 ### Patch Changes
