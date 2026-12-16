@@ -1,5 +1,6 @@
 import { type DeliverTxResponse } from '@cosmjs/stargate';
-import { ixo, utils } from '@ixo/impactxclient-sdk';
+import { MsgCreateEntity } from '@ixo/impactxclient-sdk/codegen/ixo/entity/v1beta1/tx';
+import { getValueFromEvents } from '@ixo/impactxclient-sdk/utils/common';
 import { gqlClient } from '../../gql/index.js';
 import { getSettingsResource } from '../../utils/get-settings-resouce.js';
 import type { Client } from '../client.js';
@@ -58,7 +59,7 @@ export class Entities {
     }
 
     // the function only needs the events array
-    const did = utils.common.getValueFromEvents(
+    const did = getValueFromEvents(
       {
         events: tx.events,
       } as unknown as DeliverTxResponse,
@@ -86,7 +87,7 @@ export class Entities {
    */
   public async create(value: CreateEntityParams): Promise<string> {
     const buffer = Buffer.from(value);
-    const decodedMessage = ixo.entity.v1beta1.MsgCreateEntity.decode(buffer);
+    const decodedMessage = MsgCreateEntity.decode(buffer);
     const did = await this.client.runWithInitiatedClient(async (client) => {
       const txRes = await client.signAndBroadcast([
         {
@@ -95,7 +96,7 @@ export class Entities {
         },
       ]);
 
-      return utils.common.getValueFromEvents(txRes, 'wasm', 'token_id');
+      return getValueFromEvents(txRes, 'wasm', 'token_id');
     });
     return did;
   }

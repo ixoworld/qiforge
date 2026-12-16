@@ -60,8 +60,10 @@ export type {
   SignTransactionHandlerOptions,
 } from './handler.js';
 export {
+  CODEC_LOAD_ERROR_MESSAGE,
+  CodecLoadError,
   encodeAuthorization,
   resolveProtoCodec,
   toEncodeObject,
 } from './proto.js';
-export type { EncodeObject } from './proto.js';
+export type { EncodeObject, ProtoCodec } from './proto.js';

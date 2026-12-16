@@ -469,7 +469,7 @@ describe('create-group', () => {
     ).toThrow(/threshold/);
   });
 
-  it('encodes exactly the bytes of the Portal’s multisig group message', () => {
+  it('encodes exactly the bytes of the Portal’s multisig group message', async () => {
     const codes = DAODAO_CODE_IDS.testnet;
     const members = [MEMBER_1, MEMBER_2, MEMBER_3].map((addr) => ({
       addr,
@@ -534,7 +534,7 @@ describe('create-group', () => {
       sender: SENDER,
     });
 
-    const encoded = toEncodeObject(
+    const encoded = await toEncodeObject(
       validateMessage(groupMessage(), { network: 'testnet' }),
     );
     expect(encoded.typeUrl).toBe('/cosmwasm.wasm.v1.MsgInstantiateContract');
@@ -906,15 +906,17 @@ describe('proposal steps', () => {
     ).toThrow(/vote/);
   });
 
-  it('encodes the step as the UTF-8 JSON the contract reads, no funds', () => {
-    const vote = toEncodeObject(
-      buildDaoDaoProposalMessage({
-        action: 'vote',
-        sender: MEMBER_1,
-        proposalModule: PROPOSAL_MODULE,
-        proposalId: 3,
-        vote: 'yes',
-      }),
+  it('encodes the step as the UTF-8 JSON the contract reads, no funds', async () => {
+    const vote = (
+      await toEncodeObject(
+        buildDaoDaoProposalMessage({
+          action: 'vote',
+          sender: MEMBER_1,
+          proposalModule: PROPOSAL_MODULE,
+          proposalId: 3,
+          vote: 'yes',
+        }),
+      )
     ).value;
     if (!isRecord(vote) || !(vote.msg instanceof Uint8Array)) {
       throw new Error('no msg bytes');
@@ -927,16 +929,18 @@ describe('proposal steps', () => {
     expect(vote.contract).toBe(PROPOSAL_MODULE);
   });
 
-  it('encodes each proposal action as a stargate message of its protobuf', () => {
-    const encoded = toEncodeObject(
-      buildDaoDaoProposalMessage({
-        action: 'propose',
-        sender: MEMBER_1,
-        contract: PRE_PROPOSE,
-        title: 'Pay the repairer',
-        description: 'The group sends 500 IXO',
-        actions: [groupSend()],
-      }),
+  it('encodes each proposal action as a stargate message of its protobuf', async () => {
+    const encoded = (
+      await toEncodeObject(
+        buildDaoDaoProposalMessage({
+          action: 'propose',
+          sender: MEMBER_1,
+          contract: PRE_PROPOSE,
+          title: 'Pay the repairer',
+          description: 'The group sends 500 IXO',
+          actions: [groupSend()],
+        }),
+      )
     ).value;
     if (!isRecord(encoded)) throw new Error('no value');
     const send = cosmos.bank.v1beta1.MsgSend;

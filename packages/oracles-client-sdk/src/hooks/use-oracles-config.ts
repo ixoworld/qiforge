@@ -27,7 +27,7 @@ export const useOraclesConfig = (
   const { data, isLoading } = useQuery({
     queryKey: ['oracles-config', oracleId],
     queryFn: async () => {
-      const res = await gqlClient.GetEntityById({ id: oracleId });
+      const res = await gqlClient.GetEntityByIdLean({ id: oracleId });
       return res.entity;
     },
     enabled: Boolean(oracleId),

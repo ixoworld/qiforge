@@ -94,6 +94,18 @@ const MyOracleComponent = () => {
 };
 ```
 
+## 2.2.0: smaller browser bundles
+
+**What changed.**
+
+- **Imports.** The client no longer imports the SDK's root namespaces (`ixo`, `cosmos`, `utils`, …). It imports each codec and helper from its own module, e.g. `@ixo/impactxclient-sdk/codegen/cosmos/authz/v1beta1/tx` and `@ixo/impactxclient-sdk/utils/proto`. Bundlers therefore keep only the codecs it uses, and an app that also depends on the SDK holds a single copy of it.
+- **`Authz` default query client.** It used to be `createQueryClient`, which loads every query module of the chain. It now holds only the authz query module (`createRpc` + the authz `QueryClientImpl`). It is loaded with `import()` on first use, so a bundle that only imports `Authz` no longer carries the RPC client. The endpoint is the same, and the client is still created when `Authz` is constructed.
+- **Unknown authorization types.** `Authz` loads the full Msg registry only when it must decode an authorization type it does not know.
+
+**Who needs to change code.** Nobody who uses the public API. The second constructor parameter of `Authz` is now the structural type `AuthzQueryClient` (exported from `@ixo/oracles-chain-client/react`). The SDK's full `QueryClient` still satisfies it, so `new Authz(config, createQueryClient(rpc))` keeps compiling.
+
+**Requirement.** `@ixo/impactxclient-sdk` `3.2.0` or later. The published 3.1.0 lacks some of the import paths used here (e.g. `queries/rpc`). The SDK update itself is backwards compatible: see the SDK's `TREE_SHAKING.md`.
+
 ## API Documentation
 
 Complete documentation for all modules:

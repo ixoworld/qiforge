@@ -119,7 +119,21 @@ describe('no signing capability on the oracle side', () => {
     const reactImports = sourceFiles(join(root, 'src', 'react')).flatMap(
       importedModules,
     );
-    expect([...new Set(reactImports)].sort()).toEqual([
+    // The codec registry loads single generated message modules of the SDK
+    // (`…/module/codegen/<package>/tx.js`, `…/authz.js`): codecs, no clients.
+    const CODEC_MODULE =
+      /^@ixo\/impactxclient-sdk\/module\/codegen\/[a-z0-9_/]+\/(?:tx|authz)\.js$/;
+    const codecModules = reactImports.filter((specifier) =>
+      specifier.startsWith('@ixo/impactxclient-sdk/module/codegen/'),
+    );
+    expect(codecModules.length).toBeGreaterThan(0);
+    expect(
+      codecModules.filter((specifier) => !CODEC_MODULE.test(specifier)),
+    ).toEqual([]);
+    const otherImports = reactImports.filter(
+      (specifier) => !codecModules.includes(specifier),
+    );
+    expect([...new Set(otherImports)].sort()).toEqual([
       '@ixo/impactxclient-sdk',
       '@ixo/oracles-client-sdk',
       'react',

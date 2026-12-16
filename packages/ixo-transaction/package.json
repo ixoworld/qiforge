@@ -52,6 +52,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "codecs:generate": "tsc -p tsconfig.build.json && node scripts/generate-codec-registry.mjs",
     "prepublishOnly": "node ../../scripts/assert-no-vendored-overrides.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
@@ -63,7 +64,7 @@
     "protobufjs": "^7.6.5"
   },
   "peerDependencies": {
-    "@ixo/impactxclient-sdk": "^3.0.0",
+    "@ixo/impactxclient-sdk": "^3.2.0",
     "@ixo/oracles-client-sdk": "^1.5.0",
     "react": ">=18.0.0"
   },
@@ -76,7 +77,7 @@
     }
   },
   "devDependencies": {
-    "@ixo/impactxclient-sdk": "3.0.0",
+    "@ixo/impactxclient-sdk": "3.2.0",
     "@ixo/oracles-client-sdk": "workspace:*",
     "@ixo/typescript-config": "workspace:*",
     "@ixo/vitest-config": "workspace:*",

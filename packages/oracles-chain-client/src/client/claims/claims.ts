@@ -1,5 +1,9 @@
 import { type Coin } from '@cosmjs/proto-signing';
-import { cosmos, ixo } from '@ixo/impactxclient-sdk';
+import { MsgExec } from '@ixo/impactxclient-sdk/codegen/cosmos/authz/v1beta1/tx';
+import {
+  MsgClaimIntent,
+  MsgSubmitClaim,
+} from '@ixo/impactxclient-sdk/codegen/ixo/claims/v1beta1/tx';
 import { type ICreateVerifiableCredentialArgs } from '@veramo/core';
 import { MatrixBotService } from 'src/matrix-bot/matrix-bot.service.js';
 import { createUcanTokenProvider } from 'src/matrix-bot/ucan-token-provider.js';
@@ -43,13 +47,13 @@ export class Claims {
     return this.client.runWithInitiatedClient(async (client) => {
       const message = {
         typeUrl: '/cosmos.authz.v1beta1.MsgExec',
-        value: cosmos.authz.v1beta1.MsgExec.fromPartial({
+        value: MsgExec.fromPartial({
           grantee: client.address,
           msgs: [
             {
               typeUrl: '/ixo.claims.v1beta1.MsgClaimIntent',
-              value: ixo.claims.v1beta1.MsgClaimIntent.encode(
-                ixo.claims.v1beta1.MsgClaimIntent.fromPartial({
+              value: MsgClaimIntent.encode(
+                MsgClaimIntent.fromPartial({
                   agentAddress: client.address,
                   agentDid: `did:ixo:${client.address}`,
                   collectionId: userClaimCollection,
@@ -88,13 +92,13 @@ export class Claims {
     const adminAddress = collection.admin;
     const message = {
       typeUrl: '/cosmos.authz.v1beta1.MsgExec',
-      value: cosmos.authz.v1beta1.MsgExec.fromPartial({
+      value: MsgExec.fromPartial({
         grantee: this.client.address,
         msgs: [
           {
             typeUrl: '/ixo.claims.v1beta1.MsgSubmitClaim',
-            value: ixo.claims.v1beta1.MsgSubmitClaim.encode(
-              ixo.claims.v1beta1.MsgSubmitClaim.fromPartial({
+            value: MsgSubmitClaim.encode(
+              MsgSubmitClaim.fromPartial({
                 adminAddress,
                 agentAddress: this.client.address,
                 agentDid: `did:ixo:${this.client.address}`,

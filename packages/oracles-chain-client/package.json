@@ -105,7 +105,7 @@
     "@cosmjs/proto-signing": "0.39.0",
     "@cosmjs/stargate": "0.39.0",
     "@ixo/did-provider-x": "^0.1.1",
-    "@ixo/impactxclient-sdk": "3.0.0",
+    "@ixo/impactxclient-sdk": "3.2.0",
     "@ixo/logger": "workspace:*",
     "@ixo/matrixclient-sdk": "^3.0.0",
     "@ixo/ucan": "workspace:*",

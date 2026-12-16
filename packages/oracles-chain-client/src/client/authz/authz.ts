@@ -1,11 +1,25 @@
 import {
-  cosmos,
-  createQueryClient,
-  createRegistry,
-  ixo,
-  type QueryClient,
-  utils,
-} from '@ixo/impactxclient-sdk';
+  GenericAuthorization,
+  Grant,
+} from '@ixo/impactxclient-sdk/codegen/cosmos/authz/v1beta1/authz';
+import {
+  MsgExec,
+  MsgGrant,
+} from '@ixo/impactxclient-sdk/codegen/cosmos/authz/v1beta1/tx';
+import { SendAuthorization } from '@ixo/impactxclient-sdk/codegen/cosmos/bank/v1beta1/authz';
+import { MsgSend } from '@ixo/impactxclient-sdk/codegen/cosmos/bank/v1beta1/tx';
+import { Coin } from '@ixo/impactxclient-sdk/codegen/cosmos/base/v1beta1/coin';
+import {
+  CreateClaimAuthorizationType,
+  SubmitClaimAuthorization,
+} from '@ixo/impactxclient-sdk/codegen/ixo/claims/v1beta1/authz';
+import { MsgCreateClaimAuthorization } from '@ixo/impactxclient-sdk/codegen/ixo/claims/v1beta1/tx';
+import type { QueryClientImpl as AuthzQueryClientImpl } from '@ixo/impactxclient-sdk/codegen/cosmos/authz/v1beta1/query.rpc.Query';
+import {
+  numberToLong,
+  toDuration,
+  toTimestamp,
+} from '@ixo/impactxclient-sdk/utils/proto';
 import { gqlClient } from '../../gql/index.js';
 import { addDays } from '../../utils/general.js';
 import { getSettingsResource } from '../../utils/get-settings-resouce.js';
@@ -39,10 +53,34 @@ export const DEFAULT_INTENT_DURATION_NS = (
   3
 ).toString();
 
+/**
+ * The chain queries `Authz` runs. The SDK's full `QueryClient` satisfies it;
+ * the default builds only the authz module, so a browser bundle that uses
+ * `Authz` does not carry every query module of the chain.
+ */
+export interface AuthzQueryClient {
+  cosmos: {
+    authz: { v1beta1: Pick<AuthzQueryClientImpl, 'granteeGrants'> };
+  };
+}
+
+async function createAuthzQueryClient(
+  rpcEndpoint: string,
+): Promise<AuthzQueryClient> {
+  // Loaded on first use: the RPC client (@cosmjs/tendermint-rpc) stays out of
+  // bundles that only import `Authz` (the Portal's every-page bundle).
+  const [{ createRpc }, { QueryClientImpl }] = await Promise.all([
+    import('@ixo/impactxclient-sdk/queries/rpc'),
+    import('@ixo/impactxclient-sdk/codegen/cosmos/authz/v1beta1/query.rpc.Query'),
+  ]);
+  const rpc = await createRpc(rpcEndpoint);
+  return { cosmos: { authz: { v1beta1: new QueryClientImpl(rpc) } } };
+}
+
 export class Authz {
   constructor(
     private readonly config: IAuthzConfig,
-    private readonly queryClientPromise: Promise<QueryClient> = createQueryClient(
+    private readonly queryClientPromise: Promise<AuthzQueryClient> = createAuthzQueryClient(
       process.env.RPC_URL ??
         (process.env.NEXT_PUBLIC_RPC_URL as string) ??
         'https://devnet.ixo.earth/rpc/',
@@ -180,9 +218,7 @@ export class Authz {
         // Decode the authorization based on its type
         switch (authorization.typeUrl) {
           case '/cosmos.authz.v1beta1.GenericAuthorization': {
-            const decoded = cosmos.authz.v1beta1.GenericAuthorization.decode(
-              authorization.value,
-            );
+            const decoded = GenericAuthorization.decode(authorization.value);
             permissions.push({
               msgTypeUrl: decoded.msg,
               granter: granterAddress,
@@ -194,9 +230,7 @@ export class Authz {
             break;
           }
           case '/cosmos.bank.v1beta1.SendAuthorization': {
-            const decoded = cosmos.bank.v1beta1.SendAuthorization.decode(
-              authorization.value,
-            );
+            const decoded = SendAuthorization.decode(authorization.value);
             permissions.push({
               msgTypeUrl: authorization.typeUrl,
               spendLimit: decoded.spendLimit,
@@ -212,7 +246,7 @@ export class Authz {
           case '/ixo.claims.v1beta1.SubmitClaimAuthorization': {
             // Decode submit claim authorization
 
-            const decoded = ixo.claims.v1beta1.SubmitClaimAuthorization.decode(
+            const decoded = SubmitClaimAuthorization.decode(
               authorization.value,
             );
 
@@ -231,6 +265,9 @@ export class Authz {
           // Add more authorization types as needed
           default:
             try {
+              // The full Msg registry, loaded only for an unknown type.
+              const { createRegistry } =
+                await import('@ixo/impactxclient-sdk/stargate_client/customRegistries');
               const registry = createRegistry();
               const typeUrl = authorization.typeUrl;
               const decoded = registry.decode({
@@ -301,24 +338,23 @@ export class Authz {
 
     const message = {
       typeUrl: '/cosmos.authz.v1beta1.MsgExec',
-      value: cosmos.authz.v1beta1.MsgExec.fromPartial({
+      value: MsgExec.fromPartial({
         grantee: accountAddress,
         msgs: [
           {
             typeUrl: '/ixo.claims.v1beta1.MsgCreateClaimAuthorization',
-            value: ixo.claims.v1beta1.MsgCreateClaimAuthorization.encode(
-              ixo.claims.v1beta1.MsgCreateClaimAuthorization.fromPartial({
+            value: MsgCreateClaimAuthorization.encode(
+              MsgCreateClaimAuthorization.fromPartial({
                 creatorAddress: accountAddress,
                 creatorDid: `did:ixo:${accountAddress}`,
                 adminAddress,
                 granteeAddress: oracleAddress,
                 collectionId: claimCollectionId,
-                agentQuota: utils.proto.numberToLong(agentQuota),
-                intentDurationNs: utils.proto.toDuration(intentDurationNs),
+                agentQuota: numberToLong(agentQuota),
+                intentDurationNs: toDuration(intentDurationNs),
                 maxAmount,
 
-                authType:
-                  ixo.claims.v1beta1.CreateClaimAuthorizationType.SUBMIT,
+                authType: CreateClaimAuthorizationType.SUBMIT,
               }),
             ).finish(),
           },
@@ -349,19 +385,19 @@ export class Authz {
   ) {
     return {
       typeUrl: '/cosmos.authz.v1beta1.MsgGrant',
-      value: cosmos.authz.v1beta1.MsgGrant.fromPartial({
+      value: MsgGrant.fromPartial({
         granter: payload.granterAddress,
         grantee: payload.granteeAddress,
-        grant: cosmos.authz.v1beta1.Grant.fromPartial({
+        grant: Grant.fromPartial({
           authorization: {
             typeUrl: '/cosmos.authz.v1beta1.GenericAuthorization',
-            value: cosmos.authz.v1beta1.GenericAuthorization.encode(
-              cosmos.authz.v1beta1.GenericAuthorization.fromPartial({
+            value: GenericAuthorization.encode(
+              GenericAuthorization.fromPartial({
                 msg: payload.permission,
               }),
             ).finish(),
           },
-          expiration: utils.proto.toTimestamp(
+          expiration: toTimestamp(
             addDays(new Date(), payload.expirationDays ?? 30),
           ),
         }),
@@ -378,7 +414,7 @@ export class Authz {
   ) {
     return {
       typeUrl: '/cosmos.authz.v1beta1.MsgExec',
-      value: cosmos.authz.v1beta1.MsgExec.fromPartial({
+      value: MsgExec.fromPartial({
         grantee: payload.granteeAddress,
         msgs: payload.messages,
       }),
@@ -397,16 +433,16 @@ export class Authz {
   ) {
     return {
       typeUrl: '/cosmos.authz.v1beta1.MsgGrant',
-      value: cosmos.authz.v1beta1.MsgGrant.fromPartial({
+      value: MsgGrant.fromPartial({
         granter: payload.granterAddress,
         grantee: payload.granteeAddress,
-        grant: cosmos.authz.v1beta1.Grant.fromPartial({
+        grant: Grant.fromPartial({
           authorization: {
             typeUrl: '/cosmos.bank.v1beta1.SendAuthorization',
-            value: cosmos.bank.v1beta1.SendAuthorization.encode(
-              cosmos.bank.v1beta1.SendAuthorization.fromPartial({
+            value: SendAuthorization.encode(
+              SendAuthorization.fromPartial({
                 spendLimit: payload.spendLimit?.map((spendLimit) =>
-                  cosmos.base.v1beta1.Coin.fromPartial({
+                  Coin.fromPartial({
                     amount: spendLimit.amount,
                     denom: spendLimit.denom,
                   }),
@@ -414,7 +450,7 @@ export class Authz {
               }),
             ).finish(),
           },
-          expiration: utils.proto.toTimestamp(
+          expiration: toTimestamp(
             addDays(new Date(), payload.expirationDays ?? 30),
           ),
         }),
@@ -434,15 +470,15 @@ export class Authz {
   ) {
     return {
       typeUrl: '/cosmos.authz.v1beta1.MsgExec',
-      value: cosmos.authz.v1beta1.MsgExec.fromPartial({
+      value: MsgExec.fromPartial({
         grantee: payload.granteeAddress,
         msgs: [
           {
             typeUrl: '/cosmos.bank.v1beta1.MsgSend',
-            value: cosmos.bank.v1beta1.MsgSend.encode(
-              cosmos.bank.v1beta1.MsgSend.fromPartial({
+            value: MsgSend.encode(
+              MsgSend.fromPartial({
                 amount: payload.amounts?.map((amount) =>
-                  cosmos.base.v1beta1.Coin.fromPartial({
+                  Coin.fromPartial({
                     amount: amount.amount,
                     denom: amount.denom,
                   }),
