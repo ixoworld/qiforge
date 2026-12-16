@@ -61,7 +61,7 @@
   "dependencies": {
     "@cosmjs/proto-signing": "^0.39.0",
     "@cosmjs/stargate": "^0.39.0",
-    "@ixo/impactxclient-sdk": "^3.0.0",
+    "@ixo/impactxclient-sdk": "^3.2.0",
     "@ixo/logger": "workspace:*",
     "@ixo/matrix": "workspace:*",
     "@ixo/oracles-chain-client": "workspace:*",

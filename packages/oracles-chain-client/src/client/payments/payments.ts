@@ -1,4 +1,6 @@
-import { cosmos, ixo } from '@ixo/impactxclient-sdk';
+import { MsgExec } from '@ixo/impactxclient-sdk/codegen/cosmos/authz/v1beta1/tx';
+import { EvaluationStatus } from '@ixo/impactxclient-sdk/codegen/ixo/claims/v1beta1/claims';
+import { MsgEvaluateClaim } from '@ixo/impactxclient-sdk/codegen/ixo/claims/v1beta1/tx';
 import {
   type TOraclePricingLisJSONLD,
   type TOraclePricingListSchemaResponse,
@@ -98,19 +100,19 @@ export class Payments {
     if (isEvaluated) {
       const status = claim.claim?.evaluationByClaimId?.status;
       throw new ValidationError(
-        `Claim ${params.claimId} already evaluated (${status ? ixo.claims.v1beta1.EvaluationStatus[status] : 'unknown'}), cannot pay`,
+        `Claim ${params.claimId} already evaluated (${status ? EvaluationStatus[status] : 'unknown'}), cannot pay`,
       );
     }
 
     const msg = {
       typeUrl: '/cosmos.authz.v1beta1.MsgExec',
-      value: cosmos.authz.v1beta1.MsgExec.fromPartial({
+      value: MsgExec.fromPartial({
         grantee: params.userAddress,
         msgs: [
           {
             typeUrl: '/ixo.claims.v1beta1.MsgEvaluateClaim',
-            value: ixo.claims.v1beta1.MsgEvaluateClaim.encode(
-              ixo.claims.v1beta1.MsgEvaluateClaim.fromPartial({
+            value: MsgEvaluateClaim.encode(
+              MsgEvaluateClaim.fromPartial({
                 adminAddress: params.adminAddress,
                 agentAddress: params.userAddress,
                 agentDid: `did:ixo:${params.userAddress}`,

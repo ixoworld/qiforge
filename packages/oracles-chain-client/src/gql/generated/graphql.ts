@@ -6282,6 +6282,20 @@ export type GetEntityByIdQuery = {
   } | null;
 };
 
+export type GetEntityByIdLeanQueryVariables = Exact<{
+  id: Scalars['String']['input'];
+}>;
+
+export type GetEntityByIdLeanQuery = {
+  __typename?: 'Query';
+  entity: {
+    __typename?: 'Entity';
+    id: string;
+    service: any;
+    linkedResource: any;
+  } | null;
+};
+
 export type GetEntityByTypeQueryVariables = Exact<{
   type: Scalars['String']['input'];
 }>;

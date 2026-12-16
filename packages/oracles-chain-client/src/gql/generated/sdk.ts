@@ -6285,6 +6285,20 @@ export type GetEntityByIdQuery = {
   } | null;
 };
 
+export type GetEntityByIdLeanQueryVariables = Exact<{
+  id: Scalars['String']['input'];
+}>;
+
+export type GetEntityByIdLeanQuery = {
+  __typename?: 'Query';
+  entity: {
+    __typename?: 'Entity';
+    id: string;
+    service: any;
+    linkedResource: any;
+  } | null;
+};
+
 export type GetEntityByTypeQueryVariables = Exact<{
   type: Scalars['String']['input'];
 }>;
@@ -6473,6 +6487,15 @@ export const GetEntityByIdDocument = gql`
     }
   }
 `;
+export const GetEntityByIdLeanDocument = gql`
+  query GetEntityByIdLean($id: String!) {
+    entity(id: $id) {
+      id
+      service
+      linkedResource
+    }
+  }
+`;
 export const GetEntityByTypeDocument = gql`
   query GetEntityByType($type: String!) {
     entities(filter: { type: { equalTo: $type } }) {
@@ -6639,6 +6662,24 @@ export function getSdk(
             signal,
           }),
         'GetEntityById',
+        'query',
+        variables,
+      );
+    },
+    GetEntityByIdLean(
+      variables: GetEntityByIdLeanQueryVariables,
+      requestHeaders?: GraphQLClientRequestHeaders,
+      signal?: RequestInit['signal'],
+    ): Promise<GetEntityByIdLeanQuery> {
+      return withWrapper(
+        (wrappedRequestHeaders) =>
+          client.request<GetEntityByIdLeanQuery>({
+            document: GetEntityByIdLeanDocument,
+            variables,
+            requestHeaders: { ...requestHeaders, ...wrappedRequestHeaders },
+            signal,
+          }),
+        'GetEntityByIdLean',
         'query',
         variables,
       );

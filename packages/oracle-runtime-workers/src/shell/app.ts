@@ -152,6 +152,13 @@ export interface PluginRoute {
   ) => Response | Promise<Response>;
 }
 
+/** `Access-Control-Max-Age` of the shell's CORS preflight answers. */
+export const CORS_PREFLIGHT_MAX_AGE_SECONDS = 7200;
+
+/** `Cache-Control` of `GET /models` (the same catalog for every caller). */
+export const MODELS_CACHE_CONTROL =
+  'public, max-age=300, stale-while-revalidate=3600';
+
 /** What `GET /models` hands its payload provider besides the env. */
 export interface ListModelsOptions {
   waitUntil?: (work: Promise<unknown>) => void;
@@ -471,6 +478,10 @@ export function createShell(
         'accept',
       ],
       exposeHeaders: ['x-request-id'],
+      // Lets the browser reuse a preflight for two hours (Chrome's cap is
+      // 7200 s, Firefox's 86400 s). Without it every authenticated request,
+      // the 30 s `/runs/active` poll included, costs a second round trip.
+      maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
     })(c, next);
   });
 
@@ -543,6 +554,10 @@ export function createShell(
   });
   app.get('/models', async (c) => {
     const waitUntil = executionWaitUntil(c);
+    // The catalog is the same for every caller (deployment config plus
+    // OpenRouter prices the isolate already caches for an hour), so browsers
+    // and shared caches may keep it for a few minutes.
+    c.header('Cache-Control', MODELS_CACHE_CONTROL);
     return c.json(
       (await opts.listModels?.(c.env, waitUntil ? { waitUntil } : {})) ?? {
         models: [],

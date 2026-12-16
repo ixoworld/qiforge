@@ -65,7 +65,7 @@ const SIGNER = req('signer', 'address');
 
 /**
  * Canonical catalog of v1-supported IXO transaction messages. Each entry lists
- * every field of the Msg in `@ixo/impactxclient-sdk@3.0.0`, with the kind its
+ * every field of the Msg in `@ixo/impactxclient-sdk@3.1.0`, with the kind its
  * protobuf type validates as (`tests/catalog-sdk.test.ts` checks both against
  * the SDK's generated codecs). `names`, `bonds`, `liquidstake`, and generic
  * Cosmos authz are intentionally out of v1 (see `DEFERRED_MODULES`).
