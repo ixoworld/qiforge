@@ -3,6 +3,7 @@ import { createRuntimeCore } from '../core';
 import { makeEnv } from '../core/test-fixtures';
 import type { TopicDeliverableResult } from '../tasks/topic-deliverables';
 import { createUserOracleDO } from './user-oracle-do';
+import { DoSizeReporter } from './size-analytics';
 
 const USER_DID = 'did:ixo:owner';
 const DAY_MS = 24 * 60 * 60_000;
@@ -95,6 +96,8 @@ function bootedObject(opts: { startThrows?: boolean } = {}) {
     lastAccessAt: null,
     persistedAccessAt: null,
     taskScheduler: scheduler,
+    // The constructor's field: the size points, unbound here.
+    sizeReporter: new DoSizeReporter(undefined, 'UserOracleDO', '', undefined),
   });
   const call = async (method: string, ...args: unknown[]): Promise<unknown> =>
     Reflect.apply(Reflect.get(host, method), host, args);
