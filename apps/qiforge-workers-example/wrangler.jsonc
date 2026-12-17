@@ -50,6 +50,15 @@
   // $0.50 per 1,000 unique transformations after 5,000 free a month. Without
   // it images go as they are. See docs/configuration.md ("Wrangler config").
   // "images": { "binding": "IMAGES" },
+  // Durable Object size points: each user object writes its SQLite size so
+  // the monitor can alert on the largest one (10 GB cap). Dataset name =
+  // "do_sizes_" + this script's name with "-" as "_". Left as a comment:
+  // deploying any Analytics Engine binding fails ([10089] "You need to
+  // enable Analytics Engine") on an account where it is not enabled. See
+  // docs/configuration.md ("Wrangler config").
+  // "analytics_engine_datasets": [
+  //   { "binding": "DO_SIZE_ANALYTICS", "dataset": "do_sizes_qiforge_workers_example" },
+  // ],
   "durable_objects": {
     "bindings": [
       // One instance per (user DID, oracle): the user's SQLite working copy +

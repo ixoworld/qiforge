@@ -2976,6 +2976,97 @@ card 2: title and text together must stay within 157 characters in a
 carousel`. A quoted link label is cut to `"…"`; never a title, a text or a
 link.
 
+## Durable Object size points
+
+Every Durable Object has a 10 GB storage cap of its own, and Cloudflare keeps
+no per-object size anywhere central: a namespace total says nothing about
+the largest object in it. So each `UserOracleDO` writes its own size to
+Workers Analytics Engine when the oracle binds the optional
+`DO_SIZE_ANALYTICS` dataset ([configuration](configuration.md#ops-and-misc)),
+and ixo-monitor alerts on the largest one (`src/do/size-analytics.ts`).
+
+- **What is measured:** `ctx.storage.sql.databaseSize`, the object's whole
+  SQLite database: the working copy's chunks, the `ctx.storage` keys and
+  everything else the object keeps. That is the number the 10 GB cap
+  applies to. The Slack watermark alerts (`SLACK_ALERT_WEBHOOK_URL`,
+  [configuration](configuration.md#ops-and-misc)) measure the working-copy
+  file only and are unchanged.
+- **When:** from `ready()` (the boot's point, then later requests), from
+  `markDirty()` (every write to the working copy) and from the owner-copy
+  flush. Throttled in memory per live instance: at most one point an hour,
+  unless the database grew by 100 MB (104,857,600 bytes) or more since the
+  last point. A new instance (after an unload) writes its first point at
+  boot. No storage reads or writes of its own, no alarms, and it never
+  wakes an object: an object can only grow while it runs, and then it
+  reports. Writes made outside the working copy (`ctx.storage` keys:
+  action-card drafts, history backlog, short-lived blobs) are measured by
+  the next call.
+- **Never in the way:** `writeDataPoint` is not awaited and is in a `try`;
+  nothing here throws. Unbound: nothing is read, written or logged.
+- **Nothing personal:** the class name and the object id only (the
+  64-hex `ctx.id.toString()`, which Cloudflare derives from the object's
+  name and which does not contain it). Never a DID, user id, name or any other personal value; a class
+  name or object id that does not look like one turns the reporter off.
+
+**Dataset name: one per Worker script**, `do_sizes_` + the script name
+(`name` in its wrangler file) with every `-` replaced by `_`. Script
+`ixo-companion-mainnet` → dataset `do_sizes_ixo_companion_mainnet`. There
+is no other setting: the monitor derives the same name from the namespace's
+script, and a dataset under any other name makes it say "cannot check",
+never go quiet. In a split deployment, bind it in the script that holds
+`UserOracleDO` (the oracle script, not the gateway script).
+
+| Column    | Meaning                                                                                                |
+| --------- | ------------------------------------------------------------------------------------------------------ |
+| `index1`  | The class name: `UserOracleDO` (constant per class; never the object id, which would degrade sampling) |
+| `blob1`   | `size`                                                                                                 |
+| `blob2`   | The class name again                                                                                   |
+| `blob3`   | The object id, `ctx.id.toString()` (64 hex characters)                                                 |
+| `blob4`   | Layout version: `v1`                                                                                   |
+| `double1` | `ctx.storage.sql.databaseSize` in bytes                                                                |
+| `double2` | 1                                                                                                      |
+
+An oracle's own SQLite-backed Durable Object classes (the Yo oracle's
+`YoTrackingDO`, `GenuGrantLedgerDO`) write to the same binding with the
+exported helper, one reporter per live instance:
+
+```ts
+import { DoSizeReporter } from '@ixo/oracle-runtime-workers';
+
+export class YoTrackingDO extends DurableObject<Env> {
+  private readonly sizeReporter = new DoSizeReporter(
+    this.env.DO_SIZE_ANALYTICS,
+    'YoTrackingDO', // the class_name in wrangler
+    this.ctx.id,
+    this.ctx.storage,
+  );
+  // …then, once the object is ready and after work that can grow storage:
+  //   this.sizeReporter.report();
+}
+```
+
+Largest objects of a script in the last 48 hours (the latest size of each;
+replace the dataset and class):
+
+```sql
+SELECT blob3 AS object_id,
+  argMax(double1, timestamp) AS bytes,
+  round(argMax(double1, timestamp) / 1073741824, 2) AS gb,
+  max(timestamp) AS last_seen
+FROM do_sizes_ixo_companion_mainnet
+WHERE index1 = 'UserOracleDO' AND blob1 = 'size' AND blob4 = 'v1'
+  AND timestamp > NOW() - INTERVAL '2' DAY
+GROUP BY object_id
+ORDER BY bytes DESC
+LIMIT 20
+```
+
+To find whose object it is, an operator with the user's DID compares
+`USER_ORACLE.idFromName(userObjectName(userDid, ORACLE_DID)).toString()`
+with `object_id`; the dataset
+itself cannot name anyone. Kept three months, like every Analytics Engine
+dataset.
+
 ## Write claims and turn usage
 
 `turn_write_claims` (in the user's run ledger, next to `turn_runs` and

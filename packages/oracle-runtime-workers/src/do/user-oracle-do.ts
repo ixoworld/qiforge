@@ -309,6 +309,7 @@ import {
   postSlackAlert,
   storageAlertText,
 } from './size-alerts';
+import { DoSizeReporter } from './size-analytics';
 import {
   SessionsStore,
   UNTITLED_SESSION,
@@ -1447,6 +1448,17 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private compactCursors: CompactCursors | null = null;
     /** Memoised `META_SIZE_ALERT_GB` (null = not yet read from storage). */
     private sizeAlertGb: number | null = null;
+    /**
+     * This instance's size points (`DO_SIZE_ANALYTICS`; off when unbound):
+     * written from `ready()`, `markDirty()` and the flush, throttled in
+     * memory to one an hour or one per 100 MB of growth.
+     */
+    private readonly sizeReporter = new DoSizeReporter(
+      this.env.DO_SIZE_ANALYTICS,
+      'UserOracleDO',
+      this.ctx.id,
+      this.ctx.storage,
+    );
     private taskScheduler: TaskScheduler | null = null;
 
     /** Per-room user preferences (room state, Node-compatible envelope). */
@@ -1696,6 +1708,10 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           `UserOracleDO bound to ${this.userDid} received a request for ${identity.userDid}`,
         );
       }
+      // The boot's size point, then at most one an hour (or per 100 MB):
+      // storage written outside the working copy (`ctx.storage` keys) is
+      // measured by the next request's call.
+      this.sizeReporter.report();
       if (options.recordAccess !== false) await this.recordAccess();
       if (delegationReplaced) await this.onDelegationReplaced();
     }
@@ -3041,6 +3057,9 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
      * and the tick that serves it re-arms whatever it leaves pending.
      */
     private markDirty(): void {
+      // Every write to the working copy lands here: its size point is due
+      // when the throttle allows, not only at the daily flush.
+      this.sizeReporter.report();
       if (this.dirty && typeof this.flushAt === 'number') return;
       if (!this.dirty) void this.ctx.storage.put(META_DIRTY, true);
       this.dirty = true;
@@ -6803,6 +6822,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       const store = this.ownerStore;
       if (!db || !store) return { uploaded: false, bytes: 0 };
       this.checkSizeAlert(db.fileSize);
+      this.sizeReporter.report();
       const knownEtag = await this.ctx.storage.get<string>(META_OWNER_ETAG);
       const uploadedGen = await this.ctx.storage.get<number>(META_UPLOADED_GEN);
       if (uploadedGen !== undefined && uploadedGen === db.writeGeneration) {
