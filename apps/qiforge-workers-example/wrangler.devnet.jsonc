@@ -47,6 +47,11 @@
   ],
   // Cloudflare Images: downscales images for the model (see wrangler.jsonc).
   // "images": { "binding": "IMAGES" },
+  // Durable Object size points (see wrangler.jsonc): bind them in this
+  // script, the one that holds UserOracleDO, not in the gateway script.
+  // "analytics_engine_datasets": [
+  //   { "binding": "DO_SIZE_ANALYTICS", "dataset": "do_sizes_mike_devnet_oracle" },
+  // ],
   "durable_objects": {
     "bindings": [
       { "name": "USER_ORACLE", "class_name": "UserOracleDO" },

@@ -205,6 +205,18 @@ export {
 } from './secrets/secrets-service';
 export { createSecretsAdapter } from './do/secrets-adapter';
 
+// --- Durable Object size points (docs/operations.md) ------------------------
+// Any oracle's own SQLite-backed Durable Object class can report its size
+// next to `UserOracleDO`'s through the same `DO_SIZE_ANALYTICS` binding.
+export {
+  DO_SIZE_GROWTH_BYTES,
+  DO_SIZE_INTERVAL_MS,
+  DoSizeReporter,
+  doSizePoint,
+  type DoSizeStorage,
+} from './do/size-analytics';
+export type { OpsAnalyticsDataset } from './channels/ops-analytics';
+
 // --- bring-your-own-credential LLMs ----------------------------------------
 export * from './llm/byo-catalog';
 export { createByoLlmAdapter, type ByoTurnResolution } from './llm/byo-adapter';

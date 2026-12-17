@@ -80,6 +80,28 @@ Both scripts need:
   [operations](operations.md)). `wrangler dev` runs a low-fidelity local
   version of the binding (no charges); `wrangler dev --remote` matches
   production.
+- Optionally a Workers Analytics Engine dataset named `DO_SIZE_ANALYTICS`
+  on the script that holds `UserOracleDO` (the oracle script in a gateway
+  split): each user object writes its own SQLite size, so the monitor can
+  alert on the largest object against the 10 GB cap
+  ([operations](operations.md#durable-object-size-points)). The dataset is
+  named after the script: `do_sizes_` + its `name` with every `-` as `_`.
+  For a script named `ixo-companion-mainnet`:
+
+  ```jsonc
+  "analytics_engine_datasets": [
+    { "binding": "DO_SIZE_ANALYTICS", "dataset": "do_sizes_ixo_companion_mainnet" },
+  ],
+  ```
+
+  A script that already binds `OPS_ANALYTICS` adds the entry to the same
+  array. The dataset is created on its first write. On a Cloudflare account
+  where Analytics Engine is not enabled, `wrangler deploy` of a script with
+  any `analytics_engine_datasets` binding fails with
+  `[code: 10089] You need to enable Analytics Engine`
+  ([workers-sdk#9312](https://github.com/cloudflare/workers-sdk/issues/9312));
+  enable it in the dashboard first. Unbound: nothing is written.
+
 - The other optional bindings are described with their feature below: the
   R2 buckets `TIER_BUCKET` ([storage](#storage)) and `ARTIFACT_BUCKET`
   ([chat delivery](#chat-delivery-and-artefacts)), the `FEEDBACK_RATE_LIMIT`
@@ -536,6 +558,7 @@ per isolate. A refusal for size reports the file's size and the real limit.
 | `LOG_LEVEL`                   | `debug` / `info` / `warn` / `error` (default `info`); also the SDK's log level in the gateway.                                                                                                                                                                                                                                                                                                                                                                                          |
 | `BOOT_LINT_VERBOSE`           | `'true'` logs every plugin-manifest soft warning (`[boot] [plugin] field: …`) and every example that names a tool not registered at boot, one line each. Unset: one `[boot] manifest lint: N soft warning(s) (plugin=count, …)` line and one `[boot] manifest examples: …` line per core build (once per isolate).                                                                                                                                                                      |
 | `OPS_ANALYTICS`               | Optional **binding**, a Workers Analytics Engine dataset (`"analytics_engine_datasets": [{ "binding": "OPS_ANALYTICS", "dataset": "…" }]`): one data point per channel request, index `oracle-runtime` ([operations](operations.md#channel-request-metrics)). Unbound: nothing is written.                                                                                                                                                                                              |
+| `DO_SIZE_ANALYTICS`           | Optional **binding**, a Workers Analytics Engine dataset named `do_sizes_<script name, - as _>` (`"analytics_engine_datasets": [{ "binding": "DO_SIZE_ANALYTICS", "dataset": "do_sizes_ixo_companion_mainnet" }]` for script `ixo-companion-mainnet`): each user object writes its SQLite size, index `UserOracleDO`, at most hourly or per 100 MB of growth ([operations](operations.md#durable-object-size-points); [wrangler](#wrangler-config)). Unbound: nothing is written.       |
 | `CORS_ORIGIN`                 | Default `*`. Preflight answers carry `Access-Control-Max-Age: 7200`.                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 ### Built-in limits

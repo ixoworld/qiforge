@@ -824,6 +824,101 @@ describe('boot', () => {
   });
 });
 
+describe('size points (DO_SIZE_ANALYTICS)', () => {
+  type SizePoint = {
+    indexes?: string[];
+    blobs?: string[];
+    doubles?: number[];
+  };
+  const sizeDataset = () => {
+    const points: SizePoint[] = [];
+    return {
+      points,
+      binding: {
+        writeDataPoint: (point: SizePoint) => {
+          points.push(point);
+        },
+      },
+    };
+  };
+  const databaseSize = (h: UserObjectHarness): number =>
+    h.ctx.storage.sql.databaseSize;
+
+  it('writes the object size once ready, never anything personal', async () => {
+    const { points, binding } = sizeDataset();
+    await withObject(
+      'size-points-ready',
+      { env: { DO_SIZE_ANALYTICS: binding } },
+      async (h) => {
+        await h.ready();
+        expect(points).toEqual([
+          {
+            indexes: ['UserOracleDO'],
+            blobs: ['size', 'UserOracleDO', h.ctx.id.toString(), 'v1'],
+            doubles: [databaseSize(h), 1],
+          },
+        ]);
+        expect(points[0]?.blobs?.[2]).toMatch(/^[0-9a-f]{64}$/);
+        expect(points[0]?.doubles?.[0]).toBeGreaterThan(0);
+        expect(JSON.stringify(points)).not.toContain('did:');
+        // A second request within the hour, a few KB bigger: throttled.
+        await h.writeTurn();
+        await h.ready();
+        await h.call('markDirty');
+        expect(points).toHaveLength(1);
+      },
+    );
+  });
+
+  it('writes the size again from the flush once the hour is up', async () => {
+    const { points, binding } = sizeDataset();
+    const realNow = Date.now.bind(Date);
+    await withObject(
+      'size-points-flush',
+      { env: { DO_SIZE_ANALYTICS: binding } },
+      async (h) => {
+        await h.ready();
+        await h.writeTurn();
+        expect(points).toHaveLength(1);
+        const later = vi
+          .spyOn(Date, 'now')
+          .mockImplementation(() => realNow() + 61 * 60_000);
+        try {
+          await h.call('flushToOwnerStore');
+        } finally {
+          later.mockRestore();
+        }
+        expect(h.store.save).toHaveBeenCalledTimes(1);
+        expect(points).toHaveLength(2);
+        expect(points[1]).toEqual({
+          indexes: ['UserOracleDO'],
+          blobs: ['size', 'UserOracleDO', h.ctx.id.toString(), 'v1'],
+          doubles: [databaseSize(h), 1],
+        });
+      },
+    );
+  });
+
+  it('boots and flushes as before without the binding or with a failing one', async () => {
+    await withObject('size-points-unbound', {}, async (h) => {
+      await verifiedCopy(h);
+    });
+    const throwing = {
+      writeDataPoint: vi.fn(() => {
+        throw new Error('Analytics Engine down');
+      }),
+    };
+    await withObject(
+      'size-points-throwing',
+      { env: { DO_SIZE_ANALYTICS: throwing } },
+      async (h) => {
+        await verifiedCopy(h);
+        expect(throwing.writeDataPoint).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+});
+
 describe('delegations', () => {
   const as = (ucanDelegation: string) =>
     ({ userDid: USER_DID, ucanDelegation }) as const;
