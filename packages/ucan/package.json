@@ -34,6 +34,11 @@
       "import": "./dist/client/create-client.js",
       "default": "./dist/client/create-client.js"
     },
+    "./lite": {
+      "types": "./dist/lite/index.d.ts",
+      "import": "./dist/lite/index.js",
+      "default": "./dist/lite/index.js"
+    },
     "./capabilities": {
       "types": "./dist/capabilities/capability.d.ts",
       "import": "./dist/capabilities/capability.js",
@@ -70,6 +75,7 @@
     "vitest": "^3.2.4"
   },
   "dependencies": {
+    "@noble/ed25519": "1.7.5",
     "@ucanto/client": "9.0.2",
     "@ucanto/core": "10.4.6",
     "@ucanto/interface": "11.0.1",

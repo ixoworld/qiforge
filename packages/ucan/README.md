@@ -25,6 +25,7 @@ UCAN is a decentralized authorization system using cryptographically signed toke
 - 🚀 **Framework-Agnostic** - Works with Express, Fastify, Hono, NestJS, etc.
 - 🛡️ **Replay Protection** - Built-in invocation store prevents replay attacks
 - ⛔ **Revocation** - Check every delegation in a verified proof chain against a revocation registry, in one batched call
+- 🪶 **Small client** - `@ixo/ucan/lite` mints the same delegations and invocations without ucanto, for browser bundles
 
 ## Installation
 
@@ -33,6 +34,20 @@ npm install @ixo/ucan
 # or
 pnpm add @ixo/ucan
 ```
+
+### Entry points
+
+| Import                   | What it holds                                                                                                                             |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ixo/ucan`              | Everything below except `/lite`, plus `createLocalDIDResolver`, the canonical-form helpers and the re-exported ucanto packages            |
+| `@ixo/ucan/validator`    | `createUCANValidator` and its types (services)                                                                                            |
+| `@ixo/ucan/client`       | Keys, delegations and invocations through ucanto (`generateKeypair`, `createDelegation`, `createInvocation`, …)                           |
+| `@ixo/ucan/lite`         | The same client helpers without ucanto, for small browser bundles: Ed25519 only, never validates ([see below](#small-client-ixoucanlite)) |
+| `@ixo/ucan/capabilities` | `defineCapability`                                                                                                                        |
+| `@ixo/ucan/did`          | `createIxoDIDResolver`, `createCompositeDIDResolver`                                                                                      |
+| `@ixo/ucan/did/web`      | `createWebDIDResolver`                                                                                                                    |
+| `@ixo/ucan/store`        | `InMemoryInvocationStore`, `createInvocationStore` (replay protection)                                                                    |
+| `@ixo/ucan/revocation`   | `InMemoryRevocationStore`, `createUcanStoreRevocationChecker`                                                                             |
 
 ## Quick Start
 
@@ -342,6 +357,81 @@ an uploaded token) should check them with the exported canonical-form helpers fi
 same canonical string either way (`CIDv1(dag-cbor, sha2-256)`, base32 — `bafyrei…`). Keep it after
 minting a delegation so you know what to revoke later.
 
+#### Small client: `@ixo/ucan/lite`
+
+`@ixo/ucan/client` (and the root entry) create UCANs through ucanto, which brings its CBOR, CAR and
+CID libraries: about 39 KB gzip in a minified browser bundle. Code that only **creates**
+delegations and invocations can import `@ixo/ucan/lite` instead: about 11 KB gzip, half of it the
+Ed25519 library, with no ucanto in the bundle and no Node `Buffer`. (Each entry bundled on its own
+with esbuild; an app that already bundles some of the same libraries saves less.)
+
+```typescript
+import {
+  signerFromMnemonic,
+  generateKeypair,
+  parseSigner,
+  createDelegation,
+  createInvocation,
+  serializeDelegation,
+  serializeInvocation,
+  parseDelegation,
+} from '@ixo/ucan/lite';
+
+const root = await signerFromMnemonic(mnemonic, 'did:ixo:ixo1...');
+const device = await generateKeypair();
+
+const grant = await createDelegation({
+  issuer: root.signer,
+  audience: device.did,
+  capabilities: [{ can: 'employees/read', with: 'myapp:server' }],
+  expiration: Math.floor(Date.now() / 1000) + 86400,
+});
+const stored = await serializeDelegation(grant); // base64 CAR
+
+const invocation = await createInvocation({
+  issuer: parseSigner(device.privateKey),
+  audience: serverDid,
+  capability: { can: 'employees/read', with: 'myapp:server' },
+  proofs: [parseDelegation(stored)],
+  expiration: Math.floor(Date.now() / 1000) + 300,
+});
+const bearer = await serializeInvocation(invocation); // what validate() reads
+
+// e.g. a QiForge oracle reads it as a bearer token
+await fetch(oracleUrl, {
+  headers: { Authorization: `Bearer ${bearer}`, 'X-Auth-Type': 'ucan' },
+});
+```
+
+Switching from `@ixo/ucan/client` is usually only the import path: the helpers keep their names
+and options. Code that calls `buildIPLDView()` on an invocation itself drops that call, and code
+typed against ucanto's `Delegation` uses `LiteDelegation` (`cid`, `issuer`, `audience`,
+`capabilities`, `expiration`, `proofs`, `export()`, `archive()`). Signing needs the global WebCrypto (`crypto.subtle`, `crypto.getRandomValues`), which
+browsers, Cloudflare Workers and Node 20+ have.
+
+It writes **the same bytes** as `@ixo/ucan/client` for the same input (the same UCAN block, CID and
+CAR archive), so any validator accepts its tokens, and keys, delegations and archives made by one
+entry point are read by the other. The package's tests compare the two byte for byte, and against
+archives made by the published 2.4.0.
+
+What is different from `@ixo/ucan/client`:
+
+- **Ed25519 only**, as the client's own helpers are. Any object with `did()` and
+  `sign(payload): Promise<Uint8Array>` (the raw 64-byte signature) is accepted as an issuer, so a
+  page can sign with WebCrypto or a hardware key and leave the Ed25519 library out of its bundle.
+- `createInvocation` returns the signed invocation (a `LiteDelegation`), not ucanto's unsigned
+  `IssuedInvocation`: there is no `buildIPLDView()` step. `archive()` returns the bytes, not a
+  `{ ok, error }` result, and `parseDelegation` / `getDelegationCid` are synchronous (an `await`
+  on them still works).
+- A `LiteDelegation`'s `issuer` and `audience` are DID strings, not ucanto principals: read
+  `delegation.issuer`, not `delegation.issuer.did()`.
+- Caveats (`nb`) and facts must be plain data: objects, arrays, strings, numbers, booleans, `null`
+  and `Uint8Array`. A `Map`, `Date`, `bigint`, IPLD link or class instance throws; use
+  `@ixo/ucan/client` for those.
+- Proofs may be delegations of either entry point. UCANs in JWT form (not DAG-CBOR) are not read.
+- It **never validates**: `parseDelegation` reads an archive, it does not check signatures, times or
+  canonical form. Services keep using `createUCANValidator`.
+
 #### Facts
 
 Both `createDelegation` and `createInvocation` accept an optional `facts` parameter — an array of `Record<string, unknown>` objects representing verifiable claims or proofs of knowledge ([UCAN spec §3.2.4](https://github.com/ucan-wg/spec/#324-facts)).
@@ -502,7 +592,7 @@ pnpm test          # Run unit tests (vitest)
 pnpm test:ucan     # Run interactive test script with full UCAN flow
 ```
 
-The unit tests cover proof chain construction, expiration computation, facts pass-through, validation failures, caveat enforcement, replay protection, and delegation validation (signature verification, audience checks, expiration, tampered signatures, proof chain consistency, and `did:ixo` support).
+The unit tests cover proof chain construction, expiration computation, facts pass-through, validation failures, caveat enforcement, replay protection, and delegation validation (signature verification, audience checks, expiration, tampered signatures, proof chain consistency, and `did:ixo` support), and that `@ixo/ucan/lite` writes the same bytes as `@ixo/ucan/client` and reads archives of the published 2.4.0.
 
 ## License
 
