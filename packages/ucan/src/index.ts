@@ -173,4 +173,9 @@ export {
 // Version
 // =============================================================================
 
-export const VERSION = '2.4.0';
+/**
+ * The published version of this package. Kept equal to package.json by the
+ * root `version` script (`scripts/sync-version-constants.mjs`, after
+ * `changeset version`); `version.test.ts` fails when they differ.
+ */
+export const VERSION = '2.5.1';

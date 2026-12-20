@@ -1125,6 +1125,9 @@ importers:
 
   packages/ucan:
     dependencies:
+      '@noble/ed25519':
+        specifier: 1.7.5
+        version: 1.7.5
       '@ucanto/client':
         specifier: 9.0.2
         version: 9.0.2
