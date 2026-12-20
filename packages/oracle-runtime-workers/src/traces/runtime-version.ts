@@ -4,4 +4,4 @@
  * (`scripts/sync-version-constants.mjs`, after `changeset version`);
  * `runtime-version.test.ts` fails when they differ.
  */
-export const RUNTIME_VERSION = '0.70.0';
+export const RUNTIME_VERSION = '0.70.1';
