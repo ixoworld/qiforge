@@ -1,5 +1,14 @@
 # @ixo/oracle-runtime-workers
 
+## 0.70.1
+
+### Patch Changes
+
+- Updated dependencies [[`9f7f587`](https://github.com/ixoworld/qiforge/commit/9f7f5876bfa01423e277eef33d786b69c0a8fcbf)]:
+  - @ixo/ucan@2.6.0
+  - @ixo/common@1.8.7
+  - @ixo/ixo-transaction@0.4.0
+
 ## 0.70.0
 
 ### Minor Changes

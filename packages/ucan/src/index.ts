@@ -178,4 +178,4 @@ export {
  * root `version` script (`scripts/sync-version-constants.mjs`, after
  * `changeset version`); `version.test.ts` fails when they differ.
  */
-export const VERSION = '2.5.1';
+export const VERSION = '2.6.0';

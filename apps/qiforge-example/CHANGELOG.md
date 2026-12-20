@@ -1,5 +1,12 @@
 # qiforge-example
 
+## 0.0.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracle-runtime@1.99.11
+
 ## 0.0.13
 
 ### Patch Changes
