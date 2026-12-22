@@ -674,10 +674,12 @@ empty composer; nothing here sends it, and null is a normal answer.
   that pays, signs, approves, sends or deletes, and answering for the person;
   that part is an instruction to a model, not a guarantee. The runtime itself
   drops any answer that is not one plain line of at most 160 characters, and
-  any that carries a URL (with its scheme, or a host followed by a path), a
-  markdown link or image, an email address, a Matrix id, a DID, a wallet
-  address, a credential, or a control, invisible or bidi character; these
-  are looked for with fullwidth forms folded and joiners removed. A
+  any that carries a URL (with its scheme, a host opening with `www.`, or a
+  host followed by a port, path, query or fragment), a markdown link or
+  image, an email address, a Matrix id, a DID, a wallet address, a
+  credential, a control, invisible or bidi character, or a joiner beside a
+  Latin letter or a digit; these are looked for as written and with
+  fullwidth forms folded and format characters removed. A
   suggestion being written for a new chat while a chat is deleted is
   neither offered nor kept. Every message, memory and chat title is given to the
   model as one quoted string, so text in them cannot end its block or speak

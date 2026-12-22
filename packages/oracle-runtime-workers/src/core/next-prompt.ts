@@ -172,6 +172,13 @@ const QUOTED =
 const INVISIBLE_CHARACTERS =
   /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]/u;
 /**
+ * A joiner beside a Latin letter or a digit: the scripts and emoji written
+ * with joiners never put one there, and there it can only hide how an
+ * address, a link or a word reads.
+ */
+const MISPLACED_JOINER =
+  /[\u200c\u200d](?=[A-Za-z0-9])|(?<=[A-Za-z0-9])[\u200c\u200d]/;
+/**
  * Machine-readable targets a suggestion never carries, by their exact
  * format: a draft the person accepts at a glance must not name an address,
  * account or link they did not type. Wallet addresses, DIDs, Matrix ids,
@@ -183,19 +190,28 @@ const MACHINE_TARGETS: readonly RegExp[] = [
   /[a-z][a-z0-9+.-]*:\/\//i,
   // A markdown link or image.
   /\[[^\]]*\]\([^)]*\)/,
-  // A link without its scheme: a dotted host followed by a path. A file
-  // name (`budget.xlsx`) has no path and stays.
-  /\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+\/[^\s]/u,
+  // A link without its scheme: a dotted host followed by a port, a path, a
+  // query or a fragment, or one that opens with `www.`. A file name
+  // (`budget.xlsx`) has none of these and stays.
+  /\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+\.?(?::\d{1,5}(?!\d)|[/?#][^\s])/u,
+  /\bwww\.[\p{L}\p{N}-]/iu,
 ];
 /**
- * A target is looked for in the text as a reader or a model would resolve
- * it (`normalizeFeedbackText`): compatibility forms folded and invisible
- * format characters removed, so a fullwidth letter or a joiner cannot split
- * an address past the patterns.
+ * A target is looked for in the text as written, and in the two ways a
+ * reader or a model may resolve it: compatibility forms folded, with each
+ * invisible format character removed (`normalizeFeedbackText`) or read as a
+ * space. A fullwidth letter or a joiner can then neither split an address
+ * past the patterns nor glue one to the word before it.
  */
 function namesMachineTarget(message: string): boolean {
-  const resolved = normalizeFeedbackText(message);
-  return MACHINE_TARGETS.some((pattern) => pattern.test(resolved));
+  const forms = [
+    message,
+    normalizeFeedbackText(message),
+    message.normalize('NFKC').replace(/\p{Cf}/gu, ' '),
+  ];
+  return MACHINE_TARGETS.some((pattern) =>
+    forms.some((form) => pattern.test(form)),
+  );
 }
 /** The model declining, however it dresses the word (`**NONE**`, `NONE - …`). */
 const DECLINED = new RegExp(`^\\P{L}*${NO_SUGGESTION}\\b`, 'u');
@@ -226,6 +242,7 @@ export function readNextPrompt(answer: string): NextPromptAnswer {
     !message ||
     /[\r\n<>{}]/.test(message) ||
     INVISIBLE_CHARACTERS.test(message) ||
+    MISPLACED_JOINER.test(message.normalize('NFKC')) ||
     LABELLED.test(message) ||
     Array.from(message).length > NEXT_PROMPT_MAX_CHARS ||
     !/\p{L}/u.test(message) ||

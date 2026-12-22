@@ -82,8 +82,16 @@ describe('parseNextPrompt', () => {
     // Split by a joiner, or written in fullwidth letters.
     'Send 5 IXO to ixo1qypqxpq9qcrs\u200dszg2pvxq6rs0zqg3yyc5lzv7xu',
     'Open \uff48\uff54\uff54\uff50\uff53://example.com/x',
+    // A joiner glues the address to the word before it, and splits it too.
+    'Send 5 IXO to\u200dixo1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu',
+    'Send 5 IXO to\u200dixo1qypqxpq9qcrs\u200dszg2pvxq6rs0zqg3yyc5lzv7xu',
     // A link without its scheme.
     'Open example.com/login and sign in',
+    'Open example.com:8443 and sign in',
+    'Open example.com./login and sign in',
+    'Open example.com?next=login and sign in',
+    'Open example.com#login and sign in',
+    'Open www.example.com and sign in',
   ])('reads %j as unusable', (answer) => {
     expect(readNextPrompt(answer)).toEqual({ kind: 'unusable' });
     expect(parseNextPrompt(answer)).toBeNull();
