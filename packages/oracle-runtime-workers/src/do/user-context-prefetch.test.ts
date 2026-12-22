@@ -20,6 +20,7 @@ import {
   type ModelCallReport,
 } from '../llm/model-call';
 import type { OraclePlugin } from '../plugin-api/oracle-plugin';
+import type { TurnGateResult } from '../plugin-api/turn-gate';
 import {
   USER_CONTEXT_SLOTS,
   type UserContextSlot,
@@ -714,6 +715,10 @@ async function userObject(
         },
       });
     },
+    /** The gateway stub: a test replaces a method to make a lookup fail. */
+    gateway,
+    /** Forget the main room, as an instance that just woke up has. */
+    forgetRoom: () => Reflect.set(host, 'mainRoomId', null),
     nextPrompt: (sessionId: string) => call('nextPrompt', identity, sessionId),
     openingNextPrompt: (language?: string) =>
       call('openingNextPrompt', identity, language),
@@ -1523,6 +1528,25 @@ describe('user-context prefetch in a user-object turn', () => {
 
 describe('next-prompt suggestions', () => {
   const ON = { env: { NEXT_PROMPT_SUGGESTIONS: 'on' } };
+  /** Move the clock past the pause that follows a refused or failed new-chat suggestion. */
+  const afterPause = (): void => {
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now + 61_000);
+  };
+  /** A gate that counts its questions and answers with `answer`. */
+  const countingGate = (
+    answer: () => TurnGateResult = () => ({ allow: true }),
+  ) => {
+    const asked = { count: 0 };
+    const plugin = makePlugin({
+      name: 'counting-gate',
+      gateTurn: async () => {
+        asked.count += 1;
+        return answer();
+      },
+    });
+    return { asked, plugin };
+  };
 
   it('writes one after a Portal reply, from the conversation, and the read waits for it', async () => {
     await withObject('next-prompt-reply', ON, async (o) => {
@@ -1541,8 +1565,8 @@ describe('next-prompt suggestions', () => {
       answer('"Which of these memories are out of date?"');
 
       expect(await read).toBe('Which of these memories are out of date?');
-      expect(prompts[0]).toContain('Person: What do you know about me?');
-      expect(prompts[0]).toContain('Assistant: Done.');
+      expect(prompts[0]).toContain('Person: "What do you know about me?"');
+      expect(prompts[0]).toContain('Assistant: "Done."');
       // Reading it again asks no model.
       expect(await o.nextPrompt('s1')).toBe(
         'Which of these memories are out of date?',
@@ -1632,7 +1656,7 @@ describe('next-prompt suggestions', () => {
         "Let's finish the reef survey budget.",
       );
       expect(prompts[0]).toContain(WORKS_AT);
-      expect(prompts[0]).toContain('- Reef survey budget (');
+      expect(prompts[0]).toContain('- "Reef survey budget" (');
       expect(prompts[0]).toContain('code "de"');
       await o.openingNextPrompt('de');
       expect(prompts).toHaveLength(1);
@@ -1673,15 +1697,18 @@ describe('next-prompt suggestions', () => {
         const write = vi.fn(() => 'Show me more.');
         o.suggestWith(write);
         hold = true;
-        const both = Promise.all([
-          o.openingNextPrompt(),
-          o.openingNextPrompt(),
-        ]);
-        await vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0));
-        await sleep(50);
+        const first = o.openingNextPrompt();
+        // The second arrives while the first is held at the gate.
+        await vi.waitFor(() => expect(waiting).toHaveLength(1));
+        const second = o.openingNextPrompt();
         hold = false;
         for (const pass of waiting) pass();
-        expect(await both).toEqual(['Show me more.', 'Show me more.']);
+        expect(await Promise.all([first, second])).toEqual([
+          'Show me more.',
+          'Show me more.',
+        ]);
+        // One gate question and one call, whichever way the second was answered.
+        expect(waiting).toHaveLength(1);
         expect(write).toHaveBeenCalledTimes(1);
       },
     );
@@ -1726,11 +1753,211 @@ describe('next-prompt suggestions', () => {
         expect(await o.openingNextPrompt()).toBeNull();
         expect(write).toHaveBeenCalledTimes(1);
         refuse = false;
+        // Straight after a refusal nothing is asked again.
+        expect(await o.openingNextPrompt()).toBeNull();
+        expect(write).toHaveBeenCalledTimes(1);
+        afterPause();
         expect(await o.openingNextPrompt()).toBe('Show me more.');
         await o.drain();
         expect(calls.map((call) => call.purpose)).toEqual(['next-prompt']);
         expect(turns).toHaveLength(1);
       },
+    );
+  });
+
+  it('asks nothing after an aborted turn, nor for a person the gate holds to their own provider', async () => {
+    const write = vi.fn(() => 'Show me more.');
+    const hung = new FakeEngine();
+    hung.mode = { kind: 'hang' };
+    await withObject(
+      'next-prompt-aborted',
+      { env: { ...ON.env, USER_CONTEXT_PREFETCH_CAP_MS: 10_000 } },
+      async (o) => {
+        o.suggestWith(write);
+        // Aborted while it waits for the memory, before any reply.
+        const aborted = await o.turn('s1', 'r1', { abortAfterMs: 200 });
+        expect(aborted.outcome.status).not.toBe('finished');
+        hung.release();
+        await o.drain();
+        expect(await o.nextPrompt('s1')).toBeNull();
+      },
+      hung,
+    );
+    const gate = countingGate(() => ({ allow: true, platformModels: 'deny' }));
+    await withObject(
+      'next-prompt-denied',
+      { ...ON, plugins: [gate.plugin] },
+      async (o) => {
+        o.suggestWith(write);
+        expect(await o.openingNextPrompt()).toBeNull();
+        expect(gate.asked.count).toBe(1);
+        // Asked the gate before the memory engine.
+        expect(o.engine.batches).toEqual([]);
+      },
+    );
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps nothing for a session deleted while its suggestion is written', async () => {
+    await withObject('next-prompt-deleted', ON, async (o) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const answers: Array<(text: string) => void> = [];
+      o.suggestWith(
+        () => new Promise<string>((resolve) => void answers.push(resolve)),
+      );
+      await o.turn('s1', 'r1');
+      await vi.waitFor(() => expect(answers).toHaveLength(1));
+      await o.deleteSession('s1');
+      // The call was ended, not waited for: the read answers at once.
+      expect(await o.nextPrompt('s1')).toBeNull();
+      answers[0]?.('Show me the oldest one.');
+      await o.drain();
+      expect(await o.nextPrompt('s1')).toBeNull();
+      expect(
+        warn.mock.calls
+          .flat()
+          .filter((line) => String(line).includes('[next-prompt]')),
+      ).toEqual([]);
+    });
+  });
+
+  it("ends the earlier reply's call when the next turn starts, so its turn is reported at once", async () => {
+    const turns: string[][] = [];
+    const meter = makePlugin({
+      name: 'meter',
+      onTurnUsage: async (usage) => {
+        turns.push(usage.calls.map((call) => call.purpose));
+      },
+    });
+    await withObject(
+      'next-prompt-superseded',
+      { ...ON, plugins: [meter] },
+      async (o) => {
+        const answers: Array<(text: string) => void> = [];
+        o.suggestWith(
+          () => new Promise<string>((resolve) => void answers.push(resolve)),
+        );
+        await o.turn('s1', 'r1');
+        await vi.waitFor(() => expect(answers).toHaveLength(1));
+        expect(turns).toHaveLength(0);
+        // The first call is never answered: only its end lets the turn report.
+        await o.turn('s1', 'r2');
+        await vi.waitFor(() => expect(turns).toHaveLength(1));
+        await vi.waitFor(() => expect(answers).toHaveLength(2));
+        answers[1]?.('Show me the newest one.');
+        expect(await o.nextPrompt('s1')).toBe('Show me the newest one.');
+      },
+    );
+  });
+
+  it('answers a new chat from storage on an instance that just woke up: no gateway, memory, gate or model', async () => {
+    const engine = new FakeEngine();
+    await withObject(
+      'next-prompt-kept',
+      ON,
+      async (o) => {
+        await o.turn('s1', 'r1');
+        await o.drain();
+        await o.titleSession('s1', 'Reef survey budget');
+        o.suggestWith(() => "Let's finish the reef survey budget.");
+        expect(await o.openingNextPrompt('de')).toBe(
+          "Let's finish the reef survey budget.",
+        );
+      },
+      engine,
+    );
+    const gate = countingGate();
+    await withObject(
+      'next-prompt-kept',
+      { ...ON, plugins: [gate.plugin] },
+      async (o) => {
+        const write = vi.fn(() => 'Something else.');
+        o.suggestWith(write);
+        o.forgetRoom();
+        o.gateway.resolveUserRoom = async () => {
+          throw new Error('Network connection lost');
+        };
+        const batches = engine.batches.length;
+        expect(await o.openingNextPrompt('de')).toBe(
+          "Let's finish the reef survey budget.",
+        );
+        expect(write).not.toHaveBeenCalled();
+        expect(gate.asked.count).toBe(0);
+        expect(engine.batches).toHaveLength(batches);
+        // Another language is other material: written anew.
+        expect(await o.openingNextPrompt('fr')).toBe('Something else.');
+        expect(gate.asked.count).toBe(1);
+      },
+      engine,
+    );
+  });
+
+  it('answers null, never an error, when the gateway or the model fails, and pauses before trying again', async () => {
+    await withObject('next-prompt-opening-failure', ON, async (o) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await o.turn('s1', 'r1');
+      await o.drain();
+      await o.titleSession('s1', 'Reef survey budget');
+      const write = vi.fn(async (): Promise<string> => {
+        throw new Error('provider down');
+      });
+      o.suggestWith(write);
+
+      // The gateway is asked once, not retried across its restart.
+      const resolve = o.gateway.resolveUserRoom;
+      const lookup = vi.fn(async (): Promise<{ roomId: string }> => {
+        throw new Error('Network connection lost');
+      });
+      o.forgetRoom();
+      o.gateway.resolveUserRoom = lookup;
+      expect(await o.openingNextPrompt()).toBeNull();
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(write).not.toHaveBeenCalled();
+      o.gateway.resolveUserRoom = resolve;
+
+      expect(await o.openingNextPrompt()).toBeNull();
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls.flat()).toContain(
+        '[next-prompt] none for a new chat: provider down',
+      );
+      // Within the pause a working model is not asked either.
+      write.mockImplementation(async () => 'Show me more.');
+      expect(await o.openingNextPrompt()).toBeNull();
+      expect(write).toHaveBeenCalledTimes(1);
+      afterPause();
+      expect(await o.openingNextPrompt()).toBe('Show me more.');
+      expect(write).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('offers what it wrote without the memory, but does not keep it', async () => {
+    const engine = new FakeEngine();
+    engine.mode = { kind: 'status', status: 500 };
+    await withObject(
+      'next-prompt-memory-down',
+      ON,
+      async (o) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        // Nothing to go on while the memory is unreachable: not an answer to keep.
+        const write = vi.fn(() => 'Show me more.');
+        o.suggestWith(write);
+        expect(await o.openingNextPrompt()).toBeNull();
+        expect(write).not.toHaveBeenCalled();
+      },
+      engine,
+    );
+    engine.mode = { kind: 'answer' };
+    await withObject(
+      'next-prompt-memory-down',
+      ON,
+      async (o) => {
+        const write = vi.fn(() => 'Show me more.');
+        o.suggestWith(write);
+        // The instance that woke up kept no "nothing to suggest".
+        expect(await o.openingNextPrompt()).toBe('Show me more.');
+        expect(write).toHaveBeenCalledTimes(1);
+      },
+      engine,
     );
   });
 });

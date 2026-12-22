@@ -6,7 +6,7 @@
  */
 
 /** Direct identifiers and credentials a feedback text must not carry. */
-const DIRECT_IDENTIFIER_PATTERNS: ReadonlyArray<{
+export const DIRECT_IDENTIFIER_PATTERNS: ReadonlyArray<{
   kind: string;
   pattern: RegExp;
 }> = [

@@ -76,6 +76,7 @@ import {
   type TopicDeliverableCommand,
 } from '../tasks/topic-deliverables';
 import { parseTranscriptPageQuery } from '../do/transcript';
+import { languageTagOf } from '../core/next-prompt';
 import { Hono, type Context } from 'hono';
 import type { TaskCardMcpHandler } from '../mcp/types';
 import { routePath } from 'hono/route';
@@ -305,6 +306,7 @@ export function rateLimitKey(
     | 'card-write'
     | 'card-dispatch'
     | 'poll'
+    | 'suggest'
     | 'channel'
     | 'channel-control'
     | 'channel-history'
@@ -976,7 +978,9 @@ export function createShell(
   // and never reach here. Absent binding = no limiting (local harness / tests).
   // The chat lists' status poll (`GET /runs/active`) spends its own budget
   // (`poll` scope, same binding): a tab polling every 4 s never pushes the
-  // user's messages into 429, nor the other way round.
+  // user's messages into 429, nor the other way round. The next-prompt
+  // suggestions (`suggest` scope) are asked for on every empty composer, and
+  // one of them can start a model call: they spend their own budget too.
   app.use('*', async (c, next) => {
     const limiter = c.env.RATE_LIMIT;
     if (!limiter) return next();
@@ -993,16 +997,20 @@ export function createShell(
     const scope =
       isGet && path === '/runs/active'
         ? 'poll'
-        : path.startsWith('/action-proposals/')
-          ? 'action'
-          : card && (isGet || path === '/action-interactions/mcp')
-            ? 'card-read'
-            : path === '/action-interactions/dispatch' ||
-                path === '/action-interactions/claim-dispatch'
-              ? 'card-dispatch'
-              : card
-                ? 'card-write'
-                : 'user';
+        : isGet &&
+            (path === '/next-prompt' ||
+              /^\/sessions\/[^/]+\/next-prompt$/.test(path))
+          ? 'suggest'
+          : path.startsWith('/action-proposals/')
+            ? 'action'
+            : card && (isGet || path === '/action-interactions/mcp')
+              ? 'card-read'
+              : path === '/action-interactions/dispatch' ||
+                  path === '/action-interactions/claim-dispatch'
+                ? 'card-dispatch'
+                : card
+                  ? 'card-write'
+                  : 'user';
     const { success } = await limiter.limit({
       key: rateLimitKey(c.env, scope, auth.userDid),
     });
@@ -1583,13 +1591,16 @@ export function createShell(
   const nextPromptAnswer = (
     c: Context<{ Bindings: OracleWorkerEnv; Variables: Variables }>,
     suggestion: string | null | undefined,
-  ): Response =>
-    suggestion === undefined
-      ? c.json(
-          { statusCode: 404, message: 'Next-prompt suggestions are off' },
-          404,
-        )
-      : c.json({ suggestion });
+  ): Response => {
+    if (suggestion === undefined)
+      return c.json(
+        { statusCode: 404, message: 'Next-prompt suggestions are off' },
+        404,
+      );
+    // The person's own text: no shared cache may keep it.
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ suggestion });
+  };
   app.get('/sessions/:sessionId/next-prompt', async (c) => {
     const identity = identityOf(c.get('auth'), c.req.raw.headers);
     return nextPromptAnswer(
@@ -1602,11 +1613,11 @@ export function createShell(
   });
   app.get('/next-prompt', async (c) => {
     const identity = identityOf(c.get('auth'), c.req.raw.headers);
-    const language = c.req.query('language');
-    if (
-      language !== undefined &&
-      !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(language)
-    )
+    const asked = c.req.query('language');
+    // Only the language, script and region go on: the tag is quoted in the
+    // model's prompt.
+    const language = asked === undefined ? undefined : languageTagOf(asked);
+    if (language === null)
       return c.json(
         { statusCode: 400, message: 'language must be a language tag' },
         400,
