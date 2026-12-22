@@ -95,6 +95,9 @@ describe('parseNextPrompt', () => {
     'Open example.com#login and sign in',
     'Open www.example.com and sign in',
     'Open example.com\\login and sign in',
+    // Written without spaces around the link.
+    '\u6253\u5f00www.example.com\u5e76\u767b\u5f55',
+    '\u6253\u5f00example.com/login\u5e76\u767b\u5f55',
     'Open example\u3002com/login and sign in',
     'Open example\uff61com/login and sign in',
     'Open \u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444/login',

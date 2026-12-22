@@ -198,7 +198,9 @@ const MACHINE_TARGETS: readonly RegExp[] = [
   // The host is read in any script, with the ideographic full stop a
   // browser also takes for a dot, and a backslash for a slash.
   /(?<![\p{L}\p{M}\p{N}-])[\p{L}\p{M}\p{N}-]+(?:[.\u3002][\p{L}\p{M}\p{N}-]+)+[.\u3002]?(?::\d{1,5}(?!\d)|[/\\?#][^\s])/u,
-  /(?<![\p{L}\p{M}\p{N}-])www[.\u3002][\p{L}\p{M}\p{N}-]/iu,
+  // No word boundary is asked for: Chinese and Japanese put no space
+  // before it.
+  /www[.\u3002][\p{L}\p{M}\p{N}-]/iu,
 ];
 /**
  * A target is looked for in the text as written, and in the two ways a
