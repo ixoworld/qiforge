@@ -318,7 +318,10 @@ export class TurnTracer extends BaseTracer {
   private collectOutsideCalls(): void {
     const reported = this.options.modelCalls?.() ?? [];
     const calls = reported.filter(
-      (call) => call.purpose !== 'title' && !this.llmRunIds.has(call.callId),
+      (call) =>
+        call.purpose !== 'title' &&
+        call.purpose !== 'next-prompt' &&
+        !this.llmRunIds.has(call.callId),
     );
     let first: RootState | undefined;
     for (const state of this.roots.values())

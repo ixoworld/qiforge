@@ -1052,6 +1052,20 @@ export interface UserOracleObject extends Rpc.DurableObjectBranded {
     { ok: true; json: JsonString } | { ok: false; status: 400; message: string }
   >;
   /**
+   * `GET /sessions/:id/next-prompt` — the suggested message after the
+   * session's latest reply; null when there is none, undefined when
+   * suggestions are off.
+   */
+  nextPrompt(
+    identity: TurnIdentity,
+    sessionId: string,
+  ): Promise<string | null | undefined>;
+  /** `GET /next-prompt` — the suggested first message of a new chat. */
+  openingNextPrompt(
+    identity: TurnIdentity,
+    language?: string,
+  ): Promise<string | null | undefined>;
+  /**
    * Anonymous feedback (src/feedback/): validate the target message in this
    * user's database and reserve its idempotency marker. Never sees the text.
    */

@@ -213,7 +213,14 @@ import {
   type OpenRouterLlmAdapter,
   DEFAULT_MODEL_ID,
 } from '../core/llm';
-import { renderTurnTimeNote } from '../core/prompt-composer';
+import { invokeBounded } from '../core/bounded-call';
+import {
+  followUpPrompt,
+  followUpTurns,
+  openingPrompt,
+  parseNextPrompt,
+} from '../core/next-prompt';
+import { buildContextBlock, renderTurnTimeNote } from '../core/prompt-composer';
 import {
   TurnTracer,
   tracesConfigFromEnv,
@@ -315,6 +322,7 @@ import {
   UNTITLED_SESSION,
   type SessionRecord,
 } from '../sqlite/sessions-store';
+import { NextPromptsStore } from '../sqlite/next-prompts-store';
 import { createAttachmentDecryptor } from '@ixo/matrix-bot-workers-sdk';
 import { MatrixMediaOwnerStore } from '../owner-store/matrix-media-store';
 import { measureForSave } from '../owner-store/measure';
@@ -623,6 +631,7 @@ import {
   transformTranscript,
   type TranscriptPageOptions,
   visibleText,
+  visibleToUser,
 } from './transcript';
 import { evictIdleWorkingCopy } from './idle-eviction';
 import { FeedbackMarkers, reserveFeedback } from '../feedback/reservation';
@@ -883,6 +892,21 @@ const ACCESS_PERSIST_INTERVAL_MS = 60 * 60_000;
  * the background and is abandoned after this long.
  */
 const TITLE_TIMEOUT_MS = 15_000;
+/**
+ * The next-prompt suggestion (core/next-prompt.ts) is worth something only
+ * while the person looks at an empty composer: late is the same as none.
+ */
+const NEXT_PROMPT_TIMEOUT_MS = 10_000;
+/** Rows read for it: tool-call and hidden rows sit between the visible ones. */
+const NEXT_PROMPT_ROWS = 24;
+/** Chat titles offered to the model for a new chat's suggestion. */
+const NEXT_PROMPT_RECENT_CHATS = 6;
+/** A short answer after a little reasoning, on the one-shot helper model. */
+const NEXT_PROMPT_MODEL_PARAMS = {
+  temperature: 0.2,
+  maxTokens: 800,
+  reasoning: { effort: 'low' },
+} as const;
 /** A new sweep of expired ambient blobs starts at most this often per instance. */
 const BLOB_SWEEP_INTERVAL_MS = 60 * 60_000;
 /**
@@ -1491,6 +1515,14 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private channelTurns: ChannelTurns | null = null;
     /** Anonymous-feedback idempotency markers and the user's submission limit. */
     private feedbackMarkers: FeedbackMarkers | null = null;
+    private nextPrompts: NextPromptsStore | null = null;
+    /** Suggestions being written after a reply, by session. */
+    private readonly nextPromptRuns = new Map<string, Promise<void>>();
+    /** The new-chat suggestion and exactly what it was written from. */
+    private openingSuggestion: {
+      prompt: string;
+      suggestion: Promise<string | null>;
+    } | null = null;
     /** The oracle room of each session this instance resolved: spares the mirrors a row read per send. */
     private readonly sessionRooms = new Map<string, string>();
     /** The user's main oracle room, once resolved (the session list is scoped to it). */
@@ -2396,6 +2428,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       await this.runStore.setup();
       this.feedbackMarkers = new FeedbackMarkers(liveDb);
       await this.feedbackMarkers.setup();
+      this.nextPrompts = new NextPromptsStore(liveDb);
+      await this.nextPrompts.setup();
       this.resultStore = new ResultStore(liveDb, {
         ...(this.env.TIER_BUCKET ? { bucket: this.env.TIER_BUCKET } : {}),
         prefix: this.ctx.id.toString(),
@@ -2868,6 +2902,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       this.runStore = null;
       this.channelTurns = null;
       this.feedbackMarkers = null;
+      this.nextPrompts = null;
       this.runs = null;
       this.resultStore = null;
       this.artifacts = null;
@@ -4973,6 +5008,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           });
         await this.ctx.storage.delete(contextStatsKey(sessionId));
         await this.feedbackMarkers!.forgetSession(sessionId);
+        await this.nextPrompts!.forgetSession(sessionId);
         // The chat's action-card drafts go with it; a dispatched claim keeps
         // only the tombstones that stop a duplicate.
         await this.forgetInteractions(identity.userDid, sessionId).catch(
@@ -7982,6 +8018,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
                 // No title on a turn restricted to the person's provider:
                 // the title model is the platform's.
                 title: req.platformModels !== 'deny',
+                nextPrompt:
+                  req.client === 'portal' && req.platformModels !== 'deny',
               },
             );
           },
@@ -10781,6 +10819,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         calls: TurnModelCalls;
         /** false: no generated title (the turn may not use platform models). */
         title?: boolean;
+        /** true: write the next-prompt suggestion (a client with a composer). */
+        nextPrompt?: boolean;
       },
     ): Promise<void> {
       const sessions = this.sessions!;
@@ -10815,6 +10855,17 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           reporting?.calls.track(titled);
           this.ctx.waitUntil(titled);
         }
+      }
+      if (
+        row &&
+        reporting?.nextPrompt &&
+        disposition.kind === 'agent' &&
+        this.nextPromptsEnabled() &&
+        !sessionId.startsWith(TASK_SESSION_PREFIX)
+      ) {
+        const suggested = this.suggestFollowUp(sessionId, reporting.observe);
+        reporting.calls.track(suggested);
+        this.ctx.waitUntil(suggested);
       }
       this.markDirty();
       // Which chunks this turn touched, for the page tier's eviction policy
@@ -10940,6 +10991,192 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         clearTimeout(timer);
         turnSignal?.removeEventListener('abort', onAbort);
       }
+    }
+
+    private nextPromptsEnabled(): boolean {
+      return this.core.validatedEnv['NEXT_PROMPT_SUGGESTIONS'] === 'on';
+    }
+
+    /**
+     * Write the suggestion that follows the reply just given, in the
+     * background: bounded, never throws. `nextPrompt` waits for it.
+     */
+    private suggestFollowUp(
+      sessionId: string,
+      observe: (call: ModelCallReport) => void,
+    ): Promise<void> {
+      const run = (async () => {
+        try {
+          const thread = await this.visibleThread(sessionId);
+          if (!thread) return;
+          const suggestion = await this.askNextPrompt(
+            reportingLlm(
+              this.ambient?.llm ?? this.core.llm,
+              new ModelCallReporter(observe, console),
+              'next-prompt',
+            ),
+            followUpPrompt(thread.turns),
+          );
+          // A session deleted (or reset away) meanwhile keeps nothing.
+          if (!suggestion || !(await this.sessions?.getSession(sessionId)))
+            return;
+          await this.nextPrompts?.put(sessionId, {
+            replyId: thread.replyId,
+            suggestion,
+          });
+          this.markDirty();
+        } catch (err) {
+          console.warn(
+            `[next-prompt] none for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      })().finally(() => {
+        if (this.nextPromptRuns.get(sessionId) === run)
+          this.nextPromptRuns.delete(sessionId);
+      });
+      this.nextPromptRuns.set(sessionId, run);
+      return run;
+    }
+
+    /** The thread's latest visible turns, when it ends in a reply. */
+    private async visibleThread(sessionId: string) {
+      return followUpTurns(
+        await this.saver!.listRecentThreadMessages(sessionId, NEXT_PROMPT_ROWS),
+        (message) =>
+          !isSummarizationMessage(message) && visibleToUser(message)
+            ? visibleText(message)
+            : null,
+      );
+    }
+
+    private async askNextPrompt(
+      llm: LlmAdapter,
+      prompt: string,
+    ): Promise<string | null> {
+      const answer = await invokeBounded(
+        llm.get('routing', NEXT_PROMPT_MODEL_PARAMS),
+        prompt,
+        { timeoutMs: NEXT_PROMPT_TIMEOUT_MS, label: 'next prompt' },
+      );
+      return parseNextPrompt(contentToText(answer.content));
+    }
+
+    /**
+     * `GET /sessions/:id/next-prompt` — the suggestion that follows the
+     * session's latest reply, waiting for one still being written. Null when
+     * there is none, or a newer message has made it stale. Undefined when the
+     * deployment has the feature off.
+     */
+    async nextPrompt(
+      identity: TurnIdentity,
+      sessionId: string,
+    ): Promise<string | null | undefined> {
+      if (!this.nextPromptsEnabled()) return undefined;
+      await this.ready(identity);
+      await this.nextPromptRuns.get(sessionId);
+      const stored = await this.nextPrompts!.get(sessionId);
+      if (!stored) return null;
+      const thread = await this.visibleThread(sessionId);
+      return thread?.replyId === stored.replyId ? stored.suggestion : null;
+    }
+
+    /**
+     * `GET /next-prompt` — the suggestion for a new chat, from the person's
+     * memory and their latest chats. Written on demand, outside any turn: the
+     * plugins' gate is asked first, and the call is reported to them as the
+     * person's own. The same material gives the same suggestion without a
+     * second call. Null when there is none, undefined when the feature is off.
+     */
+    async openingNextPrompt(
+      identity: TurnIdentity,
+      language?: string,
+    ): Promise<string | null | undefined> {
+      if (!this.nextPromptsEnabled()) return undefined;
+      await this.ready(identity);
+      const [memory, recentChats] = await Promise.all([
+        this.openingMemory(identity),
+        this.recentChatTitles(identity.userDid),
+      ]);
+      if (!memory && recentChats.length === 0) return null;
+      const prompt = openingPrompt({
+        memory,
+        recentChats,
+        today: new Date().toISOString().slice(0, 10),
+        ...(language ? { language } : {}),
+      });
+      if (this.openingSuggestion?.prompt === prompt)
+        return this.openingSuggestion.suggestion;
+      const requestId = crypto.randomUUID();
+      const verdict = await this.gateTurn({
+        identity,
+        trigger: 'portal',
+        client: 'portal',
+        requestId,
+        hasAttachments: false,
+      });
+      if (isGateRefusal(verdict) || platformModelsOf(verdict) === 'deny')
+        return null;
+      const suggestion = this.askNextPrompt(
+        this.outOfTurnLlm(this.ambient?.llm ?? this.core.llm, 'next-prompt', {
+          client: 'portal',
+          requestId,
+          sessionId: '',
+        }),
+        prompt,
+      ).catch((err: unknown) => {
+        console.warn(
+          `[next-prompt] none for a new chat: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        if (this.openingSuggestion?.suggestion === suggestion)
+          this.openingSuggestion = null;
+        return null;
+      });
+      this.openingSuggestion = { prompt, suggestion };
+      return suggestion;
+    }
+
+    /**
+     * The person's memory as a turn's prompt would render it, or '' where a
+     * turn would gather none (switched off, no room, no memory grant). Shares
+     * the first turn's cache, so the chat that follows starts warm.
+     */
+    private async openingMemory(identity: TurnIdentity): Promise<string> {
+      const settings = this.userContextSettings();
+      const ambient = this.ambient;
+      if (!settings || !ambient) return '';
+      const roomId = await this.resolveMainRoomId(identity.userDid);
+      if (
+        !roomId ||
+        !ambient.ucan.hasCapability(
+          await this.turnDelegation(identity),
+          MEMORY_CAPABILITY.resource,
+          MEMORY_CAPABILITY.action,
+        )
+      )
+        return '';
+      const outcome = await this.userContextFetcherFor(settings).fetch({
+        roomId,
+        userDid: identity.userDid,
+        sessionId: '',
+      });
+      return outcome.kind === 'cached' || outcome.kind === 'fresh'
+        ? buildContextBlock(outcome.context)
+        : '';
+    }
+
+    private async recentChatTitles(
+      userDid: string,
+    ): Promise<Array<{ title: string; lastUpdatedAt: string }>> {
+      const roomId = await this.resolveMainRoomId(userDid);
+      const { sessions } = await this.sessions!.listSessions(
+        roomId ?? undefined,
+        NEXT_PROMPT_RECENT_CHATS,
+        0,
+        TASK_SESSION_PREFIX,
+      );
+      return sessions.flatMap(({ title, lastUpdatedAt }) =>
+        title && title !== UNTITLED_SESSION ? [{ title, lastUpdatedAt }] : [],
+      );
     }
 
     private async generateTitle(

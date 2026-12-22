@@ -413,6 +413,14 @@ export const baseEnvSchema = z.object({
     .max(MAX_ARTIFACT_SWEEP_INTERVAL_HOURS)
     .optional(),
 
+  // --- next-prompt suggestions (src/core/next-prompt.ts) ------------------
+  /**
+   * The next-prompt suggestion (`core/next-prompt.ts`): one small-model call
+   * after each Portal reply, and one for a new chat when a client asks. Off
+   * by default, since every call is the person's to pay for.
+   */
+  NEXT_PROMPT_SUGGESTIONS: z.enum(['on', 'off']).default('off'),
+
   // --- memory prefetch (src/memory/user-context-fetcher.ts) ----------------
   /**
    * First-turn user-context prefetch: the six memory-engine queries

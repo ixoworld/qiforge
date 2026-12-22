@@ -18,6 +18,7 @@ Public (UCAN-authenticated unless noted):
 | `POST /messages/:id` (SSE or JSON), `GET /messages/:id`, `POST /messages/abort` | Turns and transcripts.                                                                                                              |
 | `GET /sessions/:id/messages`                                                    | One turn-aligned page of a transcript ([paging](#transcript-paging)).                                                               |
 | `GET /sessions/:id/run`, `GET /runs/:runId?after=<seq>`                         | Whether a session has an active run; re-join a run's frames after a cursor ([durable runs](#turns-durable-runs)).                   |
+| `GET /sessions/:id/next-prompt`, `GET /next-prompt?language=<tag>`              | The message the person is likely to send next, for an empty composer ([next-prompt suggestions](#next-prompt-suggestions)).         |
 | `GET /runs/active`                                                              | Every active run of the caller's chats, for a chat list's live status ([durable runs](#turns-durable-runs)).                        |
 | `POST /channels/turn`                                                           | IXO Channels ingress, own channel UCAN policy; refusals carry a `code` ([channels](channels.md#errors)).                            |
 | `PUT/GET /topic-deliverables/:operationId`, `POST …/:operationId/cancel`        | Owner-only Topic deliverables (`TOPIC_DELIVERABLES_ENABLED=true`, else 404; [architecture](architecture.md#topic-deliverable-api)). |
@@ -638,6 +639,34 @@ retrying once from a fresh invocation` — a user object → gateway call was
   bypasses the gate: find who called whom (the gateway's `[matrix-bot] turn
 …` line is logged inside the request it was charged to) and route the work
   through the gate.
+
+### Next-prompt suggestions
+
+With `NEXT_PROMPT_SUGGESTIONS=on` (default `off`) the small `routing` model
+writes the one message the person is most likely to send next. Both routes
+answer `{ "suggestion": string | null }` and are a 404 while the feature is
+off, as on a runtime without them. A client offers the text as a draft in an
+empty composer; nothing here sends it, and null is a normal answer.
+
+- **After a reply** (`GET /sessions/:id/next-prompt`). Written in the
+  background when a `portal` turn completes, from the thread's last 8 visible
+  messages, and stored with the id of the reply it follows. The route waits
+  for one still being written (10 s at most) and answers null once a newer
+  message has made it stale. Reading it never calls a model. Task sessions,
+  failed or aborted turns and turns that may not use platform models get none.
+- **In a new chat** (`GET /next-prompt`). Written when asked, from the
+  person's memory context (the [first-turn prefetch](configuration.md#first-turn-memory-prefetch)
+  and its cache) and their latest 6 chat titles. `language` is the language of
+  the app. The same material answers from the instance's memory without a
+  second call.
+- **What is never suggested.** The instruction forbids agreeing to anything
+  that pays, signs, approves, sends or deletes, and answering for the person.
+  An answer that is not one plain line of at most 160 characters is dropped.
+  The conversation and memories are text the model reads, so a client must
+  still treat the suggestion as untrusted text.
+- **Cost.** One call per Portal reply, reported with that turn; one per new
+  chat, reported on its own ([usage metering](usage-metering.md)), purpose
+  `next-prompt`.
 
 ### Transcript: paging
 

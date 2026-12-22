@@ -1579,6 +1579,47 @@ export function createShell(
     });
   });
 
+  // --- next-prompt suggestions (src/core/next-prompt.ts) -----------------------
+  const nextPromptAnswer = (
+    c: Context<{ Bindings: OracleWorkerEnv; Variables: Variables }>,
+    suggestion: string | null | undefined,
+  ): Response =>
+    suggestion === undefined
+      ? c.json(
+          { statusCode: 404, message: 'Next-prompt suggestions are off' },
+          404,
+        )
+      : c.json({ suggestion });
+  app.get('/sessions/:sessionId/next-prompt', async (c) => {
+    const identity = identityOf(c.get('auth'), c.req.raw.headers);
+    return nextPromptAnswer(
+      c,
+      await userStub(c.env, identity.userDid).nextPrompt(
+        identity,
+        c.req.param('sessionId'),
+      ),
+    );
+  });
+  app.get('/next-prompt', async (c) => {
+    const identity = identityOf(c.get('auth'), c.req.raw.headers);
+    const language = c.req.query('language');
+    if (
+      language !== undefined &&
+      !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(language)
+    )
+      return c.json(
+        { statusCode: 400, message: 'language must be a language tag' },
+        400,
+      );
+    return nextPromptAnswer(
+      c,
+      await userStub(c.env, identity.userDid).openingNextPrompt(
+        identity,
+        language,
+      ),
+    );
+  });
+
   // --- durable runs (docs/plans/durable-runs.md) -------------------------------
   // The session's active run, if any: a client that reloads asks this first,
   // then re-joins the run's stream.

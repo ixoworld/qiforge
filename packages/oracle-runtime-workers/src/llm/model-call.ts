@@ -146,6 +146,7 @@ export interface CallRequest {
  * - `attachment`: reading a file into text (a turn's attachments,
  *   `view_attachment`, a document ingested into memory);
  * - `title`: the session title written after a turn;
+ * - `next-prompt`: the suggested next message, after a turn or for a new chat;
  * - `group-summary`: a Matrix group room's channel-memory compaction;
  * - `routing`: a Decision that routes the turn (the capability router,
  *   channel conversation routing);
@@ -160,6 +161,7 @@ export type ModelCallPurpose =
   | 'plugin'
   | 'attachment'
   | 'title'
+  | 'next-prompt'
   | 'group-summary'
   | 'routing'
   | 'decision'
@@ -173,6 +175,7 @@ export const MODEL_CALL_PURPOSES: readonly ModelCallPurpose[] = [
   'plugin',
   'attachment',
   'title',
+  'next-prompt',
   'group-summary',
   'routing',
   'decision',
