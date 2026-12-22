@@ -390,6 +390,10 @@ tool schema: …`), and reaches the client as a `tool_call` frame with
   equivalent, nor of `GET /runs/active` and the `activeRun` field on
   `GET /sessions` rows (absent there; clients treat a missing field and a
   404 as "unknown").
+- **Suggested next messages.** `GET /sessions/:id/next-prompt` and
+  `GET /next-prompt` exist here only
+  ([operations](operations.md#next-prompt-suggestions)); clients treat a 404
+  as "no suggestions".
 - **A room message's sender is checked against the DID's homeserver.**
   Node maps `@did-ixo-<id>:<any server>` to `did:ixo:<id>`; here the
   sender's server (or, for a non-DID sender, the room alias's) must be the

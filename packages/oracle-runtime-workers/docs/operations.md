@@ -18,6 +18,7 @@ Public (UCAN-authenticated unless noted):
 | `POST /messages/:id` (SSE or JSON), `GET /messages/:id`, `POST /messages/abort` | Turns and transcripts.                                                                                                              |
 | `GET /sessions/:id/messages`                                                    | One turn-aligned page of a transcript ([paging](#transcript-paging)).                                                               |
 | `GET /sessions/:id/run`, `GET /runs/:runId?after=<seq>`                         | Whether a session has an active run; re-join a run's frames after a cursor ([durable runs](#turns-durable-runs)).                   |
+| `GET /sessions/:id/next-prompt`, `GET /next-prompt?language=<tag>`              | The message the person is likely to send next, for an empty composer ([next-prompt suggestions](#next-prompt-suggestions)).         |
 | `GET /runs/active`                                                              | Every active run of the caller's chats, for a chat list's live status ([durable runs](#turns-durable-runs)).                        |
 | `POST /channels/turn`                                                           | IXO Channels ingress, own channel UCAN policy; refusals carry a `code` ([channels](channels.md#errors)).                            |
 | `PUT/GET /topic-deliverables/:operationId`, `POST …/:operationId/cancel`        | Owner-only Topic deliverables (`TOPIC_DELIVERABLES_ENABLED=true`, else 404; [architecture](architecture.md#topic-deliverable-api)). |
@@ -33,7 +34,8 @@ Public (UCAN-authenticated unless noted):
 Every other route needs a UCAN invocation (`src/shell/auth.ts`), and each
 authenticated request then spends one unit of the caller's `RATE_LIMIT`
 budget (see [configuration](configuration.md#wrangler-config)); the
-`GET /runs/active` poll spends a budget of its own (`poll` key).
+`GET /runs/active` poll spends a budget of its own (`poll` key), and so do
+the two next-prompt routes (`suggest` key).
 
 - **Body caps.** The shell refuses an oversized body with 413 before it
   reads it (`bodyLimit`): `POST /messages/:id` 256 KiB
@@ -638,6 +640,65 @@ retrying once from a fresh invocation` — a user object → gateway call was
   bypasses the gate: find who called whom (the gateway's `[matrix-bot] turn
 …` line is logged inside the request it was charged to) and route the work
   through the gate.
+
+### Next-prompt suggestions
+
+With `NEXT_PROMPT_SUGGESTIONS=on` (default `off`) the small `routing` model
+writes the one message the person is most likely to send next. Both routes
+answer `{ "suggestion": string | null }` and are a 404 while the feature is
+off, as on a runtime without them. A client offers the text as a draft in an
+empty composer; nothing here sends it, and null is a normal answer.
+
+- **After a reply** (`GET /sessions/:id/next-prompt`). Written in the
+  background when a `portal` turn completes, from the thread's last 8 visible
+  messages, and stored with the id of the reply it follows. The route waits
+  for one still being written (10 s at most) and answers null once a newer
+  message has made it stale. Reading it never calls a model. Task sessions,
+  failed or aborted turns and turns that may not use platform models get none.
+  A new turn in the session, or its deletion, ends a call still running.
+- **In a new chat** (`GET /next-prompt`). Written when asked, from the
+  person's memory context (the [first-turn prefetch](configuration.md#first-turn-memory-prefetch)
+  and its cache) and their latest 6 chat titles. `language` is the language of
+  the app: a BCP 47 tag of at most 35 characters, of which only the language,
+  script and region are used (anything else is a 400). The answer is kept in
+  the user object's storage for the person's day (their `x-timezone`), the
+  language and the chat list it was written for, so a repeat request, on a
+  sleeping instance too, costs one storage read and one local query: no
+  gateway, memory engine, gate or model. It is written anew when the day, the
+  language or the chat list changes, not when only the memory does. On a miss
+  the gate is asked first, then the memory, then the model. One is written at
+  a time; after a refusal or a failure the route answers null for 60 s without
+  trying again. An answer written while the memory engine did not respond is
+  offered but not kept.
+- **What is never suggested.** The instruction forbids agreeing to anything
+  that pays, signs, approves, sends or deletes, and answering for the person;
+  that part is an instruction to a model, not a guarantee. The runtime itself
+  drops any answer that is not one plain line of at most 160 characters, and
+  any that carries a URL (with its scheme, a host opening with `www.`, or a
+  host followed by a port, path, query or fragment), a markdown link or
+  image, an email address, a Matrix id, a DID, a wallet address, a
+  credential, a control, invisible or bidi character, or a joiner beside a
+  Latin letter or a digit; these are looked for as written and with
+  fullwidth forms folded and format characters removed. A bare host
+  with nothing after it (`example.com`) is not told apart from a file name
+  (`budget.xlsx`) and passes. A
+  suggestion being written for a new chat while a chat is deleted is
+  neither offered nor kept. Every message, memory and chat title is given to the
+  model as one quoted string, so text in them cannot end its block or speak
+  as another turn. A client must still treat the suggestion as untrusted
+  text: put it in the composer for the person to read and edit, and never
+  send it for them.
+- **Errors.** Neither route answers an error for a suggestion that could not
+  be read or written (gateway, memory engine, gate or model): the answer is
+  `{ "suggestion": null }` and one `[next-prompt]` warning is logged.
+- **Limits.** Both routes spend the `suggest` rate-limit budget, not the one
+  chat turns use, and answer `Cache-Control: private, no-store`.
+- **Cost.** One call per Portal reply, reported with that turn and paid by
+  whoever pays for the turn (a team included); one per new chat, reported on
+  its own and always the person's, never a team's ([usage metering](usage-metering.md)),
+  purpose `next-prompt`. A person who chats on their own provider still gets
+  this platform call after each Portal reply unless the gate answers
+  `platformModels: 'deny'`.
 
 ### Transcript: paging
 

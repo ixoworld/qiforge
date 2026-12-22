@@ -441,6 +441,12 @@ example) per address; declare the dedicated binding to get the Node runtime's
 3 a minute. With neither binding there is no per-IP limit. The per-user limit
 (3 new submissions a minute) is kept in the user's object and needs no binding.
 
+### Next-prompt suggestions
+
+| Variable                  | Meaning                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NEXT_PROMPT_SUGGESTIONS` | `on` or `off` (default). `on` makes one small-model call after each Portal reply, and one for a new chat when a client asks, to suggest the person's next message; the call after a reply is paid with its turn (by a team when the team pays for the turn), the new-chat call always by the person. See [Next-prompt suggestions](operations.md#next-prompt-suggestions). |
+
 ### Memory prefetch
 
 | Variable                            | Meaning                                                                                                                                                                                                                                                                                                                                                                              |

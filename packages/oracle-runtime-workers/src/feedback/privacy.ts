@@ -6,7 +6,7 @@
  */
 
 /** Direct identifiers and credentials a feedback text must not carry. */
-const DIRECT_IDENTIFIER_PATTERNS: ReadonlyArray<{
+export const DIRECT_IDENTIFIER_PATTERNS: ReadonlyArray<{
   kind: string;
   pattern: RegExp;
 }> = [
@@ -89,7 +89,7 @@ function containsPhoneNumber(text: string): boolean {
  * `＠` is `@`) and invisible format characters (zero-width spaces and joiners,
  * bidi marks) removed, so neither can split an identifier past the patterns.
  */
-function normalizeFeedbackText(raw: string): string {
+export function normalizeFeedbackText(raw: string): string {
   return raw
     .normalize('NFKC')
     .replace(/\p{Cf}/gu, '')

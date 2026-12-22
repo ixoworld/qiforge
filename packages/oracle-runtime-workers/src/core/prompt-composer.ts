@@ -360,7 +360,9 @@ function collectRichestSummaries(typed: TypedUserContext): Map<string, string> {
  * Cross-bucket dedup is always applied; past the budget, `fitContextLines`
  * decides what stays and the note says that more is remembered.
  */
-function buildContextBlock(userContext: UserContextData | undefined): string {
+export function buildContextBlock(
+  userContext: UserContextData | undefined,
+): string {
   if (!userContext) return '';
   const typed = userContext as TypedUserContext;
   const keys = Object.keys(CONTEXT_SECTION_LABELS) as ContextSlot[];

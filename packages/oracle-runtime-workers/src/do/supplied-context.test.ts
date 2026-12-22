@@ -167,6 +167,7 @@ function restrictedObject(
       },
     },
     aborts: new Map(),
+    nextPromptRuns: new Map(),
     shadowRoutes: new Map(),
     delegations: new Map(),
     historySnapshots: new Map(),
