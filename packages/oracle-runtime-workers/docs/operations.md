@@ -679,7 +679,9 @@ empty composer; nothing here sends it, and null is a normal answer.
   image, an email address, a Matrix id, a DID, a wallet address, a
   credential, a control, invisible or bidi character, or a joiner beside a
   Latin letter or a digit; these are looked for as written and with
-  fullwidth forms folded and format characters removed. A
+  fullwidth forms folded and format characters removed. A bare host
+  with nothing after it (`example.com`) is not told apart from a file name
+  (`budget.xlsx`) and passes. A
   suggestion being written for a new chat while a chat is deleted is
   neither offered nor kept. Every message, memory and chat title is given to the
   model as one quoted string, so text in them cannot end its block or speak

@@ -30,6 +30,8 @@ describe('parseNextPrompt', () => {
       `Let's continue with "Reef survey".`,
       `Let's continue with "Reef survey".`,
     ],
+    // An emoji keeps its variation selector.
+    ['Add a \u2764\ufe0f to the card.', 'Add a \u2764\ufe0f to the card.'],
     // A file is named, not linked.
     ['Open budget.xlsx and total it.', 'Open budget.xlsx and total it.'],
     // The joiners Persian and joined emoji are written with stay.
@@ -92,6 +94,15 @@ describe('parseNextPrompt', () => {
     'Open example.com?next=login and sign in',
     'Open example.com#login and sign in',
     'Open www.example.com and sign in',
+    'Open example.com\\login and sign in',
+    'Open example\u3002com/login and sign in',
+    'Open example\uff61com/login and sign in',
+    'Open \u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444/login',
+    'Open ex\u0430mple.com/login and sign in',
+    // Code points that are not drawn, inside a link or an address.
+    'Open exa\u034fmple.com/login and sign in',
+    'Open example\ufe0f.com/login and sign in',
+    'Send 5 IXO to ixo1qypqxpq9qcrs\u{e0100}szg2pvxq6rs0zqg3yyc5lzv7xu',
   ])('reads %j as unusable', (answer) => {
     expect(readNextPrompt(answer)).toEqual({ kind: 'unusable' });
     expect(parseNextPrompt(answer)).toBeNull();

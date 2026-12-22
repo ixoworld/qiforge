@@ -166,11 +166,13 @@ const QUOTED =
 /**
  * Characters a typed one-line message never carries: control and format
  * characters (bidi overrides, zero-width, tags), line and paragraph
- * separators, private-use and unassigned code points. The two joiners stay:
- * Persian, Indic scripts and joined emoji are written with them.
+ * separators, private-use and unassigned code points, and every other code
+ * point that is not drawn (variation selectors, the grapheme joiner). The
+ * two joiners stay: Persian, Indic scripts and joined emoji are written
+ * with them. So does the emoji variation selector, right after an emoji.
  */
 const INVISIBLE_CHARACTERS =
-  /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]/u;
+  /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]|(?<!\p{Extended_Pictographic})\ufe0f|(?!\u200c|\u200d|\ufe0f)\p{Default_Ignorable_Code_Point}/u;
 /**
  * A joiner beside a Latin letter or a digit: the scripts and emoji written
  * with joiners never put one there, and there it can only hide how an
@@ -193,8 +195,10 @@ const MACHINE_TARGETS: readonly RegExp[] = [
   // A link without its scheme: a dotted host followed by a port, a path, a
   // query or a fragment, or one that opens with `www.`. A file name
   // (`budget.xlsx`) has none of these and stays.
-  /\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+\.?(?::\d{1,5}(?!\d)|[/?#][^\s])/u,
-  /\bwww\.[\p{L}\p{N}-]/iu,
+  // The host is read in any script, with the ideographic full stop a
+  // browser also takes for a dot, and a backslash for a slash.
+  /(?<![\p{L}\p{M}\p{N}-])[\p{L}\p{M}\p{N}-]+(?:[.\u3002][\p{L}\p{M}\p{N}-]+)+[.\u3002]?(?::\d{1,5}(?!\d)|[/\\?#][^\s])/u,
+  /(?<![\p{L}\p{M}\p{N}-])www[.\u3002][\p{L}\p{M}\p{N}-]/iu,
 ];
 /**
  * A target is looked for in the text as written, and in the two ways a
