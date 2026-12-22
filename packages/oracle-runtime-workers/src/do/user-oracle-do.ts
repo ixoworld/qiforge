@@ -1557,6 +1557,12 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
     private openingWriting = false;
     /** No new-chat suggestion is written before this time (`NEXT_PROMPT_RETRY_AFTER_MS`). */
     private openingRetryAt = 0;
+    /**
+     * Counts the times the person's data was deleted (a chat, or all of it):
+     * a new-chat suggestion being written from what was there before is
+     * neither kept nor offered.
+     */
+    private openingDeletions = 0;
     /** The oracle room of each session this instance resolved: spares the mirrors a row read per send. */
     private readonly sessionRooms = new Map<string, string>();
     /** The user's main oracle room, once resolved (the session list is scoped to it). */
@@ -2998,6 +3004,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         META_OPENING_NEXT_PROMPT,
       ]);
       this.openingSuggestion = null;
+      this.openingDeletions += 1;
       this.flushAt = null;
     }
 
@@ -5053,6 +5060,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         // The new-chat suggestion may name this chat.
         await this.ctx.storage.delete(META_OPENING_NEXT_PROMPT);
         this.openingSuggestion = null;
+        this.openingDeletions += 1;
         // The chat's action-card drafts go with it; a dispatched claim keeps
         // only the tombstones that stop a duplicate.
         await this.forgetInteractions(identity.userDid, sessionId).catch(
@@ -11290,6 +11298,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       },
     ): Promise<string | null | undefined> {
       const requestId = crypto.randomUUID();
+      const deletions = this.openingDeletions;
       const verdict = await this.gateTurn({
         identity,
         trigger: 'portal',
@@ -11318,6 +11327,8 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         if (answer.kind === 'unusable') return undefined;
         if (answer.kind === 'suggestion') written = answer.text;
       }
+      // Written from a chat (or a database) deleted meanwhile: gone with it.
+      if (deletions !== this.openingDeletions) return null;
       if (!memory.settled) return written ?? undefined;
       const keep: KeptOpeningPrompt = {
         key: material.key,

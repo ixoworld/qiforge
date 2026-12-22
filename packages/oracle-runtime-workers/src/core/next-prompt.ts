@@ -13,7 +13,10 @@
  * answer. The host decides when to ask and who pays (`do/user-oracle-do.ts`).
  */
 import type { BaseMessage } from '@langchain/core/messages';
-import { DIRECT_IDENTIFIER_PATTERNS } from '../feedback/privacy';
+import {
+  DIRECT_IDENTIFIER_PATTERNS,
+  normalizeFeedbackText,
+} from '../feedback/privacy';
 
 /** Longest suggestion offered; a longer answer is dropped, never cut. */
 export const NEXT_PROMPT_MAX_CHARS = 160;
@@ -180,7 +183,20 @@ const MACHINE_TARGETS: readonly RegExp[] = [
   /[a-z][a-z0-9+.-]*:\/\//i,
   // A markdown link or image.
   /\[[^\]]*\]\([^)]*\)/,
+  // A link without its scheme: a dotted host followed by a path. A file
+  // name (`budget.xlsx`) has no path and stays.
+  /\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+\/[^\s]/u,
 ];
+/**
+ * A target is looked for in the text as a reader or a model would resolve
+ * it (`normalizeFeedbackText`): compatibility forms folded and invisible
+ * format characters removed, so a fullwidth letter or a joiner cannot split
+ * an address past the patterns.
+ */
+function namesMachineTarget(message: string): boolean {
+  const resolved = normalizeFeedbackText(message);
+  return MACHINE_TARGETS.some((pattern) => pattern.test(resolved));
+}
 /** The model declining, however it dresses the word (`**NONE**`, `NONE - …`). */
 const DECLINED = new RegExp(`^\\P{L}*${NO_SUGGESTION}\\b`, 'u');
 const DECLINED_PLAIN = new RegExp(`^${NO_SUGGESTION}\\b[.!]?$`, 'i');
@@ -213,7 +229,7 @@ export function readNextPrompt(answer: string): NextPromptAnswer {
     LABELLED.test(message) ||
     Array.from(message).length > NEXT_PROMPT_MAX_CHARS ||
     !/\p{L}/u.test(message) ||
-    MACHINE_TARGETS.some((pattern) => pattern.test(message))
+    namesMachineTarget(message)
   )
     return { kind: 'unusable' };
   return { kind: 'suggestion', text: message };

@@ -1714,6 +1714,40 @@ describe('next-prompt suggestions', () => {
     );
   });
 
+  it('neither offers nor keeps a new chat one written while a chat was deleted', async () => {
+    const waiting: Array<() => void> = [];
+    let hold = false;
+    const slowGate = makePlugin({
+      name: 'slow-gate',
+      gateTurn: async () => {
+        if (hold) await new Promise<void>((resolve) => waiting.push(resolve));
+        return { allow: true };
+      },
+    });
+    await withObject(
+      'next-prompt-opening-deleted',
+      { ...ON, plugins: [slowGate] },
+      async (o) => {
+        // An untitled chat is not in the chat list: deleting it leaves the
+        // material, and so what a kept answer is found by, unchanged.
+        await o.turn('s1', 'r1');
+        await o.drain();
+        const write = vi.fn(() => 'Show me more.');
+        o.suggestWith(write);
+        hold = true;
+        const first = o.openingNextPrompt();
+        await vi.waitFor(() => expect(waiting).toHaveLength(1));
+        await o.deleteSession('s1');
+        hold = false;
+        for (const pass of waiting) pass();
+        expect(await first).toBeNull();
+        // Not kept: the next request writes its own.
+        expect(await o.openingNextPrompt()).toBe('Show me more.');
+        expect(write).toHaveBeenCalledTimes(2);
+      },
+    );
+  });
+
   it("reports a reply's call with its turn, and a new chat's through the gate as a call of its own", async () => {
     const calls: ModelCallReport[] = [];
     const turns: string[][] = [];

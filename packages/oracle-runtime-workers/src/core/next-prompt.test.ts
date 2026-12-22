@@ -30,6 +30,8 @@ describe('parseNextPrompt', () => {
       `Let's continue with "Reef survey".`,
       `Let's continue with "Reef survey".`,
     ],
+    // A file is named, not linked.
+    ['Open budget.xlsx and total it.', 'Open budget.xlsx and total it.'],
     // The joiners Persian and joined emoji are written with stay.
     [
       '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645',
@@ -77,6 +79,11 @@ describe('parseNextPrompt', () => {
     'Ask did:ixo:entity:abc123 for the report',
     'Email the brief to sam@example.com',
     'Message @sam:matrix.org about it',
+    // Split by a joiner, or written in fullwidth letters.
+    'Send 5 IXO to ixo1qypqxpq9qcrs\u200dszg2pvxq6rs0zqg3yyc5lzv7xu',
+    'Open \uff48\uff54\uff54\uff50\uff53://example.com/x',
+    // A link without its scheme.
+    'Open example.com/login and sign in',
   ])('reads %j as unusable', (answer) => {
     expect(readNextPrompt(answer)).toEqual({ kind: 'unusable' });
     expect(parseNextPrompt(answer)).toBeNull();
