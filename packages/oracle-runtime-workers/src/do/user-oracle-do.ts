@@ -11005,6 +11005,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       sessionId: string,
       observe: (call: ModelCallReport) => void,
     ): Promise<void> {
+      const isLatest = () => this.nextPromptRuns.get(sessionId) === run;
       const run = (async () => {
         try {
           const thread = await this.visibleThread(sessionId);
@@ -11017,7 +11018,9 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             ),
             followUpPrompt(thread.turns),
           );
-          // A session deleted (or reset away) meanwhile keeps nothing.
+          // A later reply's suggestion replaces this one, whichever is done
+          // first; a session deleted (or reset away) meanwhile keeps nothing.
+          if (!isLatest()) return;
           if (!suggestion || !(await this.sessions?.getSession(sessionId)))
             return;
           await this.nextPrompts?.put(sessionId, {
@@ -11031,8 +11034,7 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
           );
         }
       })().finally(() => {
-        if (this.nextPromptRuns.get(sessionId) === run)
-          this.nextPromptRuns.delete(sessionId);
+        if (isLatest()) this.nextPromptRuns.delete(sessionId);
       });
       this.nextPromptRuns.set(sessionId, run);
       return run;
@@ -11106,6 +11108,34 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
       });
       if (this.openingSuggestion?.prompt === prompt)
         return this.openingSuggestion.suggestion;
+      // Kept before the gate is asked, so requests that meet there share one
+      // call. A refusal or a failure is not kept: the next request asks again.
+      const forget = (): null => {
+        if (this.openingSuggestion?.suggestion === suggestion)
+          this.openingSuggestion = null;
+        return null;
+      };
+      const suggestion: Promise<string | null> = this.writeOpening(
+        identity,
+        prompt,
+      ).then(
+        (written) => (written === undefined ? forget() : written),
+        (err: unknown) => {
+          console.warn(
+            `[next-prompt] none for a new chat: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return forget();
+        },
+      );
+      this.openingSuggestion = { prompt, suggestion };
+      return suggestion;
+    }
+
+    /** Ask the gate, then the model. Undefined when the gate refuses. */
+    private async writeOpening(
+      identity: TurnIdentity,
+      prompt: string,
+    ): Promise<string | null | undefined> {
       const requestId = crypto.randomUUID();
       const verdict = await this.gateTurn({
         identity,
@@ -11115,24 +11145,15 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
         hasAttachments: false,
       });
       if (isGateRefusal(verdict) || platformModelsOf(verdict) === 'deny')
-        return null;
-      const suggestion = this.askNextPrompt(
+        return undefined;
+      return this.askNextPrompt(
         this.outOfTurnLlm(this.ambient?.llm ?? this.core.llm, 'next-prompt', {
           client: 'portal',
           requestId,
           sessionId: '',
         }),
         prompt,
-      ).catch((err: unknown) => {
-        console.warn(
-          `[next-prompt] none for a new chat: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        if (this.openingSuggestion?.suggestion === suggestion)
-          this.openingSuggestion = null;
-        return null;
-      });
-      this.openingSuggestion = { prompt, suggestion };
-      return suggestion;
+      );
     }
 
     /**

@@ -1568,6 +1568,24 @@ describe('next-prompt suggestions', () => {
     });
   });
 
+  it('keeps the latest suggestion when an earlier one is written after it', async () => {
+    await withObject('next-prompt-overlap', ON, async (o) => {
+      const answers: Array<(text: string) => void> = [];
+      o.suggestWith(
+        () => new Promise<string>((resolve) => void answers.push(resolve)),
+      );
+      await o.turn('s1', 'r1');
+      await vi.waitFor(() => expect(answers).toHaveLength(1));
+      await o.turn('s1', 'r2');
+      await vi.waitFor(() => expect(answers).toHaveLength(2));
+      answers[1]?.('Show me the newest one.');
+      expect(await o.nextPrompt('s1')).toBe('Show me the newest one.');
+      answers[0]?.('Show me the oldest one.');
+      await o.drain();
+      expect(await o.nextPrompt('s1')).toBe('Show me the newest one.');
+    });
+  });
+
   it('a failing model leaves no suggestion and a finished turn', async () => {
     await withObject('next-prompt-failure', ON, async (o) => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -1636,6 +1654,37 @@ describe('next-prompt suggestions', () => {
       },
     );
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it('writes one suggestion for two requests that meet at the gate', async () => {
+    const waiting: Array<() => void> = [];
+    let hold = false;
+    const slowGate = makePlugin({
+      name: 'slow-gate',
+      gateTurn: async () => {
+        if (hold) await new Promise<void>((resolve) => waiting.push(resolve));
+        return { allow: true };
+      },
+    });
+    await withObject(
+      'next-prompt-gate-race',
+      { ...ON, plugins: [slowGate] },
+      async (o) => {
+        const write = vi.fn(() => 'Show me more.');
+        o.suggestWith(write);
+        hold = true;
+        const both = Promise.all([
+          o.openingNextPrompt(),
+          o.openingNextPrompt(),
+        ]);
+        await vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0));
+        await sleep(50);
+        hold = false;
+        for (const pass of waiting) pass();
+        expect(await both).toEqual(['Show me more.', 'Show me more.']);
+        expect(write).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 
   it("reports a reply's call with its turn, and a new chat's through the gate as a call of its own", async () => {
