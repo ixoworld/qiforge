@@ -42,7 +42,7 @@ overrides:
   # Collapse to one copy until @ixo/editor widens its pin.
   yjs: '13.6.32'
   '@langchain/langgraph-checkpoint-sqlite': '1.1.0'
-  '@langchain/langgraph-checkpoint-validation': '1.2.0'
+  '@langchain/langgraph-checkpoint-validation': '1.2.1'
   '@langchain/langgraph-supervisor': '1.1.3'
   '@langchain/community': '1.1.29'
   '@langchain/openai': '1.8.0'

@@ -48,7 +48,7 @@
     "@ixo/oracles-events": "workspace:^",
     "@ixo/typescript-config": "workspace:*",
     "@ixo/vitest-config": "workspace:*",
-    "@langchain/langgraph-checkpoint-validation": "1.2.0",
+    "@langchain/langgraph-checkpoint-validation": "1.2.1",
     "@testcontainers/postgresql": "^10.16.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.7.3",
