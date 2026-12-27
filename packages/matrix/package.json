@@ -41,7 +41,7 @@
     "@ixo/vitest-config": "workspace:*",
     "@langchain/core": "1.3.4",
     "@langchain/langgraph": "1.6.1",
-    "@langchain/langgraph-checkpoint-validation": "1.2.0",
+    "@langchain/langgraph-checkpoint-validation": "1.2.1",
     "@testcontainers/postgresql": "^10.16.0",
     "rimraf": "^6.0.1",
     "testcontainers": "^10.16.0",
