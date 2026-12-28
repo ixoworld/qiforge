@@ -22,6 +22,10 @@ import type {
   BeginTopicStep,
   TopicReceiptReferences,
 } from '@ixo/ixo-transaction/topic-proposals';
+import type {
+  PrivateTestingReportCommand,
+  PrivateTestingReportResult,
+} from '../private-testing-reports/contract';
 import type { ProposalCommand } from '../action-proposals/store';
 import type { ChannelMediaInput, ChannelMediaOutcome } from '../channels/media';
 import type { OpsAnalyticsDataset } from '../channels/ops-analytics';
@@ -86,6 +90,9 @@ import type { DomainContextProvenance } from '../core/domain-context';
 export interface OracleWorkerEnv {
   ACTION_INTERACTIONS_ENABLED?: string;
   TOPIC_DELIVERABLES_ENABLED?: string;
+  PRIVATE_TESTING_REPORT_LOADER?: WorkerLoader;
+  PRIVATE_TESTING_REPORTS_ENABLED?: string;
+  PRIVATE_TESTING_REPORT_STARTS_ENABLED?: string;
   ACTION_PROPOSALS_RPC_TESTNET?: string;
   ACTION_PROPOSALS_RPC_DEVNET?: string;
   ACTION_PROPOSALS_RPC_MAINNET?: string;
@@ -961,6 +968,12 @@ export interface UserOracleObject extends Rpc.DurableObjectBranded {
     status: 200 | 400 | 404 | 410 | 503;
     body?: Record<string, string>;
   }>;
+  privateTestingReport(
+    userDid: string,
+    operationId: string,
+    command: PrivateTestingReportCommand,
+    grant: string,
+  ): Promise<PrivateTestingReportResult>;
   topicDeliverable(
     identity: TurnIdentity,
     operationId: string,

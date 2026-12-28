@@ -22,6 +22,7 @@ import {
 } from './core';
 import type { OraclePlugin } from './plugin-api';
 import type { OracleConfig } from './plugin-api/types';
+import type { PrivateTestingReportWorkerOptions } from './private-testing-reports/contract';
 import type { OracleWorkerEnv } from './do/contracts';
 import {
   createUserOracleDO,
@@ -330,6 +331,10 @@ export interface CreateOracleWorkerOptions {
    * user object's ambient services.
    */
   hooks?: OracleWorkerHooks;
+  /** Scoped private report authorization and isolated execution, off by default. */
+  privateTestingReports?:
+    | PrivateTestingReportWorkerOptions
+    | ((env: OracleWorkerEnv) => PrivateTestingReportWorkerOptions | undefined);
   /**
    * Observe-only domain context: the oracle's and the selected subject's
    * anchored domain documents, verified by CID and handed to the model as
@@ -431,6 +436,9 @@ export function createOracleWorker(
   const UserOracleDO = createUserOracleDO({
     core: coreFor,
     ...(opts.hooks ? { hooks: opts.hooks } : {}),
+    ...(opts.privateTestingReports
+      ? { privateTestingReports: opts.privateTestingReports }
+      : {}),
     ...(opts.domainContext ? { domainContext: opts.domainContext } : {}),
   });
 

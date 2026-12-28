@@ -48,6 +48,7 @@ export default defineConfig({
       // Never open a remote Cloudflare session from tests.
       remoteBindings: false,
       miniflare: {
+        workerLoaders: { TESTING_REPORT_LOADER: {} },
         serviceBindings: { SKILLS_SUPPLIER: 'external-skill-supplier' },
         workers: [
           {

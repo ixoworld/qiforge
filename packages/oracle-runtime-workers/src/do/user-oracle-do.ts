@@ -1,3 +1,9 @@
+import type {
+  PrivateTestingReportCommand,
+  PrivateTestingReportResult,
+  PrivateTestingReportWorkerOptions,
+} from '../private-testing-reports/contract';
+import { PrivateTestingReportWorker } from '../private-testing-reports/worker';
 import { readTaskCard } from '../plugins/tasks/tasks-tools';
 import {
   ActionInteractionError,
@@ -1100,6 +1106,9 @@ export interface OracleWorkerHooks {
 export interface UserOracleDOOptions {
   core: (env: OracleWorkerEnv) => RuntimeCore;
   hooks?: OracleWorkerHooks;
+  privateTestingReports?:
+    | PrivateTestingReportWorkerOptions
+    | ((env: OracleWorkerEnv) => PrivateTestingReportWorkerOptions | undefined);
   /**
    * Observe-only domain context (docs/configuration.md). Absent or `off`:
    * no lookups, no prompt block, no tools.
@@ -7179,6 +7188,44 @@ export function createUserOracleDO(opts: UserOracleDOOptions) {
             }
           : undefined,
       };
+    }
+
+    private testingReportWorker?: PrivateTestingReportWorker;
+
+    async privateTestingReport(
+      userDid: string,
+      operationId: string,
+      command: PrivateTestingReportCommand,
+      grant: string,
+    ): Promise<PrivateTestingReportResult> {
+      if (
+        this.env.NETWORK !== 'devnet' ||
+        this.env.PRIVATE_TESTING_REPORTS_ENABLED !== 'true' ||
+        !opts.privateTestingReports
+      )
+        return { ok: false, status: 404, code: 'not_found' };
+      try {
+        if (!this.testingReportWorker) {
+          const config =
+            typeof opts.privateTestingReports === 'function'
+              ? opts.privateTestingReports(this.env)
+              : opts.privateTestingReports;
+          if (!config) return { ok: false, status: 503, code: 'unavailable' };
+          this.testingReportWorker = new PrivateTestingReportWorker(
+            this.ctx.storage,
+            config,
+          );
+        }
+        return await this.testingReportWorker.command(
+          userDid,
+          operationId,
+          command,
+          grant,
+          this.env.PRIVATE_TESTING_REPORT_STARTS_ENABLED === 'true',
+        );
+      } catch {
+        return { ok: false, status: 503, code: 'unavailable' };
+      }
     }
 
     async topicDeliverable(
