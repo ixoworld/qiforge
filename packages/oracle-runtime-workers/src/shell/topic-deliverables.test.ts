@@ -6,6 +6,8 @@ import {
   serializeInvocation,
   signerFromMnemonic,
 } from '@ixo/ucan';
+import type { PrivateTestingReportResult } from '../private-testing-reports/contract';
+import reportVectors from '../private-testing-reports/fixtures/testing-report-v1.json';
 import { createShell } from './app';
 
 const { did: oracleDid } = await signerFromMnemonic(
@@ -243,5 +245,125 @@ describe('Topic deliverable HTTP authority boundary', () => {
       ).status,
     ).toBe(401);
     expect(f.get).not.toHaveBeenCalled();
+  });
+});
+
+describe('private testing report HTTP boundary', () => {
+  it('requires a signed owner and scoped grant, routes to a distinct RPC, and fixes the result cache policy', async () => {
+    const { invocation, did, delegation } = await credentials();
+    const privateTestingReport = vi.fn(
+      async (): Promise<PrivateTestingReportResult> => ({
+        ok: true,
+        snapshot: { operationId: 'op', status: 'working' },
+      }),
+    );
+    const previous = fixture();
+    const bindings = {
+      ...previous.bindings,
+      NETWORK: 'devnet',
+      PRIVATE_TESTING_REPORTS_ENABLED: 'true',
+      UCAN_ALLOW_BARE_DELEGATION_AUTH: 'true',
+      USER_ORACLE: {
+        idFromName: previous.idFromName,
+        get: () => ({
+          privateTestingReport,
+          topicDeliverable: previous.topicDeliverable,
+        }),
+      },
+    };
+    const route = '/private-testing-reports/op';
+    const signerHeaders = {
+      authorization: `Bearer ${invocation}`,
+      'x-auth-type': 'ucan',
+      'x-private-testing-report-grant': 'test-grant',
+    };
+    expect(
+      (
+        await previous.app.request(
+          route,
+          { headers: signerHeaders },
+          { ...bindings, PRIVATE_TESTING_REPORTS_ENABLED: undefined },
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await previous.app.request(
+          route,
+          { headers: { 'x-ucan-delegation': delegation } },
+          bindings,
+        )
+      ).status,
+    ).toBe(401);
+    for (const NETWORK of [undefined, 'testnet', 'mainnet']) {
+      expect(
+        (
+          await previous.app.request(
+            route,
+            { headers: signerHeaders },
+            { ...bindings, NETWORK },
+          )
+        ).status,
+      ).toBe(404);
+    }
+    const { 'x-private-testing-report-grant': _grant, ...signedOnly } =
+      signerHeaders;
+    expect(
+      (await previous.app.request(route, { headers: signedOnly }, bindings))
+        .status,
+    ).toBe(403);
+    expect(privateTestingReport).not.toHaveBeenCalled();
+
+    const vector = reportVectors.fixtures.clean;
+    const receipt = {
+      kind: 'ixo/testing.report.receipt/1',
+      operationId: 'op',
+      assignmentDigest: 'sha256:' + 'a'.repeat(64),
+      inputDigest: vector.inputDigest,
+      method: {
+        capsuleCid:
+          'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3uudhyiej6cx2olqnplgluwhu',
+        skillDigest: 'sha256:' + 'b'.repeat(64),
+        entryPoint: 'prepare-testing-report',
+        runtimeDigest: 'sha256:' + 'c'.repeat(64),
+        policyDigest: 'sha256:' + 'd'.repeat(64),
+      },
+      report: { ...vector.report, mediaType: 'application/json' },
+      evidence: { ...vector.evidence, mediaType: 'application/json' },
+    } as const;
+    privateTestingReport.mockResolvedValueOnce({ ok: true, receipt });
+    const unexpected = await previous.app.request(
+      route,
+      { headers: signerHeaders },
+      bindings,
+    );
+    expect(unexpected.status).toBe(503);
+    expect(await unexpected.json()).toEqual({ code: 'unavailable' });
+
+    privateTestingReport.mockResolvedValueOnce({ ok: true, receipt });
+    const res = await previous.app.request(
+      route + '/result?userDid=did:ixo:other',
+      { headers: signerHeaders },
+      bindings,
+    );
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual(receipt);
+    expect(previous.idFromName).toHaveBeenCalledWith(`${oracleDid}::${did}`);
+    expect(privateTestingReport).toHaveBeenCalledWith(
+      did,
+      'op',
+      { action: 'read-result' },
+      'test-grant',
+    );
+    expect(previous.topicDeliverable).not.toHaveBeenCalled();
+
+    privateTestingReport.mockRejectedValue(new Error('PRIVATE_MARKER'));
+    const failed = await previous.app.request(
+      route + '/cancel',
+      { method: 'POST', headers: signerHeaders },
+      bindings,
+    );
+    expect(failed.status).toBe(503);
+    expect(await failed.json()).toEqual({ code: 'unavailable' });
   });
 });

@@ -75,6 +75,14 @@ import {
   TOPIC_DELIVERABLE_BODY_BYTES,
   type TopicDeliverableCommand,
 } from '../tasks/topic-deliverables';
+import {
+  PRIVATE_TESTING_REPORT_BODY_BYTES,
+  PRIVATE_TESTING_REPORT_GRANT_HEADER,
+  PrivateTestingReportOperationId,
+  PrivateTestingReportRequestSchema,
+  PrivateTestingReportStatusSchema,
+  type PrivateTestingReportCommand,
+} from '../private-testing-reports/contract';
 import { parseTranscriptPageQuery } from '../do/transcript';
 import { Hono, type Context } from 'hono';
 import type { TaskCardMcpHandler } from '../mcp/types';
@@ -463,6 +471,11 @@ export function createShell(
       origin,
       credentials: origin !== '*',
       allowHeaders: [
+        ...(c.env.NETWORK === 'devnet' &&
+        c.env.PRIVATE_TESTING_REPORTS_ENABLED === 'true' &&
+        c.req.path.startsWith('/private-testing-reports/')
+          ? [PRIVATE_TESTING_REPORT_GRANT_HEADER]
+          : []),
         'content-type',
         'authorization',
         'x-auth-type',
@@ -1420,6 +1433,86 @@ export function createShell(
       ? c.json({ message: 'Session deleted successfully' })
       : c.json({ message: 'Session not found' }, 404);
   });
+
+  app.use('/private-testing-reports/*', async (c, next) => {
+    c.header('cache-control', 'no-store');
+    if (
+      c.env.NETWORK !== 'devnet' ||
+      c.env.PRIVATE_TESTING_REPORTS_ENABLED !== 'true'
+    )
+      return c.json({ code: 'not_found' }, 404);
+    if (c.get('auth')?.via !== 'invocation')
+      return c.json({ code: 'invocation_required' }, 401);
+    return next();
+  });
+  app.use(
+    '/private-testing-reports/*',
+    bodyLimit({
+      maxSize: PRIVATE_TESTING_REPORT_BODY_BYTES,
+      onError: (c) => c.json({ code: 'request_too_large' }, 413),
+    }),
+  );
+  app.on(
+    ['PUT', 'GET', 'POST'],
+    [
+      '/private-testing-reports/:operationId',
+      '/private-testing-reports/:operationId/cancel',
+      '/private-testing-reports/:operationId/result',
+    ],
+    async (c) => {
+      const cancelling =
+        c.req.routePath === '/private-testing-reports/:operationId/cancel';
+      const result =
+        c.req.routePath === '/private-testing-reports/:operationId/result';
+      if (
+        cancelling !== (c.req.method === 'POST') ||
+        (result && c.req.method !== 'GET')
+      )
+        return c.json({ code: 'not_found' }, 404);
+      const operationId = PrivateTestingReportOperationId.safeParse(
+        c.req.param('operationId'),
+      );
+      if (!operationId.success) return c.json({ code: 'invalid_request' }, 400);
+      let command: PrivateTestingReportCommand;
+      if (c.req.method === 'PUT') {
+        const parsed = PrivateTestingReportRequestSchema.safeParse(
+          await c.req.json().catch(() => null),
+        );
+        if (!parsed.success) return c.json({ code: 'invalid_request' }, 400);
+        command = { action: 'start', request: parsed.data };
+      } else {
+        command = {
+          action: cancelling ? 'cancel' : result ? 'read-result' : 'read',
+        };
+      }
+      const { userDid } = c.get('auth');
+      const grant = c.req.header(PRIVATE_TESTING_REPORT_GRANT_HEADER);
+      if (!grant) return c.json({ code: 'forbidden' }, 403);
+      try {
+        const response = await userStub(c.env, userDid).privateTestingReport(
+          userDid,
+          operationId.data,
+          command,
+          grant,
+        );
+        if (!response.ok)
+          return c.json({ code: response.code }, response.status);
+        if (result) {
+          return 'receipt' in response
+            ? c.json(response.receipt)
+            : c.json({ code: 'unavailable' }, 503);
+        }
+        const status =
+          'snapshot' in response &&
+          PrivateTestingReportStatusSchema.safeParse(response.snapshot.status);
+        return status && status.success
+          ? c.json({ operationId: operationId.data, status: status.data })
+          : c.json({ code: 'unavailable' }, 503);
+      } catch {
+        return c.json({ code: 'unavailable' }, 503);
+      }
+    },
+  );
 
   app.use('/topic-deliverables/*', async (c, next) => {
     if (c.env.TOPIC_DELIVERABLES_ENABLED !== 'true')

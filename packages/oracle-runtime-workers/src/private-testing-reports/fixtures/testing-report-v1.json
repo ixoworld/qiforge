@@ -1,0 +1,118 @@
+{
+  "kind": "ixo/testing.report.fixtures/1",
+  "tasks": [
+    {
+      "id": "topic",
+      "what": "Create a Topic",
+      "expected": "A new Topic can be opened."
+    },
+    {
+      "id": "page",
+      "what": "Add a page and save its contents",
+      "expected": "The page is saved in the Topic."
+    },
+    {
+      "id": "reopen",
+      "what": "Reload Portal and reopen the page",
+      "expected": "The saved text is unchanged."
+    }
+  ],
+  "fixtures": {
+    "clean": {
+      "observations": {
+        "run": "LAB_042",
+        "date": "2026-12-27",
+        "build": "Synthetic Portal 42",
+        "environment": "Simulated desktop browser, dev.portal.qi.space",
+        "steps": [
+          {
+            "status": "passed",
+            "observed": "The new Topic opened in the workspace."
+          },
+          {
+            "status": "passed",
+            "observed": "The page displayed Saved after I entered SAMPLE 42."
+          },
+          {
+            "status": "passed",
+            "observed": "After reload the same page displayed SAMPLE 42."
+          }
+        ],
+        "trace": "Create a synthetic Topic. Add a page and save SAMPLE 42. Reload and open the page. Text matched.",
+        "limitations": "Synthetic example only. One browser, no mobile or concurrent editing."
+      },
+      "inputDigest": "sha256:1b0c717082890e2361ccff26d3f3387f13e4034f8e9e18ca5c2930f5750680c7",
+      "report": {
+        "bytes": "{\"kind\":\"openhands-report/1\",\"summary\":{\"product\":\"Portal at dev.portal.qi.space\",\"build\":\"Synthetic Portal 42\",\"date\":\"2026-12-27\",\"environment\":\"Simulated desktop browser, dev.portal.qi.space\",\"scope\":\"Create a Topic, add a page and reopen it.\",\"outcome\":\"topic passed, page passed, reopen passed\"},\"steps\":[{\"id\":\"topic\",\"what\":\"Create a Topic\",\"expected\":\"A new Topic can be opened.\",\"observed\":\"The new Topic opened in the workspace.\",\"result\":\"passed\",\"evidence\":[\"trace\"]},{\"id\":\"page\",\"what\":\"Add a page and save its contents\",\"expected\":\"The page is saved in the Topic.\",\"observed\":\"The page displayed Saved after I entered SAMPLE 42.\",\"result\":\"passed\",\"evidence\":[\"trace\"]},{\"id\":\"reopen\",\"what\":\"Reload Portal and reopen the page\",\"expected\":\"The saved text is unchanged.\",\"observed\":\"After reload the same page displayed SAMPLE 42.\",\"result\":\"passed\",\"evidence\":[\"trace\"]}],\"findings\":[],\"recommendations\":[],\"limitations\":[\"Synthetic example only. One browser, no mobile or concurrent editing.\"],\"sections\":{\"Run code\":\"LAB_042\",\"Coverage\":\"topic passed, page passed, reopen passed\",\"trace\":\"Create a synthetic Topic. Add a page and save SAMPLE 42. Reload and open the page. Text matched.\"}}",
+        "sha256": "sha256:c8a57353cf3c0397ea3797789d3e608e49a33f8fb7415295e3d6b44ed1b6be9a",
+        "size": 1205,
+        "mediaType": "application/json"
+      },
+      "evidence": {
+        "bytes": "{\"kind\":\"ixo/testing.report.evidence/1\",\"sections\":[\"trace\"],\"trace\":\"Create a synthetic Topic. Add a page and save SAMPLE 42. Reload and open the page. Text matched.\"}",
+        "sha256": "sha256:6f11f073ad63b2fda8199408cda65b27983df92d7cfe5322121aa6b0500595d3",
+        "size": 168,
+        "mediaType": "application/json"
+      }
+    },
+    "blocked": {
+      "observations": {
+        "run": "LAB_043",
+        "date": "2026-12-27",
+        "build": "Synthetic Portal 42",
+        "environment": "Simulated desktop browser, dev.portal.qi.space",
+        "steps": [
+          {
+            "status": "passed",
+            "observed": "The new Topic opened in the workspace."
+          },
+          {
+            "status": "blocked",
+            "observed": "Save stayed disabled after text entry."
+          },
+          {
+            "status": "not_tested",
+            "observed": "There was no saved page to reopen."
+          }
+        ],
+        "trace": "Create a synthetic Topic. Add a page. Enter SAMPLE 42. Save remained disabled. Stopped before reload.",
+        "limitations": "Synthetic example only. One browser, no mobile or concurrent editing."
+      },
+      "inputDigest": "sha256:3c197607d629c790342033c3711dbf10888bc03c41fe376229ff837c6981c29c",
+      "report": {
+        "bytes": "{\"kind\":\"openhands-report/1\",\"summary\":{\"product\":\"Portal at dev.portal.qi.space\",\"build\":\"Synthetic Portal 42\",\"date\":\"2026-12-27\",\"environment\":\"Simulated desktop browser, dev.portal.qi.space\",\"scope\":\"Create a Topic, add a page and reopen it.\",\"outcome\":\"topic passed, page blocked, reopen not_tested\"},\"steps\":[{\"id\":\"topic\",\"what\":\"Create a Topic\",\"expected\":\"A new Topic can be opened.\",\"observed\":\"The new Topic opened in the workspace.\",\"result\":\"passed\",\"evidence\":[\"trace\"]},{\"id\":\"page\",\"what\":\"Add a page and save its contents\",\"expected\":\"The page is saved in the Topic.\",\"observed\":\"Save stayed disabled after text entry.\",\"result\":\"blocked\",\"evidence\":[\"trace\"]},{\"id\":\"reopen\",\"what\":\"Reload Portal and reopen the page\",\"result\":\"not_tested\",\"notes\":\"page: There was no saved page to reopen.\"}],\"findings\":[{\"id\":\"issue-page\",\"title\":\"Add a page and save its contents\",\"steps\":[\"page\"],\"observed\":\"Save stayed disabled after text entry.\",\"expected\":\"The page is saved in the Topic.\",\"impact\":\"The expected result was not reached for page.\",\"severity\":\"blocker\",\"severity_why\":\"The assigned task was blocked.\",\"how_to_reproduce\":\"Create a synthetic Topic. Add a page. Enter SAMPLE 42. Save remained disabled. Stopped before reload.\",\"uncertainty\":\"Reported in one test run.\",\"evidence\":[\"trace\"]}],\"recommendations\":[{\"text\":\"Investigate and retest Add a page and save its contents\",\"priority\":\"high\",\"findings\":[\"issue-page\"],\"target\":\"Portal team\",\"done_when\":\"The page is saved in the Topic.\"}],\"limitations\":[\"Synthetic example only. One browser, no mobile or concurrent editing.\"],\"sections\":{\"Run code\":\"LAB_043\",\"Coverage\":\"topic passed, page blocked, reopen not_tested\",\"trace\":\"Create a synthetic Topic. Add a page. Enter SAMPLE 42. Save remained disabled. Stopped before reload.\"}}",
+        "sha256": "sha256:ddd82655918c66d76a3ca4a7dcae0a01cc9c0287abc9838a77235597514cbbe1",
+        "size": 1806,
+        "mediaType": "application/json"
+      },
+      "evidence": {
+        "bytes": "{\"kind\":\"ixo/testing.report.evidence/1\",\"sections\":[\"trace\"],\"trace\":\"Create a synthetic Topic. Add a page. Enter SAMPLE 42. Save remained disabled. Stopped before reload.\"}",
+        "sha256": "sha256:ef369aa59327eb82db9fbf3f6e175244d45f3b7d6ddf9e4326482f9f93ae8c5c",
+        "size": 173,
+        "mediaType": "application/json"
+      }
+    }
+  },
+  "invalidSkip": {
+    "run": "LAB_042",
+    "date": "2026-12-27",
+    "build": "Synthetic Portal 42",
+    "environment": "Simulated desktop browser, dev.portal.qi.space",
+    "steps": [
+      {
+        "status": "passed",
+        "observed": "The new Topic opened in the workspace."
+      },
+      {
+        "status": "passed",
+        "observed": "The page displayed Saved after I entered SAMPLE 42."
+      },
+      {
+        "status": "not_tested",
+        "observed": "There was no saved page to reopen."
+      }
+    ],
+    "trace": "Create a synthetic Topic. Add a page and save SAMPLE 42. Reload and open the page. Text matched.",
+    "limitations": "Synthetic example only. One browser, no mobile or concurrent editing."
+  }
+}

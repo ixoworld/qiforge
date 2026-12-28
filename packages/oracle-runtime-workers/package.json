@@ -31,6 +31,8 @@
     "./gateway": "./src/gateway-worker.ts",
     "./hub-actions/client": "./src/hub-actions/client.ts",
     "./hub-actions/request": "./src/hub-actions/request.ts",
+    "./private-testing-reports": "./src/private-testing-reports/contract.ts",
+    "./private-testing-reports/capsule": "./src/private-testing-reports/capsule.ts",
     "./prompt": "./src/core/prompt-composer.ts",
     "./plugins/yoma": "./src/plugins/yoma/index.ts"
   },

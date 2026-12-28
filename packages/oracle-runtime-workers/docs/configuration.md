@@ -1344,3 +1344,99 @@ the Companion) reached the 3 s cap, and 13 of those prefetches finished within
 4 s (7 within 3.5 s). Lower the cap, or set `USER_CONTEXT_PREFETCH_CAP_MS=0`,
 to trade the first answer's memory for latency. Behaviour operators see:
 [operations](operations.md#turns-user-context-prefetch).
+
+### Private testing report worker
+
+The private report API is off by default. The HTTP shell and the user
+object both require `NETWORK=devnet`. A worker host supplies
+`createOracleWorker({ privateTestingReports: { method, authorize, execute }, ... })`.
+Alternatively pass a synchronous `privateTestingReports(env)` factory that
+builds the adapter from the current environment's
+`PRIVATE_TESTING_REPORT_LOADER` Worker Loader binding. Return `undefined` to
+refuse execution when release or deployment prerequisites are missing.
+The host must verify a report-scoped grant for the signed caller and operation in
+`authorize` and enforce the expected assignment, input, expiry, method and
+revocation. The runtime calls the authorizer again before execution, before
+saving a result and before returning a private receipt. The host attests and
+pins the Capsule, Skill, entry point, runtime and policy for its isolated
+`execute` adapter. The adapter takes an opaque execution ID, selected observations
+and a cancellation signal. It must join or resolve a retry by execution ID after
+a host restart and handle timely cancellation and cleanup. The runtime includes
+the deterministic formatter to check output bytes outside the Capsule.
+
+Both environment switches require the exact value `true`:
+
+- `PRIVATE_TESTING_REPORTS_ENABLED` enables the private routes.
+- `PRIVATE_TESTING_REPORT_STARTS_ENABLED` enables new starts and start retries.
+  Turn this off to accept reads and cancellations during recovery.
+
+The API also requires a signed UCAN invocation and an
+`X-Private-Testing-Report-Grant` header. The typed contracts are exported from
+`@ixo/oracle-runtime-workers/private-testing-reports`. Use
+`PUT /private-testing-reports/{operationId}` with the v1 request to start and
+`GET /private-testing-reports/{operationId}` to read status. Use
+`POST /private-testing-reports/{operationId}/cancel` to persist cancellation,
+including before a start. Each user object admits one active report at a time. Status responses include the operation ID and status.
+Read verified report and evidence bytes through
+`GET /private-testing-reports/{operationId}/result`. The receipt is unsigned
+runtime evidence. The host is responsible for any signing, delivery, retention
+and deletion policy. It must keep the response and grant in the tester's scope.
+
+Operation rows and cancellation markers are in a separate user Durable Object
+keyspace. The worker does not register a scheduler task, publish a message or
+copy observations into chat. It stores request commitments and private result
+files. To recover an interrupted working operation, repeat the start with the
+same request and valid grant. Cancellation removes the stored result and
+prevents a late result from being committed. A ready status requires reading back both
+files and matching the original receipt digest, including on repeat starts.
+Automatic retention cleanup is still a deployment requirement.
+
+#### Private devnet Capsule adapter
+
+The optional `createPrivateReportCapsuleWorker` factory from
+`@ixo/oracle-runtime-workers/private-testing-reports/capsule` builds the
+`privateTestingReports` option. Supply a deployment-owned Worker Loader,
+pinned method, scoped authorizer and a trusted `readVerifiedRelease` function.
+This release reader must verify the publisher, signature, Capsule CID,
+network, revocation and exact signed file set before returning the devnet
+release. Never accept these from the request. This checkout has no signed
+release or deployed loader binding.
+
+The reader returns `network`, `method`, `SKILL.md` and
+`prepare-testing-report.js`. Pin the UTF-8 SHA-256 digests of the two files
+as `skillDigest` and `runtimeDigest` respectively, and the result of
+`reportCapsulePolicyDigest()` as `policyDigest`. The runtime digest binds the
+self-contained JavaScript entry module. Verify the underlying Workers
+runtime and resource limits separately during deployment.
+
+Each call loads a fresh module with no parent bindings, outbound fetch or
+shared workspace. Its default fetch handler receives only selected observations
+as JSON and returns a 200 JSON response with report and evidence records. Use
+only a reviewed, deterministic, log-free module. The host requests 250 ms CPU,
+zero subrequests and a 15 s cancellation deadline. Output is bounded to 384 KiB
+before decoding. Cancellation prevents a result from being accepted. Isolate
+reclamation belongs to the platform. A crash before persistence may recompute
+the pure result. Verify restart handling, resource enforcement, teardown and
+private trace handling before allowing live traffic. The local Workers tests
+load the exact unsigned files from `test/fixtures/unsigned-testing-capsule/`
+with synthetic release metadata. The draft runs in a fresh isolate for each
+case. Its output must match the parent formatter and shared contract fixtures.
+The draft has no registry entry, release signature or production binding.
+
+`createSignedReportReleaseReader` in the Capsule entry point verifies the
+deployment owner's approval using the IXO credentials kit. Configure the
+trusted devnet publisher DID, its DID URL key ID and the receiving oracle DID
+independently of the inputs. The host's `readBundle(cid, signal)` verifies
+the published Capsule content address and returns its two files plus the
+external `attestation` compact JWS. Keep the approval separate from the
+content-addressed files because it commits to their Capsule CID. The
+`currentKey(cid, signal)` callback must resolve the pinned publisher's
+currently authorised 32-byte Ed25519 public key and check release revocation
+for that CID on each use. Return null on revocation or uncertain authority.
+
+The publisher signs a protected header with `alg` set to `EdDSA`, `kid`
+set to its approved DID URL and `typ` set to `ixo-testing-report-release+jwt`.
+The only payload fields are `iss` (publisher DID), `aud` (oracle DID), `nbf`
+and `exp` (Unix seconds), `network` (`devnet`) and the approved `method`.
+The signature authenticates release approval. Separate tester authority
+is required for each operation.
