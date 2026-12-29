@@ -21,7 +21,7 @@ vi.mock('@ixo/oracles-chain-client/react', () => ({
       getOracleAuthZConfig(input),
   },
   gqlClient: {
-    GetEntityById: async () => ({
+    GetEntityByIdLean: async () => ({
       entity: {
         service: [
           {

@@ -1,4 +1,9 @@
-import { customMessages, ixo, utils } from '@ixo/impactxclient-sdk';
+import {
+  MsgAddVerification,
+  Verification,
+} from '@ixo/impactxclient-sdk/codegen/ixo/iid/v1beta1/tx';
+import { createVerificationMethod } from '@ixo/impactxclient-sdk/messages/iid';
+import { generateMnemonic } from '@ixo/impactxclient-sdk/utils/fromMm';
 import { type KeyTypes } from '@ixo/impactxclient-sdk/messages/iid';
 import { Logger } from '@ixo/logger';
 import base58 from 'bs58';
@@ -140,11 +145,11 @@ export const generateVerificationMsg = async (
 
   return {
     typeUrl: '/ixo.iid.v1beta1.MsgAddVerification',
-    value: ixo.iid.v1beta1.MsgAddVerification.fromPartial({
+    value: MsgAddVerification.fromPartial({
       id: walletDid,
-      verification: ixo.iid.v1beta1.Verification.fromPartial({
+      verification: Verification.fromPartial({
         relationships,
-        method: customMessages.iid.createVerificationMethod(
+        method: createVerificationMethod(
           walletDid,
           pubkeyBytes,
           walletDid,
@@ -191,7 +196,7 @@ export async function setupClaimSigningMnemonics({
 
   if (!existingSigningMnemonic && walletMnemonic) {
     Logger.info('No existing signing mnemonic found, generating new one');
-    const decryptedSigningMnemonic = utils.mnemonic.generateMnemonic();
+    const decryptedSigningMnemonic = generateMnemonic();
 
     const encryptedSigningMnemonic = encrypt(decryptedSigningMnemonic, pin);
 

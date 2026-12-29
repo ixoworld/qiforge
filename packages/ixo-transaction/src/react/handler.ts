@@ -34,8 +34,11 @@ export function createSignTransactionHandler(
   return (args) =>
     signIxoTransactionWithWallet(
       args,
-      (messages, memo) =>
-        options.transactSignX(messages.map(toEncodeObject), memo),
+      async (messages, memo) =>
+        options.transactSignX(
+          await Promise.all(messages.map(toEncodeObject)),
+          memo,
+        ),
       { walletChainId: options.chainId },
     );
 }

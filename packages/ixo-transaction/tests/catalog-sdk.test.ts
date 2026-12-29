@@ -1,6 +1,6 @@
 /**
  * The catalog against `@ixo/impactxclient-sdk` — the version the lockfile
- * resolves (`3.0.0`). Every catalog entry must name a Msg the SDK generates,
+ * resolves (`3.2.0`). Every catalog entry must name a Msg the SDK generates,
  * list exactly that Msg's fields, and produce (from samples of its field
  * kinds) proto-JSON the SDK's codec reads and encodes; every nested schema
  * must use the SDK message's field names.
@@ -228,7 +228,7 @@ describe('the SDK the catalog is verified against', () => {
   it('is the version the lockfile resolves', () => {
     const require = createRequire(import.meta.url);
     const manifest: unknown = require('@ixo/impactxclient-sdk/package.json');
-    expect(isRecord(manifest) && manifest.version).toBe('3.0.0');
+    expect(isRecord(manifest) && manifest.version).toBe('3.2.0');
   });
 });
 
@@ -247,7 +247,7 @@ describe.each(
     );
   });
 
-  it('validates a sample of every field and the SDK codec encodes it', () => {
+  it('validates a sample of every field and the SDK codec encodes it', async () => {
     const value = sampleValue(spec);
     // A typeUrl several routes share is named by its route too.
     const validated = validateTransactionDraft(
@@ -255,11 +255,11 @@ describe.each(
         ? { typeUrl, value }
         : { messageType: spec.module, action: spec.action, typeUrl, value },
     );
-    expect(resolveProtoCodec(typeUrl).fromJSON).toBe(codec.fromJSON);
+    expect((await resolveProtoCodec(typeUrl)).fromJSON).toBe(codec.fromJSON);
 
     // The Portal's own conversion (authorizations encoded into `Any`).
     const bytes = codec
-      .encode(toEncodeObject(validated.message).value)
+      .encode((await toEncodeObject(validated.message)).value)
       .finish();
     const decoded = codec.decode(bytes);
     if (!isRecord(decoded)) throw new Error('decoded to a non-object');
@@ -396,11 +396,11 @@ describe('entity-account authorization grants', () => {
     ],
   ] as const)(
     'encodes %s into the grant Any with the SDK codec',
-    (typeUrl, value) => {
+    async (typeUrl, value) => {
       const validated = validateTransactionDraft(
         grantMessage({ typeUrl, value }),
       );
-      const encoded = toEncodeObject(validated.message).value;
+      const encoded = (await toEncodeObject(validated.message)).value;
       if (!isRecord(encoded) || !isRecord(encoded.grant))
         throw new Error('no grant');
       const any = encoded.grant.authorization;

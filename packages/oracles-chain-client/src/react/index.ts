@@ -6,7 +6,7 @@ export {
   type TAgentCardService,
   type TResolvedAgentCard,
 } from '../client/agent-card/types.js';
-export { Authz } from '../client/authz/authz.js';
+export { Authz, type AuthzQueryClient } from '../client/authz/authz.js';
 export type { IAuthzConfig } from '../client/authz/types.js';
 export type { TransactionFn } from '../client/index.js';
 export { gqlClient } from '../gql/index.js';

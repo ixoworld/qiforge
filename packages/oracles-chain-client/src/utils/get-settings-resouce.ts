@@ -3,7 +3,7 @@ import { gqlClient } from 'src/gql/index.js';
 import { type TGetSettingsResourceSchema } from '../client/entities/types.js';
 
 type ProtocolEntity = Awaited<
-  ReturnType<typeof gqlClient.GetEntityById>
+  ReturnType<typeof gqlClient.GetEntityByIdLean>
 >['entity'];
 
 // Every settings resource on the same protocol (authz `#orz`, pricing `#fee`,
@@ -23,7 +23,7 @@ function getEntityByIdCached(protocolDid: string): Promise<ProtocolEntity> {
   }
 
   const promise = gqlClient
-    .GetEntityById({ id: protocolDid })
+    .GetEntityByIdLean({ id: protocolDid })
     .then((result) => result?.entity);
   entityFetchCache.set(protocolDid, { promise, at: Date.now() });
   promise.catch(() => {

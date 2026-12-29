@@ -542,8 +542,8 @@ export function parseChannelServiceDids(raw: string | undefined): string[] {
  * The channel validator's config for one request. Keys of the oracle's own
  * DID, the listed channel services and did:ixo people come from the
  * isolate's kept keys or a lookup (`channelDidKeys`); any other DID is
- * refused without one. `waitUntil` (the request's) keeps a shared or
- * background lookup alive past the request that started it.
+ * refused without one. `waitUntil` (the request's) keeps a background
+ * lookup alive past the request's response.
  */
 export function channelAuthConfig(
   env: Pick<

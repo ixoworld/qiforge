@@ -1,5 +1,31 @@
 # @ixo/oracle-runtime
 
+## 1.99.11
+
+### Patch Changes
+
+- Updated dependencies [[`9f7f587`](https://github.com/ixoworld/qiforge/commit/9f7f5876bfa01423e277eef33d786b69c0a8fcbf)]:
+  - @ixo/ucan@2.6.0
+  - @ixo/oracles-chain-client@2.2.1
+  - @ixo/common@1.8.7
+
+## 1.99.10
+
+### Patch Changes
+
+- Updated dependencies [[`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2)]:
+  - @ixo/oracles-chain-client@2.2.0
+  - @ixo/common@1.8.6
+
+## 1.99.9
+
+### Patch Changes
+
+- Updated dependencies [[`28b1a60`](https://github.com/ixoworld/qiforge/commit/28b1a6064439a56497ed9ec625f7c19fca4782e8)]:
+  - @ixo/ucan@2.5.1
+  - @ixo/oracles-chain-client@2.1.7
+  - @ixo/common@1.8.5
+
 ## 1.99.8
 
 ### Patch Changes

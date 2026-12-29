@@ -1,5 +1,3 @@
-import { cosmos, cosmwasm, ixo } from '@ixo/impactxclient-sdk';
-
 import {
   DaoDaoExecuteValueSchema,
   DaoDaoInstantiateValueSchema,
@@ -10,6 +8,10 @@ import {
   type DaoDaoProposalAction,
 } from '../daodao-schemas.js';
 import { AUTHORIZATION_TYPE_URLS, type ITrxMsg } from '../schemas.js';
+import type { ProtoCodec } from './codec-types.js';
+import { CODEC_LOADERS } from './codecs.generated.js';
+
+export type { ProtoCodec } from './codec-types.js';
 
 /** Cosmos `EncodeObject` — the decoded, wallet-ready message. */
 export interface EncodeObject {
@@ -17,25 +19,15 @@ export interface EncodeObject {
   value: unknown;
 }
 
-interface ProtoJsonCodec {
-  fromJSON(object: unknown): unknown;
-}
-
-interface ProtoEncodeCodec extends ProtoJsonCodec {
-  encode(message: unknown): { finish(): Uint8Array };
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function hasFromJSON(value: unknown): value is ProtoJsonCodec {
-  return isRecord(value) && typeof value.fromJSON === 'function';
-}
-
-function hasEncode(value: unknown): value is ProtoEncodeCodec {
+function isProtoCodec(value: unknown): value is ProtoCodec {
   return (
-    hasFromJSON(value) && isRecord(value) && typeof value.encode === 'function'
+    isRecord(value) &&
+    typeof value.fromJSON === 'function' &&
+    typeof value.encode === 'function'
   );
 }
 
@@ -62,22 +54,15 @@ const GRANT_ENTITY_ACCOUNT_AUTHZ =
  * the proto-JSON of a `google.protobuf.Any` (`value` = the encoded message,
  * base64) with the SDK's codec for that authorization type.
  */
-export function encodeAuthorization(authorization: {
+export async function encodeAuthorization(authorization: {
   typeUrl: string;
   value: unknown;
-}): { typeUrl: string; value: string } {
+}): Promise<{ typeUrl: string; value: string }> {
   const allowed: readonly string[] = AUTHORIZATION_TYPE_URLS;
   if (!allowed.includes(authorization.typeUrl)) {
     throw new Error(`Authorization type not allowed: ${authorization.typeUrl}`);
   }
-  // Allowlisted types are all `/cosmos.*`.
-  const codec = walk(
-    cosmos,
-    authorization.typeUrl.replace(/^\/cosmos\./, '').split('.'),
-  );
-  if (!hasEncode(codec)) {
-    throw new Error(`No codec found for ${authorization.typeUrl}`);
-  }
+  const codec = await resolveProtoCodec(authorization.typeUrl);
   return {
     typeUrl: authorization.typeUrl,
     value: toBase64(codec.encode(codec.fromJSON(authorization.value)).finish()),
@@ -85,9 +70,9 @@ export function encodeAuthorization(authorization: {
 }
 
 /** Replace the grant's structured authorization with its encoded `Any`. */
-function withEncodedAuthorization(
+async function withEncodedAuthorization(
   value: Record<string, unknown>,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const grant = value.grant;
   if (!isRecord(grant)) return value;
   const authorization = grant.authorization;
@@ -98,7 +83,7 @@ function withEncodedAuthorization(
     ...value,
     grant: {
       ...grant,
-      authorization: encodeAuthorization({
+      authorization: await encodeAuthorization({
         typeUrl: authorization.typeUrl,
         value: authorization.value,
       }),
@@ -106,27 +91,72 @@ function withEncodedAuthorization(
   };
 }
 
-const NAMESPACES: Readonly<Record<string, unknown>> = { ixo, cosmos, cosmwasm };
+const NAMESPACES: readonly string[] = ['ixo', 'cosmos', 'cosmwasm'];
+
+export const CODEC_LOAD_ERROR_MESSAGE =
+  'Signing could not start because part of the app failed to download. Nothing was signed or sent. Check your connection, reload the page and try again.';
 
 /**
- * Resolve the generated protobuf codec for a Msg typeUrl by walking the SDK's
- * `ixo`, `cosmos` or `cosmwasm` namespace — e.g.
- * `/ixo.entity.v1beta1.MsgCreateEntity` resolves to
- * `ixo.entity.v1beta1.MsgCreateEntity`.
+ * A codec module could not be loaded (e.g. its chunk failed to download).
+ * Raised before anything reaches the wallet, so nothing was signed. Some
+ * bundlers (Turbopack) remember a failed chunk until the page reloads, which
+ * is why the message asks for a reload.
  */
-export function resolveProtoCodec(typeUrl: string): ProtoJsonCodec {
+export class CodecLoadError extends Error {
+  readonly typeUrl: string;
+
+  constructor(typeUrl: string, cause: unknown) {
+    super(CODEC_LOAD_ERROR_MESSAGE, { cause });
+    this.name = 'CodecLoadError';
+    this.typeUrl = typeUrl;
+  }
+}
+
+async function loadCodecModule<T>(
+  typeUrl: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await load();
+  } catch (cause) {
+    throw new CodecLoadError(typeUrl, cause);
+  }
+}
+
+/**
+ * Resolve the generated protobuf codec of a typeUrl.
+ *
+ * Every type this package can hand to a wallet (the catalog and the
+ * allowlisted authorizations) is in `CODEC_LOADERS`, which loads only the
+ * one SDK module that defines it, so a bundle that mounts the signing hook
+ * carries no SDK code until a message is signed. Any other `ixo.*`,
+ * `cosmos.*` or `cosmwasm.*` type is still resolved, by loading the SDK's
+ * full namespaces and walking them — e.g. `/ixo.entity.v1beta1.MsgCreateEntity`
+ * resolves to `ixo.entity.v1beta1.MsgCreateEntity`.
+ */
+export async function resolveProtoCodec(typeUrl: string): Promise<ProtoCodec> {
+  const load = Object.hasOwn(CODEC_LOADERS, typeUrl)
+    ? CODEC_LOADERS[typeUrl]
+    : undefined;
+  if (load !== undefined) return loadCodecModule(typeUrl, load);
+
   const [namespace, ...segments] = typeUrl.replace(/^\//, '').split('.');
-  const root =
-    namespace !== undefined && Object.hasOwn(NAMESPACES, namespace)
-      ? NAMESPACES[namespace]
-      : undefined;
-  if (root === undefined) {
+  if (namespace === undefined || !NAMESPACES.includes(namespace)) {
     throw new Error(
       `Unsupported typeUrl namespace (expected ixo.*, cosmos.* or cosmwasm.*): ${typeUrl}`,
     );
   }
-  const current = walk(root, segments);
-  if (!hasFromJSON(current)) {
+  const sdk = await loadCodecModule(
+    typeUrl,
+    () => import('@ixo/impactxclient-sdk'),
+  );
+  const roots: Readonly<Record<string, unknown>> = {
+    ixo: sdk.ixo,
+    cosmos: sdk.cosmos,
+    cosmwasm: sdk.cosmwasm,
+  };
+  const current = walk(roots[namespace], segments);
+  if (!isProtoCodec(current)) {
     throw new Error(`No fromJSON codec found for ${typeUrl}`);
   }
   return current;
@@ -167,25 +197,27 @@ function chainInstantiateMsg(msg: DaoDaoInstantiateValue['msg']): unknown {
 }
 
 /** A proposal action as the contract reads it: `value` the encoded protobuf. */
-function chainProposalAction(action: DaoDaoProposalAction): unknown {
+async function chainProposalAction(
+  action: DaoDaoProposalAction,
+): Promise<unknown> {
   const message = {
     typeUrl: action.stargate.type_url,
     value: action.stargate.value,
   };
-  const codec = resolveProtoCodec(message.typeUrl);
-  if (!hasEncode(codec)) {
-    throw new Error(`No codec found for ${message.typeUrl}`);
-  }
+  const codec = await resolveProtoCodec(message.typeUrl);
+  const { value } = await toEncodeObject(message);
   return {
     stargate: {
       type_url: message.typeUrl,
-      value: toBase64(codec.encode(toEncodeObject(message).value).finish()),
+      value: toBase64(codec.encode(value).finish()),
     },
   };
 }
 
 /** The execute message as the contract reads it: proposal actions encoded. */
-function chainExecuteMsg(msg: DaoDaoExecuteValue['msg']): unknown {
+async function chainExecuteMsg(
+  msg: DaoDaoExecuteValue['msg'],
+): Promise<unknown> {
   if (!('propose' in msg)) return msg;
   const { propose } = msg;
   if ('msg' in propose) {
@@ -193,13 +225,19 @@ function chainExecuteMsg(msg: DaoDaoExecuteValue['msg']): unknown {
     return {
       propose: {
         msg: {
-          propose: { ...content, msgs: content.msgs.map(chainProposalAction) },
+          propose: {
+            ...content,
+            msgs: await Promise.all(content.msgs.map(chainProposalAction)),
+          },
         },
       },
     };
   }
   return {
-    propose: { ...propose, msgs: propose.msgs.map(chainProposalAction) },
+    propose: {
+      ...propose,
+      msgs: await Promise.all(propose.msgs.map(chainProposalAction)),
+    },
   };
 }
 
@@ -209,16 +247,20 @@ function chainExecuteMsg(msg: DaoDaoExecuteValue['msg']): unknown {
  * reads, which `fromJSON` turns into those bytes. Throws on a value that is
  * not a DAO DAO shape.
  */
-function withWasmMsgBytes(message: ITrxMsg): Record<string, unknown> {
+async function withWasmMsgBytes(
+  message: ITrxMsg,
+): Promise<Record<string, unknown>> {
   if (message.typeUrl === WASM_INSTANTIATE_TYPE_URL) {
     const value = DaoDaoInstantiateValueSchema.parse(message.value);
     return { ...value, msg: jsonBinary(chainInstantiateMsg(value.msg)) };
   }
   const value = DaoDaoExecuteValueSchema.parse(message.value);
-  return { ...value, msg: jsonBinary(chainExecuteMsg(value.msg)) };
+  return { ...value, msg: jsonBinary(await chainExecuteMsg(value.msg)) };
 }
 
-function encodableValue(message: ITrxMsg): Record<string, unknown> {
+async function encodableValue(
+  message: ITrxMsg,
+): Promise<Record<string, unknown>> {
   switch (message.typeUrl) {
     case GRANT_ENTITY_ACCOUNT_AUTHZ:
       return withEncodedAuthorization(message.value);
@@ -238,10 +280,10 @@ function encodableValue(message: ITrxMsg): Record<string, unknown> {
  * message's `msg` becomes the UTF-8 JSON bytes the contract reads, its
  * nested module messages and proposal actions encoded first.
  */
-export function toEncodeObject(message: ITrxMsg): EncodeObject {
-  const codec = resolveProtoCodec(message.typeUrl);
+export async function toEncodeObject(message: ITrxMsg): Promise<EncodeObject> {
+  const codec = await resolveProtoCodec(message.typeUrl);
   return {
     typeUrl: message.typeUrl,
-    value: codec.fromJSON(encodableValue(message)),
+    value: codec.fromJSON(await encodableValue(message)),
   };
 }

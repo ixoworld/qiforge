@@ -37,6 +37,18 @@ query GetEntityById($id: String!) {
   }
 }
 
+# The fields the oracle clients read: the service list (API / socket URLs)
+# and the linked resources (authz config, pricing, agent card). A fraction
+# of the full document on an oracle entity, and one selection for both lanes,
+# so a host that coalesces entity reads (the Portal) still sends one request.
+query GetEntityByIdLean($id: String!) {
+  entity(id: $id) {
+    id
+    service
+    linkedResource
+  }
+}
+
 query GetEntityByType($type: String!) {
   entities(filter: { type: { equalTo: $type } }) {
     nodes {

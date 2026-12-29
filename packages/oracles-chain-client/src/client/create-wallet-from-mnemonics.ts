@@ -10,7 +10,8 @@ import {
   DirectSecp256k1HdWallet,
   DirectSecp256k1Wallet,
 } from '@cosmjs/proto-signing';
-import { utils } from '@ixo/impactxclient-sdk';
+import { generateSecpDid } from '@ixo/impactxclient-sdk/utils/did';
+import { Bip39, EnglishMnemonic } from '@ixo/impactxclient-sdk/utils/fromMm';
 
 export interface ServerWallet {
   address: string;
@@ -37,9 +38,7 @@ export async function generateServerWallet(
   const account = (await wallet.getAccounts())[0];
 
   // Derive private key manually (like in secpClientWithPrivateKey)
-  const seed = await utils.mnemonic.Bip39.mnemonicToSeed(
-    new utils.mnemonic.EnglishMnemonic(walletMnemonic),
-  );
+  const seed = await Bip39.mnemonicToSeed(new EnglishMnemonic(walletMnemonic));
 
   const { privkey } = Slip10.derivePath(
     Slip10Curve.Secp256k1,
@@ -66,6 +65,6 @@ export async function generateServerWallet(
     publicKeyHex: toHex(account.pubkey),
     publicKeyBase58: base58.encode(account.pubkey),
     mnemonic: walletMnemonic,
-    did: utils.did.generateSecpDid(account.address),
+    did: generateSecpDid(account.address),
   };
 }

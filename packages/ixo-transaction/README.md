@@ -1,7 +1,7 @@
 # @ixo/ixo-transaction
 
 The runtime-neutral half of QiForge's IXO wallet-signing plugin: the IXO message
-catalog (checked against `@ixo/impactxclient-sdk@3.0.0`), intent routing, strict
+catalog (checked against `@ixo/impactxclient-sdk@3.2.0`), intent routing, strict
 validation with the risk and mainnet gates, and the `sign_transaction` action
 contract. The oracle side is `IxoTransactionPlugin` in
 `@ixo/oracle-runtime-workers`; the Portal side is the hook below.
@@ -32,8 +32,43 @@ The root export depends on `zod` only and can neither sign nor broadcast.
 
 `@ixo/ixo-transaction/react`: `useIxoTransactionSigningAction({ chainId })`,
 plus `createSignTransactionHandler` and the proto-JSON helpers
-(`toEncodeObject`, `encodeAuthorization`, `resolveProtoCodec`) it is built
-from.
+(`toEncodeObject`, `encodeAuthorization`, `resolveProtoCodec`, all async) it
+is built from. The codecs come from a generated typeUrl → loader registry
+(`src/react/codecs.generated.ts`: every catalog message and allowlisted
+authorization) that `import()`s only the SDK module of the message being
+signed, so mounting the hook adds no SDK code to the page bundle; any other
+`ixo.*` / `cosmos.*` / `cosmwasm.*` type is resolved by loading the SDK's full
+namespaces on demand. After a catalog change run `pnpm codecs:generate`
+(`tests/codec-registry.test.ts` fails while the registry is stale).
+
+## 0.4.0: lazy codecs (breaking for direct users of the proto helpers)
+
+**What changed.** Up to 0.3.x, `@ixo/ixo-transaction/react` imported the SDK's `ixo`, `cosmos` and `cosmwasm` namespaces when it loaded, and looked up codecs by walking them. Any page that mounted the signing hook therefore carried the whole SDK proto tree. In 0.4.0 the codecs come from a generated typeUrl → loader map (`src/react/codecs.generated.ts`). It `import()`s only the SDK module of the message being signed, at signing time. Types outside the catalog still resolve, by loading the full SDK namespaces on demand. If a codec module fails to load (e.g. a chunk download fails), the request stops before the wallet is called. It fails with `CodecLoadError`, whose message is `CODEC_LOAD_ERROR_MESSAGE`: nothing was signed, reload and try again.
+
+**Who needs to change code.** Only code that calls `toEncodeObject`, `resolveProtoCodec` or `encodeAuthorization` directly: the three now return Promises. `useIxoTransactionSigningAction` and `createSignTransactionHandler` keep their API.
+
+```ts
+// 0.3.x
+const encoded = messages.map(toEncodeObject);
+const codec = resolveProtoCodec(typeUrl);
+const any = encodeAuthorization(authorization);
+
+// 0.4.0
+const encoded = await Promise.all(messages.map(toEncodeObject));
+const codec = await resolveProtoCodec(typeUrl);
+const any = await encodeAuthorization(authorization);
+```
+
+Peer: `@ixo/impactxclient-sdk` `^3.2.0` (`package.json`).
+
+**Regenerating the codec registry.** The registry is generated from the built catalog. Rerun it after any change to `MESSAGE_CATALOG` or to the allowlisted authorizations, and after an SDK update:
+
+```bash
+pnpm --filter @ixo/ixo-transaction codecs:generate              # builds, then writes src/react/codecs.generated.ts
+node scripts/generate-codec-registry.mjs --check                 # from packages/ixo-transaction, after a build: fails if stale
+```
+
+The script finds the one SDK module that exports each message's codec, and fails if it finds none or several. `tests/codec-registry.test.ts` fails while the file is stale. It also checks that every entry resolves to the same codec object as the SDK namespaces and round-trips byte for byte.
 
 ## Portal
 

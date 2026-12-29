@@ -1,6 +1,9 @@
 import { type LinkedResource } from '@ixo/impactxclient-sdk/codegen/ixo/iid/v1beta1/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchLinkedResourceDoc } from './get-settings-resouce.js';
+import {
+  fetchLinkedResourceDoc,
+  findLinkedResource,
+} from './get-settings-resouce.js';
 
 const TOKEN = 'user-matrix-token';
 const HOME_SERVER = 'mx.ixo.earth';
@@ -153,5 +156,45 @@ describe('fetchLinkedResourceDoc', () => {
         HOME_SERVER,
       ),
     ).rejects.toThrow('redirect refused');
+  });
+});
+
+describe('findLinkedResource', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('reads the entity with the lean document (id, service, linkedResource only)', async () => {
+    const resource = { id: '{id}#orz', type: 'authz', serviceEndpoint: 'x' };
+    const bodies: { operationName?: string; query: string }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return new Response(
+          JSON.stringify({
+            data: {
+              entity: {
+                id: 'did:ixo:entity:lean',
+                service: [],
+                linkedResource: [resource],
+              },
+            },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+
+    await expect(
+      findLinkedResource('did:ixo:entity:lean', (r) => r.id === '{id}#orz'),
+    ).resolves.toEqual(resource);
+
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]?.operationName).toBe('GetEntityByIdLean');
+    const selection = bodies[0]?.query.replace(/\s+/g, ' ') ?? '';
+    expect(selection).toContain(
+      'entity(id: $id) { id service linkedResource }',
+    );
   });
 });

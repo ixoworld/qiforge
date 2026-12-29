@@ -1,5 +1,31 @@
 # @ixo/common
 
+## 1.8.7
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracles-chain-client@2.2.1
+  - @ixo/ixo-transaction@0.4.0
+
+## 1.8.6
+
+### Patch Changes
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Require `@ixo/impactxclient-sdk` `^3.2.0` (tree-shakable namespaces; the version `@ixo/ixo-transaction` and `@ixo/oracles-chain-client` now need), so an oracle resolves one SDK copy. `@ixo/oracle-runtime-workers` also requires `@ixo/matrix-crdt` `^1.3.4` (side-effect-free build, WebRTC sync loaded on demand).
+
+- Updated dependencies [[`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2)]:
+  - @ixo/ixo-transaction@0.4.0
+  - @ixo/oracles-chain-client@2.2.0
+
+## 1.8.5
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @ixo/oracles-chain-client@2.1.7
+  - @ixo/ixo-transaction@0.3.0
+
 ## 1.8.4
 
 ### Patch Changes

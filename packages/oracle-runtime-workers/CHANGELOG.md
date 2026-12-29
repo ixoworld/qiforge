@@ -1,5 +1,43 @@
 # @ixo/oracle-runtime-workers
 
+## 0.70.1
+
+### Patch Changes
+
+- Updated dependencies [[`9f7f587`](https://github.com/ixoworld/qiforge/commit/9f7f5876bfa01423e277eef33d786b69c0a8fcbf)]:
+  - @ixo/ucan@2.6.0
+  - @ixo/common@1.8.7
+  - @ixo/ixo-transaction@0.4.0
+
+## 0.70.0
+
+### Minor Changes
+
+- [#604](https://github.com/ixoworld/qiforge/pull/604) [`5f8906a`](https://github.com/ixoworld/qiforge/commit/5f8906a1d9260e9b46d1e39aea1188054f84da3f) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Durable Object size points. With the new optional `DO_SIZE_ANALYTICS` binding (a Workers Analytics Engine dataset named `do_sizes_` + the script name with `-` as `_`), each `UserOracleDO` writes its own SQLite size (`ctx.storage.sql.databaseSize`) when ready, after writes to its working copy and on the owner-copy flush, at most once an hour per live instance unless it grew by 100 MB. The point carries the class name and the object id only (index `UserOracleDO`, blobs `size` / class / object id / `v1`, doubles bytes / 1), so a monitor can alert on the largest object against the 10 GB cap. The exported `DoSizeReporter` lets an oracle's own SQLite-backed Durable Object classes report through the same binding. Unbound: nothing is written. See docs/operations.md ("Durable Object size points") and docs/configuration.md.
+
+## 0.69.3
+
+### Patch Changes
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Fewer bytes and round trips for browser clients. `@ixo/oracles-chain-client` adds the `GetEntityByIdLean` query (`id`, `service`, `linkedResource`), used by the settings-resource lookup (authz config, pricing, agent card); `@ixo/oracles-client-sdk`'s `useOraclesConfig` reads the oracle's services with it instead of the full entity document. `Entities.getEntityById` and `GetEntityById` are unchanged. The Workers shell answers CORS preflights with `Access-Control-Max-Age: 7200`, and `GET /models` is sent with `Cache-Control: public, max-age=300, stale-while-revalidate=3600`.
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Require `@ixo/impactxclient-sdk` `^3.2.0` (tree-shakable namespaces; the version `@ixo/ixo-transaction` and `@ixo/oracles-chain-client` now need), so an oracle resolves one SDK copy. `@ixo/oracle-runtime-workers` also requires `@ixo/matrix-crdt` `^1.3.4` (side-effect-free build, WebRTC sync loaded on demand).
+
+- Updated dependencies [[`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2), [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2)]:
+  - @ixo/ixo-transaction@0.4.0
+  - @ixo/common@1.8.6
+
+## 0.69.2
+
+### Patch Changes
+
+- [#599](https://github.com/ixoworld/qiforge/pull/599) [`28b1a60`](https://github.com/ixoworld/qiforge/commit/28b1a6064439a56497ed9ec625f7c19fca4782e8) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Never share a running lookup between requests. On Cloudflare Workers a request cannot wait on a promise another request started: once that request ends, the waiting one fails with "This promise was created by a request that has since ended, so it can never settle" (workerd since v1.20261113.1), and the shared entry's cleanup never runs, so every later request on the isolate failed the same way. Each request now runs its own lookup when the cache misses, and only the finished answer is shared through the cache: the did:web / did:ixo resolution cache (`cacheTtlMs`) in `@ixo/ucan`, and in the runtime the shell's UCAN invocation and delegation verification (`x-ucan-delegation` and `x-ucan-billing-delegation`), the channel key lookups, the OpenRouter `/models` listing and the Auth Hub outcome-callback key read (its once-a-minute read limit now counts from a finished read). Since concurrent lookups of one DID can now finish out of order, the caches of keys (the `@ixo/ucan` resolution cache, the channel key cache and the Hub key cache) keep an answer only when no lookup that started later has already stored one, and age it from when its lookup started, so a key just rotated out never comes back for another cache period.
+
+- Updated dependencies [[`28b1a60`](https://github.com/ixoworld/qiforge/commit/28b1a6064439a56497ed9ec625f7c19fca4782e8)]:
+  - @ixo/ucan@2.5.1
+  - @ixo/common@1.8.5
+  - @ixo/ixo-transaction@0.3.0
+
 ## 0.69.1
 
 ### Patch Changes

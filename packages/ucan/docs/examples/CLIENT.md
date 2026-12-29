@@ -2,6 +2,13 @@
 
 How to use `@ixo/ucan` on the client-side (browser or Node.js) to create delegations and invocations.
 
+For a browser bundle, the same helpers are also in `@ixo/ucan/lite`, without ucanto (about 11 KB
+gzip against about 39 KB) and with the same bytes on the wire. The examples below work with either
+import, with two differences: `createInvocation` of `/lite` returns the signed invocation (no
+`buildIPLDView()` step), and a parsed delegation's `issuer` and `audience` are DID strings
+(`delegation.issuer`, not `delegation.issuer.did()`). See [Small client](../../README.md#small-client-ixoucanlite) for what it
+leaves out.
+
 ## Installation
 
 ```bash

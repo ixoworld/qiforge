@@ -261,6 +261,15 @@ export interface OracleWorkerEnv {
    * nothing is written.
    */
   OPS_ANALYTICS?: OpsAnalyticsDataset;
+  /**
+   * Optional Workers Analytics Engine dataset (`analytics_engine_datasets`)
+   * for Durable Object size points: each user object writes its own SQLite
+   * size (index `UserOracleDO`), at most hourly or per 100 MB of growth
+   * (docs/operations.md#durable-object-size-points). Dataset name: one per
+   * Worker script, `do_sizes_` + the script name with `-` as `_`. Absent =
+   * nothing is written.
+   */
+  DO_SIZE_ANALYTICS?: OpsAnalyticsDataset;
 
   // --- anonymous response feedback (docs/configuration.md) ------------------
   // Read by the shell only (`src/feedback/config.ts`); never part of the

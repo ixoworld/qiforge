@@ -161,24 +161,22 @@ describe('fetchOpenRouterPrices', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it('shares one fetch between concurrent callers', async () => {
-    let release: (response: Response) => void = () => undefined;
-    const fetchImpl = vi.fn(
-      () =>
-        new Promise<Response>((resolve) => {
-          release = resolve;
-        }),
-    );
-    const pending = [
+  it('runs its own fetch per concurrent caller and shares only the finished listing', async () => {
+    // A running fetch is never shared: on Workers a request cannot wait on a
+    // promise another request started.
+    const fetchImpl = vi.fn(async () => jsonResponse(payload));
+    const [first, lengths, third] = await Promise.all([
       fetchOpenRouterPrices({ fetch: fetchImpl }),
       fetchOpenRouterContextLengths({ fetch: fetchImpl }),
       fetchOpenRouterPrices({ fetch: fetchImpl }),
-    ];
-    release(jsonResponse(payload));
-    const [first, , third] = await Promise.all(pending);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(first).toBe(third);
+    ]);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(first?.size).toBe(1);
+    expect(third?.size).toBe(1);
+    expect(lengths).toBeInstanceOf(Map);
+    // The finished listing serves the next caller without a fetch.
+    expect((await fetchOpenRouterPrices({ fetch: fetchImpl })).size).toBe(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
   it('serves an expired listing at once and refreshes it in the background', async () => {
@@ -221,31 +219,19 @@ describe('fetchOpenRouterPrices', () => {
     expect(slow).toHaveBeenCalledTimes(1);
   });
 
-  it('starts a new fetch once a shared one has outlived its time limit without settling', async () => {
-    // Timers that never fire: what a fetch looks like after the runtime
-    // dropped the request that started it, timer and all.
+  it('never joins a fetch another caller started; each waits only for its own', async () => {
     vi.useFakeTimers();
     try {
-      let now = 9_000_000;
+      const now = 9_000_000;
       const fetchImpl = vi.fn(() => new Promise<Response>(() => undefined));
       const opts = { fetch: fetchImpl, now: () => now, timeoutMs: 50 };
       const first = fetchOpenRouterPrices(opts);
-      let firstSettled = false;
-      void first.then(() => {
-        firstSettled = true;
-      });
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
-      // Within its limit the fetch is shared.
-      void fetchOpenRouterPrices(opts);
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
-      // Past it, it is given up and the next caller fetches again.
-      now += 50 + OPENROUTER_INFLIGHT_MARGIN_MS + 1;
-      void fetchOpenRouterPrices(opts);
+      const second = fetchOpenRouterPrices(opts);
       expect(fetchImpl).toHaveBeenCalledTimes(2);
-      // A waiting caller is released by its own timer.
+      // Each caller is released by its own timer.
       await vi.advanceTimersByTimeAsync(50 + OPENROUTER_INFLIGHT_MARGIN_MS);
-      expect(firstSettled).toBe(true);
       expect((await first).size).toBe(0);
+      expect((await second).size).toBe(0);
     } finally {
       vi.useRealTimers();
     }

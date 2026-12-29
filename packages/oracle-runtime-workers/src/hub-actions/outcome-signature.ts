@@ -30,14 +30,11 @@ const HUB_DID_MAX_BYTES = 64 * 1024;
 const hubKeys = new Map<string, { publicKey: Uint8Array; at: number }>();
 /** When each document URL was last read (success or failure): the negative cache. */
 const lastAttemptAt = new Map<string, number>();
-/** One read per document URL at a time. */
-const inFlight = new Map<string, Promise<Uint8Array | null>>();
 
-/** Tests only: forget every cached Hub key, attempt time and pending read. */
+/** Tests only: forget every cached Hub key and attempt time. */
 export function resetHubDidCache(): void {
   hubKeys.clear();
   lastAttemptAt.clear();
-  inFlight.clear();
 }
 
 /** The did:web DID of the Hub at `hubUrl` (https only): its key id is `#key-0`. */
@@ -79,12 +76,14 @@ function plausibleSignatureHeaders(
 
 /**
  * Read the Hub's DID document and return its `#key-0` key, or null. Every
- * attempt is recorded first, so a read happens at most once per
- * `HUB_DID_REFRESH_MIN_MS` per URL whatever the outcome; concurrent callers
- * share one read; only a document that names exactly the Hub's DID and holds
- * the key is cached.
+ * finished attempt is recorded, so after a read the next one waits
+ * `HUB_DID_REFRESH_MIN_MS` per URL whatever the outcome; only a document
+ * that names exactly the Hub's DID and holds the key is cached. A running
+ * read is never shared between requests: on Workers a request cannot wait
+ * on a promise another request started (it fails once that request ends),
+ * so callers that arrive while a read runs each read for themselves.
  */
-function readHubKey(
+async function readHubKey(
   hubUrl: string,
   hubDid: string,
   keyId: string,
@@ -92,52 +91,44 @@ function readHubKey(
   nowMs: number,
 ): Promise<Uint8Array | null> {
   const url = new URL('/.well-known/did.json', hubUrl);
-  const pending = inFlight.get(url.href);
-  if (pending) return pending;
   const last = lastAttemptAt.get(url.href);
-  if (last !== undefined && nowMs - last < HUB_DID_REFRESH_MIN_MS)
-    return Promise.resolve(null);
-  lastAttemptAt.set(url.href, nowMs);
-  const read = (async (): Promise<Uint8Array | null> => {
-    try {
-      const request = new Request(url, {
-        headers: { accept: 'application/did+json, application/json' },
-        // workerd has no `redirect: 'error'`; a redirect is not ok below.
-        redirect: 'manual',
-        signal: AbortSignal.timeout(5_000),
-      });
-      const response = await (fetcher
-        ? fetcher.fetch(request)
-        : fetch(request));
-      if (!response.ok)
-        throw new Error(`Hub DID document returned ${response.status}`);
-      const document: unknown = JSON.parse(
-        new TextDecoder().decode(
-          await boundedBytes(response, HUB_DID_MAX_BYTES),
-        ),
-      );
-      if (
-        !document ||
-        typeof document !== 'object' ||
-        !('id' in document) ||
-        document.id !== hubDid
-      )
-        throw new TypeError('Hub DID document is for another DID');
-      const publicKey = publicKeyFromDidDocument(document, keyId);
+  if (last !== undefined && nowMs - last < HUB_DID_REFRESH_MIN_MS) return null;
+  try {
+    const request = new Request(url, {
+      headers: { accept: 'application/did+json, application/json' },
+      // workerd has no `redirect: 'error'`; a redirect is not ok below.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5_000),
+    });
+    const response = await (fetcher ? fetcher.fetch(request) : fetch(request));
+    if (!response.ok)
+      throw new Error(`Hub DID document returned ${response.status}`);
+    const document: unknown = JSON.parse(
+      new TextDecoder().decode(await boundedBytes(response, HUB_DID_MAX_BYTES)),
+    );
+    if (
+      !document ||
+      typeof document !== 'object' ||
+      !('id' in document) ||
+      document.id !== hubDid
+    )
+      throw new TypeError('Hub DID document is for another DID');
+    const publicKey = publicKeyFromDidDocument(document, keyId);
+    // Reads may finish out of order: a read that started before the one the
+    // cached key came from never replaces it (a key since rotated out).
+    // `at` is when this read was asked for, never when it finished.
+    const cached = hubKeys.get(url.href);
+    if (!cached || cached.at <= nowMs)
       hubKeys.set(url.href, { publicKey, at: nowMs });
-      return publicKey;
-    } catch (error) {
-      console.warn(
-        `[hub-actions] Hub DID key unavailable: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return null;
-    }
-  })();
-  inFlight.set(url.href, read);
-  void read.finally(() => {
-    if (inFlight.get(url.href) === read) inFlight.delete(url.href);
-  });
-  return read;
+    return publicKey;
+  } catch (error) {
+    console.warn(
+      `[hub-actions] Hub DID key unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return null;
+  } finally {
+    lastAttemptAt.set(url.href, nowMs);
+  }
 }
 
 async function verifiedWith(

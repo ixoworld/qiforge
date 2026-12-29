@@ -1,5 +1,23 @@
 # @ixo/ucan
 
+## 2.6.0
+
+### Minor Changes
+
+- [#606](https://github.com/ixoworld/qiforge/pull/606) [`9f7f587`](https://github.com/ixoworld/qiforge/commit/9f7f5876bfa01423e277eef33d786b69c0a8fcbf) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - New entry point `@ixo/ucan/lite`: create delegations and invocations without ucanto, for browser bundles. It has the same helpers as `@ixo/ucan/client` (`generateKeypair`, `parseSigner`, `signerFromMnemonic`, `createDelegation`, `createInvocation`, `serializeDelegation`, `serializeInvocation`, `parseDelegation`, `getDelegationCid`) and writes the same bytes for the same input (same UCAN block, CID and CAR archive; compared byte for byte in the tests, also against archives of the published 2.4.0), so validators accept its tokens unchanged. About 11 KB gzip bundled against about 39 KB for `@ixo/ucan/client`, and no Node `Buffer`. Ed25519 only; caveats and facts must be plain data; `createInvocation` returns the signed invocation directly; a parsed delegation's `issuer` and `audience` are DID strings; it never validates. See the README ("Small client").
+
+  `@ixo/ucan/client` now imports ucanto's Ed25519 module alone (`@ucanto/principal/ed25519`), so a bundle of the client no longer carries ucanto's RSA signer and verifier (about 2 KB gzip less). No behaviour change.
+
+  `@noble/ed25519` 1.7.5 is now a direct dependency: the version @ucanto/principal already installs, so no second copy.
+
+  The exported `VERSION` constant reports the package's real version again (it had stayed at `2.4.0`); the release step now keeps it equal to package.json.
+
+## 2.5.1
+
+### Patch Changes
+
+- [#599](https://github.com/ixoworld/qiforge/pull/599) [`28b1a60`](https://github.com/ixoworld/qiforge/commit/28b1a6064439a56497ed9ec625f7c19fca4782e8) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - Never share a running lookup between requests. On Cloudflare Workers a request cannot wait on a promise another request started: once that request ends, the waiting one fails with "This promise was created by a request that has since ended, so it can never settle" (workerd since v1.20261113.1), and the shared entry's cleanup never runs, so every later request on the isolate failed the same way. Each request now runs its own lookup when the cache misses, and only the finished answer is shared through the cache: the did:web / did:ixo resolution cache (`cacheTtlMs`) in `@ixo/ucan`, and in the runtime the shell's UCAN invocation and delegation verification (`x-ucan-delegation` and `x-ucan-billing-delegation`), the channel key lookups, the OpenRouter `/models` listing and the Auth Hub outcome-callback key read (its once-a-minute read limit now counts from a finished read). Since concurrent lookups of one DID can now finish out of order, the caches of keys (the `@ixo/ucan` resolution cache, the channel key cache and the Hub key cache) keep an answer only when no lookup that started later has already stored one, and age it from when its lookup started, so a key just rotated out never comes back for another cache period.
+
 ## 2.5.0
 
 ### Minor Changes

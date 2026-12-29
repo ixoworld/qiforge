@@ -1,5 +1,13 @@
 # @ixo/ixo-transaction
 
+## 0.4.0
+
+### Minor Changes
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - A codec module that fails to load (in a browser: its chunk failed to download) now stops the request before the wallet is called with `CodecLoadError` (exported from `@ixo/ixo-transaction/react`, message `CODEC_LOAD_ERROR_MESSAGE`: nothing was signed, reload and try again) instead of the bundler's raw error text. A later request loads the module again.
+
+- [#602](https://github.com/ixoworld/qiforge/pull/602) [`a25091f`](https://github.com/ixoworld/qiforge/commit/a25091f14fb1100ddfb53ac6d9c54f6fc95797a2) Thanks [@Michael-Ixo](https://github.com/Michael-Ixo)! - `@ixo/ixo-transaction/react` no longer imports the SDK's `ixo`, `cosmos` and `cosmwasm` namespaces. A generated typeUrl → codec registry (`src/react/codecs.generated.ts`, `pnpm codecs:generate`) loads only the SDK module of the message being signed, through `import()`, so a bundle that mounts the signing hook carries no SDK code; a type outside the catalog still resolves by loading the full namespaces lazily. Breaking: `toEncodeObject`, `resolveProtoCodec` and `encodeAuthorization` now return Promises.
+
 ## 0.3.0
 
 ### Minor Changes

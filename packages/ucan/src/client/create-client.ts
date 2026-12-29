@@ -8,7 +8,9 @@
  */
 
 import * as Client from '@ucanto/client';
-import { ed25519 } from '@ucanto/principal';
+// The Ed25519 module alone: `@ucanto/principal` itself also loads its RSA
+// signer and verifier, which a bundler cannot drop (about 2 KB gzip).
+import * as ed25519 from '@ucanto/principal/ed25519';
 import type {
   Signer,
   Delegation,

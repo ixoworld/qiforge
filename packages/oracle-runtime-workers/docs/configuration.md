@@ -80,6 +80,28 @@ Both scripts need:
   [operations](operations.md)). `wrangler dev` runs a low-fidelity local
   version of the binding (no charges); `wrangler dev --remote` matches
   production.
+- Optionally a Workers Analytics Engine dataset named `DO_SIZE_ANALYTICS`
+  on the script that holds `UserOracleDO` (the oracle script in a gateway
+  split): each user object writes its own SQLite size, so the monitor can
+  alert on the largest object against the 10 GB cap
+  ([operations](operations.md#durable-object-size-points)). The dataset is
+  named after the script: `do_sizes_` + its `name` with every `-` as `_`.
+  For a script named `ixo-companion-mainnet`:
+
+  ```jsonc
+  "analytics_engine_datasets": [
+    { "binding": "DO_SIZE_ANALYTICS", "dataset": "do_sizes_ixo_companion_mainnet" },
+  ],
+  ```
+
+  A script that already binds `OPS_ANALYTICS` adds the entry to the same
+  array. The dataset is created on its first write. On a Cloudflare account
+  where Analytics Engine is not enabled, `wrangler deploy` of a script with
+  any `analytics_engine_datasets` binding fails with
+  `[code: 10089] You need to enable Analytics Engine`
+  ([workers-sdk#9312](https://github.com/cloudflare/workers-sdk/issues/9312));
+  enable it in the dashboard first. Unbound: nothing is written.
+
 - The other optional bindings are described with their feature below: the
   R2 buckets `TIER_BUCKET` ([storage](#storage)) and `ARTIFACT_BUCKET`
   ([chat delivery](#chat-delivery-and-artefacts)), the `FEEDBACK_RATE_LIMIT`
@@ -541,7 +563,8 @@ per isolate. A refusal for size reports the file's size and the real limit.
 | `LOG_LEVEL`                   | `debug` / `info` / `warn` / `error` (default `info`); also the SDK's log level in the gateway.                                                                                                                                                                                                                                                                                                                                                                                          |
 | `BOOT_LINT_VERBOSE`           | `'true'` logs every plugin-manifest soft warning (`[boot] [plugin] field: …`) and every example that names a tool not registered at boot, one line each. Unset: one `[boot] manifest lint: N soft warning(s) (plugin=count, …)` line and one `[boot] manifest examples: …` line per core build (once per isolate).                                                                                                                                                                      |
 | `OPS_ANALYTICS`               | Optional **binding**, a Workers Analytics Engine dataset (`"analytics_engine_datasets": [{ "binding": "OPS_ANALYTICS", "dataset": "…" }]`): one data point per channel request, index `oracle-runtime` ([operations](operations.md#channel-request-metrics)). Unbound: nothing is written.                                                                                                                                                                                              |
-| `CORS_ORIGIN`                 | Default `*`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `DO_SIZE_ANALYTICS`           | Optional **binding**, a Workers Analytics Engine dataset named `do_sizes_<script name, - as _>` (`"analytics_engine_datasets": [{ "binding": "DO_SIZE_ANALYTICS", "dataset": "do_sizes_ixo_companion_mainnet" }]` for script `ixo-companion-mainnet`): each user object writes its SQLite size, index `UserOracleDO`, at most hourly or per 100 MB of growth ([operations](operations.md#durable-object-size-points); [wrangler](#wrangler-config)). Unbound: nothing is written.       |
+| `CORS_ORIGIN`                 | Default `*`. Preflight answers carry `Access-Control-Max-Age: 7200`.                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 ### Built-in limits
 
@@ -567,7 +590,7 @@ from. Behaviour is in [operations](operations.md).
 | `ATTACHMENT_RECALL_TURNS`, `ATTACHMENT_RECALL_MAX_IMAGES`                                          | 2, 4                     | Newest user turns whose images the attachment recall puts back into a model request; images per request (`src/core/middlewares/attachment-recall.ts`).                                                                                                                                                                                                                          |
 | `ATTACHMENT_RECALL_MAX_IMAGE_BYTES`, `ATTACHMENT_RECALL_MAX_TOTAL_BYTES`                           | 5 MiB, 10 MiB            | Largest original image recalled (a larger recorded size is not fetched, a download is cut off there); base64 characters the recalled images of one request hold together.                                                                                                                                                                                                       |
 | `ATTACHMENT_RECALL_CACHE_ENTRIES`, `ATTACHMENT_RECALL_CACHE_BYTES`, `ATTACHMENT_RECALL_TIMEOUT_MS` | 8, 10 MiB, 15 s          | Finished (resized, base64) images the user object keeps for the next turns' recall, least recently used out first; deadline of one recall fetch.                                                                                                                                                                                                                                |
-| `OPENROUTER_FETCH_TIMEOUT_MS`, `OPENROUTER_FAILURE_TTL_MS`, `OPENROUTER_INFLIGHT_MARGIN_MS`        | 3 s, 60 s, 1 s           | The OpenRouter `/models` fetch; the wait after a failed one; a shared fetch older than timeout + margin is abandoned and the next caller starts a new one.                                                                                                                                                                                                                      |
+| `OPENROUTER_FETCH_TIMEOUT_MS`, `OPENROUTER_FAILURE_TTL_MS`, `OPENROUTER_INFLIGHT_MARGIN_MS`        | 3 s, 60 s, 1 s           | The OpenRouter `/models` fetch; the wait after a failed one; how much past the timeout a caller waits for its own fetch (a running fetch is never shared).                                                                                                                                                                                                                      |
 | `CHATGPT_PROBE_TIMEOUT_MS`, `KEY_CHECK_TIMEOUT_MS`                                                 | 5 s, 10 s                | The BYO ChatGPT reachability probe (no answer counts as reachable); a BYO API-key check and the BYO account model listing read at connect (`src/llm/byo-service.ts`, `byo-model-discovery.ts`; see [BYO model the provider refuses](operations.md#byo-model-the-provider-refuses)).                                                                                             |
 | `MAX_CONCURRENT_TASK_RUNS`, `MAX_RUNS_KEPT_PER_TASK`                                               | 3, 50                    | Due tasks one alarm tick runs at once; run-history rows kept per task (open ones on top).                                                                                                                                                                                                                                                                                       |
 | `COMPACT_STEP_MAX_BYTES`                                                                           | 8 MiB                    | Legacy-blob compactor step (at least one row).                                                                                                                                                                                                                                                                                                                                  |

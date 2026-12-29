@@ -2,7 +2,8 @@ import {
   DirectSecp256k1HdWallet,
   type EncodeObject,
 } from '@cosmjs/proto-signing';
-import { createQueryClient, createSigningClient } from '@ixo/impactxclient-sdk';
+import { createQueryClient } from '@ixo/impactxclient-sdk/queries';
+import { createSigningClient } from '@ixo/impactxclient-sdk/stargate_client/customClient';
 import store from 'store';
 
 import { GasPrice, type StdFee } from '@cosmjs/stargate';

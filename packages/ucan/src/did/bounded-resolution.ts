@@ -54,10 +54,11 @@ function assertBounds(bounds: ResolutionBounds): void {
  * `lookup` receives an AbortSignal that fires after `timeoutMs`; the
  * resolution also fails at that moment when `lookup` ignores the signal.
  * With `cacheTtlMs > 0`, successful results are cached per DID for that long
- * (bounded by `cacheMaxEntries`, oldest dropped first) and concurrent
- * resolutions of one DID share one lookup. Failures are never cached. Every
- * caller gets its own copy of the key list. A lookup that throws or times
- * out fails with `unavailable: true` (see DIDKeyResolutionFailure).
+ * (bounded by `cacheMaxEntries`, oldest dropped first); concurrent
+ * resolutions of one DID that miss the cache each run their own lookup.
+ * Failures are never cached. Every caller gets its own copy of the key list.
+ * A lookup that throws or times out fails with `unavailable: true` (see
+ * DIDKeyResolutionFailure).
  */
 export function boundedResolution(
   bounds: ResolutionBounds,
@@ -65,8 +66,11 @@ export function boundedResolution(
 ): (did: DID) => Promise<ResolutionResult> {
   assertBounds(bounds);
   const { timeoutMs, cacheTtlMs, cacheMaxEntries } = bounds;
-  const cache = new Map<string, { keys: KeyDID[]; expiresAt: number }>();
-  const inFlight = new Map<string, Promise<ResolutionResult>>();
+  /** `startedAt`: when the lookup that produced `keys` started. */
+  const cache = new Map<
+    string,
+    { keys: KeyDID[]; startedAt: number; expiresAt: number }
+  >();
 
   const resolveOnce = async (did: DID): Promise<ResolutionResult> => {
     const signal = AbortSignal.timeout(timeoutMs);
@@ -108,28 +112,30 @@ export function boundedResolution(
       cache.delete(did);
     }
 
-    let pending = inFlight.get(did);
-    if (!pending) {
-      pending = resolveOnce(did).then((result) => {
-        inFlight.delete(did);
-        if ('ok' in result) {
-          cache.delete(did);
-          // Map iteration follows insertion order: the first key is the
-          // oldest entry.
-          for (const oldest of cache.keys()) {
-            if (cache.size < cacheMaxEntries) break;
-            cache.delete(oldest);
-          }
-          cache.set(did, {
-            keys: [...result.ok],
-            expiresAt: Date.now() + cacheTtlMs,
-          });
-        }
-        return result;
+    // Never shared between callers while it runs: on Cloudflare Workers a
+    // request cannot wait on a promise another request started (it fails
+    // once that request ends). Only the finished answer is shared, through
+    // the cache.
+    const startedAt = Date.now();
+    const result = await resolveOnce(did);
+    const kept = cache.get(did);
+    // Lookups may finish out of order: an answer never replaces one from a
+    // lookup that started later (a key since rotated out would come back),
+    // and its lifetime counts from when it was asked for.
+    if ('ok' in result && !(kept && kept.startedAt > startedAt)) {
+      cache.delete(did);
+      // Map iteration follows insertion order: the first key is the
+      // oldest entry.
+      for (const oldest of cache.keys()) {
+        if (cache.size < cacheMaxEntries) break;
+        cache.delete(oldest);
+      }
+      cache.set(did, {
+        keys: [...result.ok],
+        startedAt,
+        expiresAt: startedAt + cacheTtlMs,
       });
-      inFlight.set(did, pending);
     }
-    const result = await pending;
     return 'ok' in result ? { ok: [...result.ok] } : result;
   };
 }

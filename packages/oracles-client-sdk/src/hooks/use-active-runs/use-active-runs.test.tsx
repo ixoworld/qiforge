@@ -39,7 +39,7 @@ const BASE_URL = 'https://oracle.test';
 vi.mock('@ixo/oracles-chain-client/react', () => ({
   Authz: { getOracleAuthZConfig: async () => ({}) },
   gqlClient: {
-    GetEntityById: async () => ({
+    GetEntityByIdLean: async () => ({
       entity: {
         service: [
           { id: '{id}#api', type: 'oracleService', serviceEndpoint: BASE_URL },
