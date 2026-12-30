@@ -8,3 +8,5 @@ export * from './studio.js';
 export * from './enforcement.js';
 export * from './scoped.js';
 export * from './decisions.js';
+export * from './provider.js';
+export * from './studio-wallet.js';

@@ -21,6 +21,7 @@
     "bin",
     "CLI.md",
     "ENFORCEMENT.md",
+    "PROVIDER.md",
     "dist",
     "src",
     "schemas",
@@ -50,7 +51,7 @@
     "zod": "^4.4.3"
   },
   "scripts": {
-    "check:scoped": "node scripts/scoped-preview.mjs --check",
+    "check:scoped": "node scripts/scoped-preview.mjs --check --probe",
     "preview:scoped": "node scripts/scoped-preview.mjs",
     "check:worker": "node scripts/worker-check.mjs",
     "preview:review": "node scripts/review-preview.mjs",

@@ -21,8 +21,63 @@ const generate = async () =>
         .privateKey,
     ),
   );
+const probe = process.argv.includes('--probe');
+const hosted = process.argv.includes('--pandora');
+if (hosted && probe) throw Error('Select one receiving mode');
+const owner = hosted
+  ? await (
+      await import('node:fs/promises')
+    ).readFile(process.argv[process.argv.indexOf('--pandora') + 1], 'utf8')
+  : await generate();
+const remote = hosted
+  ? 'https://qiforge-studio-scope-qa-82c1fd.ixo-api.workers.dev/batch'
+  : undefined;
 async function launch(unsupported = '', decline = false) {
   let outbound = 0;
+  let receiver;
+  if (probe) {
+    const built = await build({
+      entryPoints: ['testnet/receiver/worker.mjs'],
+      platform: 'browser',
+      target: 'es2022',
+      format: 'esm',
+      bundle: true,
+      write: false,
+    });
+    receiver = new Miniflare(
+      convertV4MiniflareOptions({
+        host: '127.0.0.1',
+        workers: [
+          {
+            name: 'receiver',
+            modules: [
+              {
+                type: 'ESModule',
+                path: 'receiver.js',
+                contents: built.outputFiles[0].text,
+              },
+            ],
+            compatibilityDate: '2026-07-15',
+            durableObjects: { QA: { className: 'Receiver', useSQLite: true } },
+            bindings: {
+              TEST_KEY: JSON.parse(owner).x,
+              UNTIL: String(Math.floor(Date.now() / 1000) + 600),
+            },
+            outboundService(req) {
+              assert.equal(req.url, 'https://testnet.ixo.earth/rpc/status');
+              return globalThis.Response.json({
+                result: {
+                  node_info: { network: 'pandora-8' },
+                  sync_info: { catching_up: false, latest_block_height: '100' },
+                },
+              });
+            },
+          },
+        ],
+      }),
+    );
+  }
+
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       host: '127.0.0.1',
@@ -39,12 +94,58 @@ async function launch(unsupported = '', decline = false) {
           compatibilityDate: '2026-07-15',
           durableObjects: { RUN: { className: 'Fixture', useSQLite: true } },
           bindings: {
-            OWNER: await generate(),
+            OWNER: owner,
+            RECEIVER: probe || hosted ? 'yes' : '',
             JOURNAL: await generate(),
             UNSUPPORTED: unsupported,
             DEBUG: process.argv.includes('--check') ? 'yes' : '',
           },
-          outboundService() {
+          async outboundService(req) {
+            if (
+              (receiver || hosted) &&
+              req.url === 'https://probe.invalid/batch' &&
+              req.method === 'POST'
+            ) {
+              const body = await req.text();
+              const post = (payload) =>
+                fetch(remote || new URL('/batch', receiverUrl), {
+                  method: 'POST',
+                  redirect: 'error',
+                  headers: { 'content-type': 'application/json' },
+                  body: payload,
+                });
+              const receiverUrl = receiver ? await receiver.ready : undefined;
+              const altered = JSON.parse(body);
+              altered.grant.request.maxSpendUixo++;
+              const invalid = await post(JSON.stringify(altered));
+              assert.equal(invalid.status, 403);
+              const result = await post(body);
+              const report = await result.json();
+              if (!result.ok) {
+                process.stdout.write(
+                  'Rejected ' +
+                    result.status +
+                    ' ' +
+                    String(report.error) +
+                    '\n',
+                );
+                throw Error('Receiver');
+              }
+              const replay = await post(body);
+              assert.equal(replay.status, 409);
+              process.stdout.write(
+                JSON.stringify({
+                  hosted,
+                  height: report.height,
+                  network: report.network,
+                  count: report.verified.length,
+                  altered: invalid.status,
+                  replay: replay.status,
+                }) + '\n',
+              );
+              return globalThis.Response.json(report);
+            }
+
             outbound++;
             throw Error('No outbound access');
           },
@@ -106,6 +207,7 @@ async function launch(unsupported = '', decline = false) {
     assert.equal(current.revision, 3);
   } finally {
     await mf.dispose();
+    await receiver?.dispose();
     assert.equal(outbound, 0);
   }
 }

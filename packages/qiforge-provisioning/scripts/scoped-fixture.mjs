@@ -9,6 +9,7 @@ import {
   rightByStep,
   scopedGrantBytes,
 } from '../src/index.ts';
+import { base64urlnopad } from '@scure/base';
 import { commitment } from '../src/effects-content.ts';
 import plan from '../fixtures/cold-chain.json';
 import material from '../fixtures/effects-material.json';
@@ -220,6 +221,34 @@ export class Fixture {
             scopedGrantBytes(grant),
           );
           await run.accept(grant, new Uint8Array(signature));
+          if (env.RECEIVER) {
+            const body = JSON.stringify({
+              grant,
+              signature: base64urlnopad.encode(new Uint8Array(signature)),
+            });
+            const response = await globalThis.fetch(
+              'https://probe.invalid/batch',
+              { method: 'POST', body, redirect: 'manual' },
+            );
+            if (!response.ok) throw Error('Receiver denied');
+            const report = await response.json();
+            if (
+              report.mode !== 'simulation' ||
+              report.network !== 'pandora-8' ||
+              report.verified.length !== grant.effects.length
+            )
+              throw Error('Receiver mismatch');
+            for (const [i, item] of grant.effects.entries()) {
+              if (
+                report.verified[i] !==
+                (await commitment({
+                  effectId: item.effectId,
+                  simulation: true,
+                }))
+              )
+                throw Error('Wrong receipt');
+            }
+          }
           const trace = await run.advanceBatch();
           state.verified = trace.receipts.length;
           const phase = await run.next();
