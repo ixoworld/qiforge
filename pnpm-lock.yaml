@@ -1059,6 +1059,15 @@ importers:
       '@ixo/impactxclient-sdk':
         specifier: 3.2.0
         version: 3.2.0
+      '@modelcontextprotocol/sdk':
+        specifier: 1.30.0
+        version: 1.30.0(@cfworker/json-schema@4.1.1)(zod@4.4.3)
+      esbuild:
+        specifier: 0.28.1
+        version: 0.28.1
+      miniflare:
+        specifier: 5.20260820.0-alpha
+        version: 5.20260820.0-alpha
       typescript:
         specifier: ^5.9.3
         version: 5.9.3

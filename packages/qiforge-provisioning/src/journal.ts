@@ -123,7 +123,10 @@ async function verify(
     'Invalid journal signature',
   );
 }
-async function stableId(run: Run, s: z.infer<typeof step>) {
+export async function journalEffectId(
+  run: Pick<Run, 'runId' | 'ownerDid' | 'planDigest'>,
+  s: z.infer<typeof step>,
+) {
   const { runId, ownerDid, planDigest } = run;
   const value = await hash('effect', { runId, ownerDid, planDigest, ...s });
   return 'e-' + value.slice(7, 67);
@@ -152,7 +155,7 @@ async function authenticate(
   let previous: string | null = null;
   for (const [i, e] of effects.entries()) {
     const { effectId, ...s } = e;
-    check(effectId === (await stableId(run, s)));
+    check(effectId === (await journalEffectId(run, s)));
     const signed = receipts[i];
     if (!signed) continue;
     const r = signed.receipt;
@@ -255,7 +258,10 @@ export function createRunJournal({
       updatedAt: time(),
     };
     const scheduled = await Promise.all(
-      effects.map(async (e) => ({ ...e, effectId: await stableId(run, e) })),
+      effects.map(async (e) => ({
+        ...e,
+        effectId: await journalEffectId(run, e),
+      })),
     );
     return persist(
       { run, effects: scheduled, pending: null, receipts: [] },
@@ -269,6 +275,28 @@ export function createRunJournal({
     check(trace.run.runId === runId);
     return trace;
   }
+  /** A reserved effect may already have executed. Reconcile it before cancellation. */
+  async function cancel(runId: string, expectedRevision: number) {
+    const { run, effects, receipts, pending } = await load(runId);
+    check(run.revision === expectedRevision, 'Stale journal revision');
+    if (run.state === 'cancelled') return load(runId);
+    check(!pending, 'Journal writer busy');
+    check(run.state !== 'completed', 'Journal terminal');
+    return persist(
+      {
+        run: {
+          ...run,
+          state: 'cancelled',
+          updatedAt: time(),
+          revision: run.revision + 1,
+        },
+        effects,
+        receipts,
+        pending: null,
+      },
+      expectedRevision,
+    );
+  }
   async function advance(
     runId: string,
     expectedRevision: number,
@@ -276,7 +304,11 @@ export function createRunJournal({
   ) {
     let current = await load(runId);
     check(current.run.revision === expectedRevision, 'Stale journal revision');
-    if (current.run.state === 'completed' || current.run.state === 'disputed')
+    if (
+      current.run.state === 'completed' ||
+      current.run.state === 'cancelled' ||
+      current.run.state === 'disputed'
+    )
       return current;
     const next = current.effects[current.receipts.length];
     check(next);
@@ -391,5 +423,5 @@ export function createRunJournal({
       { receipt, signature: await sign('receipt', receipt) },
     );
   }
-  return { start, load, advance };
+  return { start, load, advance, cancel };
 }

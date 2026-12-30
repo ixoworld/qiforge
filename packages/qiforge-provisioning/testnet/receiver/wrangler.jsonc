@@ -1,0 +1,18 @@
+{
+  "name": "qiforge-studio-scope-qa-82c1fd",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-07-15",
+  "workers_dev": true,
+  "preview_urls": false,
+  "send_metrics": false,
+  "observability": {
+    "enabled": false,
+    "logs": { "enabled": false, "invocation_logs": false },
+    "traces": { "enabled": false },
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "QA", "class_name": "Receiver" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Receiver"] }],
+  "limits": { "cpu_ms": 10000 },
+}

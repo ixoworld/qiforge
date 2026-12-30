@@ -14,7 +14,14 @@
     "./schemas/*": "./schemas/*",
     "./fixtures/*": "./fixtures/*"
   },
+  "bin": {
+    "qiforge-studio": "./bin/qiforge-studio.mjs"
+  },
   "files": [
+    "bin",
+    "CLI.md",
+    "ENFORCEMENT.md",
+    "PROVIDER.md",
     "dist",
     "src",
     "schemas",
@@ -39,21 +46,28 @@
     }
   },
   "dependencies": {
-    "zod": "^4.4.3",
     "@scure/base": "2.2.0",
-    "@scure/bip39": "2.2.0"
+    "@scure/bip39": "2.2.0",
+    "zod": "^4.4.3"
   },
   "scripts": {
+    "check:scoped": "node scripts/scoped-preview.mjs --check --probe",
+    "preview:scoped": "node scripts/scoped-preview.mjs",
+    "check:worker": "node scripts/worker-check.mjs",
+    "preview:review": "node scripts/review-preview.mjs",
     "build": "tsc -p tsconfig.build.json && node scripts/schemas.mjs --check",
     "prepack": "pnpm build",
-    "test": "vitest run",
+    "test": "tsc -p tsconfig.build.json && vitest run",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
     "schemas": "tsc -p tsconfig.build.json && node scripts/schemas.mjs --write && prettier --write schemas"
   },
   "devDependencies": {
+    "@ixo/impactxclient-sdk": "3.2.0",
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "esbuild": "0.28.1",
+    "miniflare": "5.20260820.0-alpha",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.4",
-    "@ixo/impactxclient-sdk": "3.2.0"
+    "vitest": "^3.2.4"
   },
   "engines": {
     "node": ">=22"

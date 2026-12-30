@@ -65,3 +65,13 @@ The fixtures use synthetic IDs and simulated providers. Live use requires verifi
 ## Development
 
 From this package run `pnpm typecheck`, `pnpm test` and `pnpm build`. The build checks the committed schema exports for drift. After a reviewed contract change, use `pnpm schemas` and inspect the generated diff. Use `pnpm pack` to exercise the public entry points locally.
+
+## Run Studio locally
+
+From this package in the QiForge checkout, run `pnpm build`, then `pnpm check:worker` for a CLI and MCP recovery test or `pnpm preview:review` for an interactive Cold Chain simulation. Open the printed loopback URL and stop the preview with Ctrl+C. Each launch creates a fresh temporary run with synthetic data.
+
+The [CLI migration guide](./CLI.md) explains non-interactive operation. The repository's `packages/qiforge-provisioning/host` directory contains the Cloudflare Worker and MCP App. Each of the six fixture actions produces one simulated receipt. The [authority enforcement layer](./ENFORCEMENT.md) tests the underlying 20 provider operations separately. Simulated receipts cannot authorize those operations.
+
+### Three-decision preview
+
+Run `pnpm preview:scoped` for a separate local owner review covering all 20 Cold Chain operations. Run `pnpm check:scoped` for automated verification. See [scope and provider requirements](./ENFORCEMENT.md#three-decisions-for-a-registration-run). The CLI and MCP plan estimate includes a conditional scoped maximum alongside the current individual approval count.

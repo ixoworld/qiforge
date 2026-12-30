@@ -211,5 +211,12 @@ export async function createStudioRun(options: StudioRunOptions) {
       }),
     );
   }
-  return { start, load, handoff, advance, status: () => consent.status(runId) };
+  return {
+    start,
+    load,
+    handoff,
+    advance,
+    reviewApproved: () => consent.approved(plan, request, review),
+    status: () => consent.status(runId),
+  };
 }
