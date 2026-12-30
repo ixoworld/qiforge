@@ -1,6 +1,6 @@
 # Pandora provider authority
 
-IXO-7297 is a server-side policy gate for the [Studio run](./README.md). The [feasibility matrix](../../docs/studio/README.md) permits a controlled, single-CID VFS read. Every write in the v1 provisioning plan still requires an owner-mediated provider decision. Studio login, review, an opaque reference, a request digest and the offline probe cannot supply that authority.
+IXO-7297 is a server-side policy gate for the [Studio run](./README.md). The [feasibility matrix](../../docs/studio/README.md) permits a controlled, single-CID VFS read. The existing Pandora path requires an owner decision for each write. The scoped path requires explicit provider support and has only been tested with synthetic providers. Studio login, review, an opaque reference, a request digest and the offline probe cannot supply that authority.
 
 ## Trusted composition
 
@@ -39,7 +39,7 @@ This is an integration contract. The application provides independent verificati
 
 The storage transaction binds the nonce to a mandate and the run to one schedule. It reserves the entire fee quote and funding amount before dispatch. Outstanding reservations count against both action and cumulative limits. A lower accepted cap cannot be raised. Repeated checks may return the same reservation until a dispatch claim wins. A signer claim and dispatch claim each succeed at most once. The signature handle is confined to that in-flight handoff. Keep the ledger and revocation markers across restarts. Do not release ambiguous reservations or retry a signature after a crash. Reconcile against provider evidence using the [journal](./JOURNAL.md). A conflicting or over-quote readback requires review.
 
-The Cold Chain fixture exercises **20 distinct owner-mediated provider decisions**, plus the initial plan review. The integration test checks the count against unique synthetic approval digests after recreating the gate for each step. It measures the current fallback path, not live prompts or latency. The three-decision target remains out of reach until providers support verified batch approvals or narrower delegated writes.
+The Cold Chain fixture exercises **20 distinct owner-mediated provider decisions**, plus the initial plan review. The integration test checks the count against unique synthetic approval digests after recreating the gate for each step. It measures the current fallback path, not live prompts or latency. The alternative below stops if any provider cannot enforce the scoped grants.
 
 | Right      | Decisions | Scope                                                                            |
 | ---------- | --------: | -------------------------------------------------------------------------------- |
@@ -51,3 +51,22 @@ The Cold Chain fixture exercises **20 distinct owner-mediated provider decisions
 | Index      |         1 | Index publication request                                                        |
 
 Run `pnpm --filter @ixo/qiforge-provisioning test -- test/enforcement.test.ts` for the synthetic integration, revocation, replay, concurrency, custody and CID checks. Provider-backed acceptance remains necessary before authorising any live writes.
+
+## Three decisions for a registration run
+
+The trusted coordinator `createScopedStudioRun` combines consent, two grants and the existing journal. It uses the same action caps and checks each effect separately. The Cold Chain example has these limits.
+
+| Decision    | Owner permits                                                                                | Required evidence                                                                                                     |
+| ----------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Review      | Accept the plan and its disclosures. No writes.                                              | Active owner session and exact plan, request and effect schedule                                                      |
+| Identity    | Recovery preparation, funding, account, Matrix setup, public profile and entity registration | First signature, recovery and rotation before funding. Funding of 0.25 test IXO and fees up to 0.06                   |
+| Publication | Cards, key agreement, service index, three private files, public reference and two Workers   | Second signature bound to the first grant and confirmed entity receipt. Up to 0.06 in additional fees in this example |
+
+The overall ceiling is 0.37 test IXO. Actual fee quotes further restrict each operation. The preview quotes zero fees. The registration action shares a fee budget across both grants. A quote for key agreement must fit the remaining registration budget.
+
+1. Resolve the current owner verification key independently and isolate storage by authenticated tenant and run. Provide one fee quote per operation. Require `supports(right, effects)` to confirm enforcement for the exact targets. Call `start()` once. Missing capabilities stop the flow before funding.
+2. Use `next()` to route the owner. For `review`, issue the existing browser `handoff()` once. For `identity` or `publication`, show the exact `challenge()` on the authenticated owner channel. Verify the displayed transaction details against the signed input digests. Ask the owner wallet to sign `scopedGrantBytes(grant)`. Submit the original grant and detached Ed25519 signature to `accept`. A declined decision calls `decline(journalRevision)`. Serialize decisions for a run and reject stale requests.
+3. For `execute`, call `advanceBatch()` with trusted server ports. Each provider must independently authenticate the grant, enforce its current rights and signature, check its exact operation and quote, and reject reuse. The `active(grant, scope, signature)` hook supplies verification inputs on a trusted channel. Store signatures as sensitive authorisation material. Keep them out of tool results, logs and model context.
+4. Reconstruct the same coordinator after interruption. Check status and reconcile missing receipts before retry. Never replace a missing or invalid grant with more prompts. Revoking identity also blocks publication. Cancellation does not undo verified writes. Renewal or a changed plan requires a separately reviewed run and reconciliation of any prior writes.
+
+Run `pnpm check:scoped` for a local Workers test or `pnpm preview:scoped` for the five-minute review. The loopback fixture signs with an ephemeral synthetic owner key, uses a separate journal key and has no provider network access. It is isolated from the MCP host and Auth Hub. Never deploy the fixture. The grant format requires provider integration before use on Pandora.

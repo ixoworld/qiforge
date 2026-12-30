@@ -50,6 +50,8 @@
     "zod": "^4.4.3"
   },
   "scripts": {
+    "check:scoped": "node scripts/scoped-preview.mjs --check",
+    "preview:scoped": "node scripts/scoped-preview.mjs",
     "check:worker": "node scripts/worker-check.mjs",
     "preview:review": "node scripts/review-preview.mjs",
     "build": "tsc -p tsconfig.build.json && node scripts/schemas.mjs --check",

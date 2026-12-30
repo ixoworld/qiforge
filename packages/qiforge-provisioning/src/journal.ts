@@ -123,7 +123,10 @@ async function verify(
     'Invalid journal signature',
   );
 }
-async function stableId(run: Run, s: z.infer<typeof step>) {
+export async function journalEffectId(
+  run: Pick<Run, 'runId' | 'ownerDid' | 'planDigest'>,
+  s: z.infer<typeof step>,
+) {
   const { runId, ownerDid, planDigest } = run;
   const value = await hash('effect', { runId, ownerDid, planDigest, ...s });
   return 'e-' + value.slice(7, 67);
@@ -152,7 +155,7 @@ async function authenticate(
   let previous: string | null = null;
   for (const [i, e] of effects.entries()) {
     const { effectId, ...s } = e;
-    check(effectId === (await stableId(run, s)));
+    check(effectId === (await journalEffectId(run, s)));
     const signed = receipts[i];
     if (!signed) continue;
     const r = signed.receipt;
@@ -255,7 +258,10 @@ export function createRunJournal({
       updatedAt: time(),
     };
     const scheduled = await Promise.all(
-      effects.map(async (e) => ({ ...e, effectId: await stableId(run, e) })),
+      effects.map(async (e) => ({
+        ...e,
+        effectId: await journalEffectId(run, e),
+      })),
     );
     return persist(
       { run, effects: scheduled, pending: null, receipts: [] },

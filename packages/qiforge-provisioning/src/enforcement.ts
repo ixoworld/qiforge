@@ -16,7 +16,7 @@ import {
 import { commitment } from './effects-content.js';
 import type { StudioRunOptions } from './studio.js';
 
-const rightByStep = {
+export const rightByStep = Object.freeze({
   'prepare-custody': 'custody',
   'create-account': 'custody',
   fund: 'chain',
@@ -37,7 +37,7 @@ const rightByStep = {
   'deploy-mcp': 'deployment',
   'deploy-oracle': 'deployment',
   'publish-index': 'index',
-} as const;
+} as const);
 type Step = keyof typeof rightByStep;
 type Right = (typeof rightByStep)[Step];
 const steps: Record<Plan['actions'][number]['kind'], Step[]> = {
@@ -85,6 +85,15 @@ export function describeAuthority(input: Plan) {
   return {
     ownerDecisions,
     byRight,
+    ...(plan.actions.some((a) => a.kind === 'register')
+      ? {
+          scoped: {
+            maxOwnerDecisions: 3,
+            includesPlanReview: true,
+            requiresProviderPreflight: true,
+          },
+        }
+      : {}),
     aboveTarget: ownerDecisions > 3,
     reason:
       'Pandora supports scoped reads of individual VFS files. Each provisioning write still requires a separate owner decision.',
@@ -99,7 +108,8 @@ const {
 } = AuthorityRequestSchema.shape;
 const proof = z.strictObject({
   status: z.literal('verified'),
-  mode: z.enum(['owner-signature', 'vfs.read']),
+  mode: z.enum(['owner-signature', 'vfs.read', 'scoped-write']),
+  grantDigest: digest.optional(),
   scopeDigest: digest,
   // Stable digest of the verified one-use invocation or signature approval.
   evidenceDigest: digest,
@@ -123,6 +133,8 @@ const reservation = z.strictObject({
   step: id,
   effectId: id,
   proofDigest: digest,
+  grantDigest: digest.optional(),
+  confirmedReceipt: digest.optional(),
   cost: amount,
   signed: z.boolean(),
   dispatched: z.boolean(),
@@ -192,7 +204,8 @@ function guard(ok: unknown): asserts ok {
 }
 const prefix = 'studio:policy:v1:';
 const spentKey = (value: string) => prefix + 'used:' + value;
-const revokedKey = (value: string) => prefix + 'revoked:' + value;
+export const enforcementRevocationKey = (value: string) =>
+  prefix + 'revoked:' + value;
 const copy = <T>(x: T): T => JSON.parse(canonicalJson(x));
 
 /** Trusted server only. No invocation, wallet material or provider grant is persisted here. */
@@ -326,18 +339,43 @@ export async function createEnforcement(options: EnforcementOptions) {
           p.feeUixo === 0 &&
           p.maxSpendUixo === 0,
       );
-    else guard(p.mode === 'owner-signature');
+    else
+      guard(
+        p.mode === 'owner-signature' ||
+          (p.mode === 'scoped-write' && p.grantDigest),
+      );
     fresh(p);
     return p;
   }
   async function current(tx: Transaction, p: Proof) {
     const prior = await tx.get(nonceKey);
     guard(prior === undefined || prior === mandate);
-    guard((await tx.get(revokedKey(p.evidenceDigest))) === undefined);
+    guard(
+      (await tx.get(enforcementRevocationKey(p.evidenceDigest))) === undefined,
+    );
+    if (p.grantDigest)
+      guard(
+        (await tx.get(enforcementRevocationKey(p.grantDigest))) === undefined,
+      );
     fresh(p);
   }
+  async function confirmed(grantDigest: string) {
+    const raw = await store.transaction((tx) => tx.get(runKey));
+    if (raw === undefined) return new Map<string, string>();
+    const state = ledger.parse(raw);
+    guard(state.binding === binding);
+    const receipts = new Map<string, string>();
+    for (const item of state.reservations)
+      if (
+        item.grantDigest === grantDigest &&
+        item.dispatched &&
+        item.confirmedReceipt
+      )
+        receipts.set(item.effectId, item.confirmedReceipt);
+    return receipts;
+  }
   async function revoke(evidenceDigest: string) {
-    const key = revokedKey(digest.parse(evidenceDigest));
+    const key = enforcementRevocationKey(digest.parse(evidenceDigest));
     await store.transaction((tx) => tx.put(key, true));
   }
   async function readPrivate(
@@ -432,6 +470,7 @@ export async function createEnforcement(options: EnforcementOptions) {
           effectId,
           cost,
           proofDigest,
+          ...(p.grantDigest ? { grantDigest: p.grantDigest } : {}),
           signed: false,
           dispatched: false,
         });
@@ -518,19 +557,32 @@ export async function createEnforcement(options: EnforcementOptions) {
         const input = pinned(rawInput);
         const seen = await ports.readback(input);
         if (seen.status !== 'confirmed') return seen;
-        const raw = await store.transaction((tx) => tx.get(runKey));
-        if (raw === undefined) return { status: 'conflict' };
-        const state = ledger.parse(raw);
-        const item = state.reservations.find(
-          (i) => i.effectId === input.effectId && i.step === input.effect.id,
-        );
-        return state.binding === binding &&
-          item?.dispatched &&
-          seen.costUixo <= item.cost
-          ? seen
-          : { status: 'conflict' };
+        return store.transaction(async (tx) => {
+          const raw = await tx.get(runKey);
+          if (raw === undefined) return { status: 'conflict' } as const;
+          const state = ledger.parse(raw);
+          const item = state.reservations.find(
+            (i) => i.effectId === input.effectId && i.step === input.effect.id,
+          );
+          if (
+            state.binding !== binding ||
+            !item?.dispatched ||
+            seen.effectId !== input.effectId ||
+            seen.inputDigest !== input.effect.inputDigest ||
+            !amount.safeParse(seen.costUixo).success ||
+            seen.costUixo > item.cost ||
+            (item.confirmedReceipt &&
+              item.confirmedReceipt !== seen.providerReceiptDigest)
+          )
+            return { status: 'conflict' } as const;
+          if (item.grantDigest && !item.confirmedReceipt) {
+            item.confirmedReceipt = digest.parse(seen.providerReceiptDigest);
+            await tx.put(runKey, state);
+          }
+          return seen;
+        });
       },
     };
   }
-  return { authorize, protect, readPrivate, revoke };
+  return { authorize, protect, readPrivate, revoke, confirmed };
 }

@@ -6,3 +6,5 @@ export * from './journal.js';
 export * from './consent.js';
 export * from './studio.js';
 export * from './enforcement.js';
+export * from './scoped.js';
+export * from './decisions.js';
