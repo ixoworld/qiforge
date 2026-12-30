@@ -25,7 +25,14 @@ export function operator({ origin, token }) {
     if (
       method === 'POST' &&
       (new URL(data.url).origin !== origin ||
-        !data.url.startsWith(origin + '/consent/start/' + data.runId + '/'))
+        !/^[a-f0-9-]{36}$/.test(data.runId) ||
+        !/^#[A-Za-z0-9_-]{43}$/.test(new URL(data.url).hash) ||
+        data.url !==
+          origin +
+            '/consent/start/' +
+            data.runId +
+            '/' +
+            new URL(data.url).hash)
     )
       throw Error('Invalid handoff');
     return data;

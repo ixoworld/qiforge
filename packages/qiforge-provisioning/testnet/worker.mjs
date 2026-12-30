@@ -7,6 +7,7 @@ import {
 import { PlanSchema } from '../src/contracts.ts';
 import { planDigest } from '../src/canonical.ts';
 import fixture from '../fixtures/cold-chain.json' with { type: 'json' };
+import { landing } from './landing.mjs';
 import { activeIid } from './pandora.mjs';
 const { Response, Request, URL, crypto, structuredClone, TextEncoder } =
   globalThis;
@@ -38,6 +39,24 @@ async function authorized(req, token) {
     bytes.encode('Bearer ' + token),
   );
   return crypto.subtle.verify('HMAC', key, mac, bytes.encode(input));
+}
+// A browser may omit Content-Length. Read exactly one ASCII ticket, even
+// when the body arrives in chunks or declares an inaccurate size.
+async function readTicket(req) {
+  const length = req.headers.get('content-length');
+  if (!req.body || (length !== null && length !== '50')) return;
+  const reader = req.body.getReader();
+  let body = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (body.length + value.byteLength > 50) {
+      await reader.cancel();
+      return;
+    }
+    body += String.fromCharCode(...value);
+  }
+  if (/^ticket=[A-Za-z0-9_-]{43}$/.test(body)) return body.slice(7);
 }
 function browserId(url) {
   if (url.pathname === '/consent/callback')
@@ -75,12 +94,31 @@ export default {
           new Request(origin + path + id, { method: req.method }),
         );
       }
+      if (u.pathname.startsWith('/consent/start/')) {
+        const match = /^\/consent\/start\/([a-f0-9-]{36})\/$/.exec(u.pathname);
+        if (!match || u.search) return reject();
+        if (req.method === 'GET') return landing();
+        if (
+          req.method !== 'POST' ||
+          req.headers.get('origin') !== origin ||
+          req.headers.get('content-type')?.split(';')[0] !==
+            'application/x-www-form-urlencoded'
+        )
+          return reject(403);
+        const ticket = await readTicket(req);
+        if (!ticket) return reject(403);
+        return await stub(match[1]).fetch(
+          // The browser must receive the 303 and its session cookie together.
+          new Request(origin + u.pathname, {
+            method: 'POST',
+            body: ticket,
+            redirect: 'manual',
+          }),
+        );
+      }
       const id = browserId(u);
       if (id !== 'result' && !idPattern.test(id)) {
-        if (
-          u.pathname === '/consent/callback' ||
-          u.pathname.startsWith('/consent/start/')
-        )
+        if (u.pathname === '/consent/callback')
           return new Response(null, {
             status: 303,
             headers: {
@@ -110,12 +148,36 @@ export class ConsentRun {
     const u = new URL(req.url);
     const api = /^\/(create|operator)\/([a-f0-9-]{36})$/.exec(u.pathname);
     const runId = api?.[2] ?? browserId(u);
-    const store = durableConsentStore(this.storage);
+    const records = durableConsentStore(this.storage);
+    // Request-local flags. Store the marker atomically on this denied
+    // revision only. Resuming replaces the record with a fresh attempt.
+    let mismatch = false;
+    let observedMismatch = false;
+    const store = {
+      async read(id) {
+        const record = await records.read(id);
+        observedMismatch =
+          record?.phase === 'denied' && record.ownerMismatch === true;
+        return record;
+      },
+      replace(id, prior, next) {
+        return records.replace(
+          id,
+          prior,
+          mismatch && next.phase === 'denied'
+            ? { ...next, ownerMismatch: true }
+            : next,
+        );
+      },
+    };
     const owner = this.env.STUDIO_OWNER_DID;
     const auth = createAuthHubConsentAuth({
       allowEmailScope: this.env.ALLOW_EMAIL_SCOPE === 'approved',
       async sessionFor(did) {
-        if (did !== owner) throw Error('Owner mismatch');
+        if (did !== owner) {
+          mismatch = true;
+          throw Error('Owner mismatch');
+        }
         return { sessionId: runId, expiresAt: now() + 300 };
       },
       async active(session) {
@@ -128,6 +190,11 @@ export class ConsentRun {
       },
     });
     const consent = createStudioConsent({ origin, store, auth });
+    if (u.pathname.startsWith('/consent/start/')) {
+      const ticket = await req.text();
+      // Only this in-memory request to the SDK uses the original GET format.
+      return consent.fetch(new Request(origin + u.pathname + ticket));
+    }
     if (!api) return consent.fetch(req);
     if (req.method === 'DELETE') {
       await this.storage.deleteAll();
@@ -135,7 +202,13 @@ export class ConsentRun {
     }
     const prior = await store.read(runId);
     if ((api[1] === 'create') === Boolean(prior)) return reject();
-    if (req.method === 'GET') return json(await consent.status(runId));
+    if (req.method === 'GET') {
+      const result = await consent.status(runId);
+      if (result.status === 'denied' && observedMismatch) {
+        return json({ ...result, reason: 'owner_mismatch' });
+      }
+      return json(result);
+    }
     if (prior && !(await consent.status(runId)).resumable) return reject(409);
     const sample = structuredClone(fixture);
     delete sample.domain;
@@ -153,20 +226,23 @@ export class ConsentRun {
     ];
     const plan = PlanSchema.parse(sample);
     const audience = 'did:web:' + u.hostname;
-    return json(
-      await consent.start(plan, {
-        version: 1,
-        runId,
-        ownerDid: owner,
-        chainId: plan.chainId,
-        agentDid: audience,
-        audience,
-        planDigest: await planDigest(plan),
-        actionIds: ['publish-service'],
-        maxSpendUixo: 0,
-        expiresAt: now() + 300,
-        nonce: crypto.randomUUID(),
-      }),
-    );
+    const handoff = await consent.start(plan, {
+      version: 1,
+      runId,
+      ownerDid: owner,
+      chainId: plan.chainId,
+      agentDid: audience,
+      audience,
+      planDigest: await planDigest(plan),
+      actionIds: ['publish-service'],
+      maxSpendUixo: 0,
+      expiresAt: now() + 300,
+      nonce: crypto.randomUUID(),
+    });
+    const path = origin + '/consent/start/' + runId + '/';
+    const ticket = handoff.url.slice(path.length);
+    if (!handoff.url.startsWith(path) || !/^[A-Za-z0-9_-]{43}$/.test(ticket))
+      return reject(503);
+    return json({ runId, url: path + '#' + ticket });
   }
 }

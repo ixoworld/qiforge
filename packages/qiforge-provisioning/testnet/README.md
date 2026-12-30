@@ -23,9 +23,17 @@ node testnet/operator.mjs status "$HANDOFF"
 node testnet/operator.mjs remove "$HANDOFF"
 ```
 
-The create command writes a mode-0600 file with a one-use URL and run ID. Transfer the URL privately to the owner device. Avoid link previews, console transcripts and browser traces. The first GET consumes the ticket. The status command prints the decision and resumability flag only. Cancellation and denial can be resumed using the operator's `resume(runId)` method before the alarm deletes the record. The remove command deletes the hosted record. Discard the private file and disable the email gate after testing.
+The create command writes a mode-0600 file with a one-use URL and run ID. Transfer the full URL privately to the test device using a QR code. Keep it out of logs, chat and browser traces. The one-use ticket follows the `#` in the URL. The server receives only a public landing path on GET, so a camera or browser preview leaves the run awaiting login.
 
-## Hosted browser preflight · 30 December 2026
+1. Scan with the phone camera. Open the full link in a JavaScript-enabled browser. The page removes the fragment from browser history and keeps the ticket in memory. If the button is missing, reopen the full original link.
+2. Tap **Continue to Auth Hub** in the same browser. This same-origin form POST consumes the ticket once. Keep the same browser open through sign-in and review. Reloading or reopening the original URL cannot recover a consumed ticket.
+3. For the wrong-owner case, bind the test to QA Primary and sign in as QA Secondary. Confirm denial and that the review remains inaccessible. For the owner case, issue a fresh ticket for QA Primary. Check the zero-cost terms and verify the final decision by polling the run. A redirect alone does not confirm identity or approval.
+
+The status command prints the decision and resumability flag only. The authenticated operator GET also reports `reason: "owner_mismatch"` only when a validated Hub identity differed from the expected owner. A generic denial provides no evidence of which account signed in. The diagnostic clears when the run resumes. Cancellation and denial can be resumed using the operator's `resume(runId)` method before the alarm deletes the record. The remove command deletes the hosted record. Discard the private file and disable the email gate after testing.
+
+## Earlier browser preflight · 30 December 2026
+
+This observation covers the previous GET-based version and predates the preview-safe landing page.
 
 The [Auth Hub registry change](https://github.com/ixoworld/ixo-auth-hub/pull/214) matches the two rows verified in testnet D1. The public client lookup recognised only the exact callback among the three variants tested. A trailing slash and an added query were unregistered.
 
