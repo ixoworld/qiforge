@@ -23,6 +23,7 @@ jobs:
           cache: 'pnpm'
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ixo/qiforge-provisioning test
+      - run: pnpm --filter @ixo/qiforge-provisioning check:worker
       # The Workers runtime resolves @ixo/ucan, @ixo/common/ai/decisions and
       # @ixo/ixo-transaction through their built `dist`, so they (and their
       # workspace deps) are built before the typecheck and the test runs.
