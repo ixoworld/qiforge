@@ -1,0 +1,134 @@
+{
+  "issue": "IXO-7295",
+  "kind": "redacted-browser-observation",
+  "run": "QAT-20261230-1601-7295",
+  "scope": "Read-only Portal account checks, public Pandora identifier and entity lookups, and anonymous testnet VFS and Matrix status. No live Studio authority requests.",
+  "target": {
+    "portal": "https://test.portal.qi.space",
+    "authHub": "https://test.auth.ixo.earth",
+    "networkReportedByHelper": "testnet",
+    "portalBuild": "a1df04d114cb0ac29147d6a38222dfb8b361d17c",
+    "buildBasis": "Inferred from the most recent successful Vercel deploy on ixoworld/ixo-portal staging before this run, completed 2026-12-30T12:08:58Z.",
+    "browser": "Chromium 149.0.7827.55",
+    "viewport": [1280, 720],
+    "node": "22.22.0"
+  },
+  "reproduction": [
+    "Run the Terra Portal QA login helper for testnet with the configured QA Primary and QA Secondary bindings in fresh, separate browser contexts. Use the callback only after both Settings profiles are verified.",
+    "In the callback, check the origin and testnet environment. Compare the two visible abbreviated IXO addresses without logging their values.",
+    "Reload Settings for each actor. Check that the original profile address is visible and the other actor's address is absent. Open /workspace and verify authenticated navigation to /agent. Check for the visible Codex Portal QA fixture and QiForge Studio.",
+    "Separately open the public RPC status URL in a signed-out context. Check the network and synchronisation state. Stop before any requests for signing, spending, grants or recovery data.",
+    "In a fresh two-profile helper callback, navigate to /wallet?coin=uixo and choose Receive for each account. Confirm pandora-8 and the full displayed address against the Settings prefix and suffix. Keep addresses within the callback.",
+    "Check that RPC status reports pandora-8 and catching_up is false. Use the public IXO query client at https://testnet.ixo.earth/rpc/ to query ixo.iid.v1beta1.iidDocument for each derived account DID. Require matching IDs, active metadata and both verification method types. Compare each DID to the public Cold Chain controller and linked admin records.",
+    "For each actor create an independent empty Playwright API request context. Only record HTTP status for the two anonymous GETs shown below. Disable redirects. Discard response bodies and contexts."
+  ],
+  "observations": [
+    {
+      "id": "M00-01",
+      "status": "pass",
+      "url": "https://testnet.ixo.earth/rpc/status",
+      "httpStatus": 200,
+      "chainId": "pandora-8",
+      "height": "20933221",
+      "catchingUp": false,
+      "boundary": "Public RPC evidence alone cannot establish the chain binding of a future signature."
+    },
+    {
+      "id": "M00-04",
+      "actor": "QA Primary",
+      "role": "Portal account holder",
+      "status": "pass",
+      "visibleOwnAddressAfterReload": true,
+      "visibleOtherAddressAfterReload": false,
+      "authenticatedWorkspace": true
+    },
+    {
+      "id": "M00-05",
+      "actor": "QA Secondary",
+      "role": "Portal account holder",
+      "status": "pass",
+      "visibleOwnAddressAfterReload": true,
+      "visibleOtherAddressAfterReload": false,
+      "authenticatedWorkspace": true
+    },
+    {
+      "id": "profile-separation",
+      "status": "pass",
+      "distinctBrowserContexts": true,
+      "distinctVisibleSettingsAddresses": true,
+      "boundary": "The separate public chain check below confirms on-chain roles. A displayed account alone cannot authorise a transaction."
+    },
+    {
+      "id": "studio-and-fixture",
+      "status": "blocked",
+      "reason": "Neither account showed Codex Portal QA or QiForge Studio on the tested Settings and workspace landing surfaces. This does not establish absence elsewhere.",
+      "next": "Use separately approved disposable resources and a reviewed Studio consent surface to test provider decisions. Preserve the existing Cold Chain service."
+    },
+    {
+      "id": "pandora-identities-and-roles",
+      "status": "pass",
+      "atUTC": "2026-12-30T16:06Z",
+      "rpcHeightBeforeChecks": "20933260",
+      "entityLookup": "https://testnet.ixo.earth/rest/ixo/entity/did:ixo:entity:b44649513e539033e006fe3697ce45f0",
+      "distinctFullAddresses": true,
+      "profiles": [
+        {
+          "actor": "QA Primary",
+          "walletReceiveMatchesSettings": true,
+          "visibleChainId": "pandora-8",
+          "iidMatchesAddress": true,
+          "active": true,
+          "verificationMethodTypesObserved": [
+            "CosmosAccountAddress",
+            "Ed25519VerificationKey2018"
+          ],
+          "coldChainController": false,
+          "coldChainLinkedAdmin": false
+        },
+        {
+          "actor": "QA Secondary",
+          "walletReceiveMatchesSettings": true,
+          "visibleChainId": "pandora-8",
+          "iidMatchesAddress": true,
+          "active": true,
+          "verificationMethodTypesObserved": [
+            "CosmosAccountAddress",
+            "Ed25519VerificationKey2018"
+          ],
+          "coldChainController": true,
+          "coldChainLinkedAdmin": false
+        }
+      ],
+      "boundary": "Membership is a public readback, not a live permission check. No control over a private key, signing permission, custody, or cross-owner access decision has been established."
+    },
+    {
+      "id": "anonymous-access",
+      "status": "pass",
+      "expected": "Unauthenticated requests are rejected.",
+      "contexts": "One clean anonymous client per actor. No Portal cookies, Auth Hub credentials or signed proofs supplied.",
+      "results": [
+        {
+          "method": "GET",
+          "url": "https://testnet.vfs.ixo.earth/api/fs/tree?path=%2F&limit=1",
+          "primaryProbe": 401,
+          "secondaryProbe": 401
+        },
+        {
+          "method": "GET",
+          "url": "https://testmx.ixo.earth/_matrix/client/v3/account/whoami",
+          "primaryProbe": 401,
+          "secondaryProbe": 401
+        }
+      ],
+      "boundary": "These are authentication challenges. No authenticated owner or cross-owner request was made."
+    }
+  ],
+  "unverified": {
+    "chainSigner": "No owner signature was requested. Wrong account, wrong network, changed recipient, expiry and replay denial require separate provider evidence.",
+    "matrix": "No bot account, room role, custody or recovery operations.",
+    "entityVfs": "No signed requests, private reads, writes or cross-owner denials tested. Only the anonymous HTTP status was observed.",
+    "deployment": "No Cloudflare account access, authority request or release attempt."
+  },
+  "disposition": "Portal profile separation, Pandora account methods, public controller roles and anonymous access checks passed. No delegated write capability established.",
+  "cleanup": "The helper closed both isolated browser contexts. No application data or permissions were intentionally modified. No credentials, account values, session artifacts or screenshots retained."
+}

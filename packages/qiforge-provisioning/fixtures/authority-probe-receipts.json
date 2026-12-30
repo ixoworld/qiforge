@@ -1,0 +1,104 @@
+{
+  "fund": {
+    "wrongIdentity": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "fund",
+      "dispatched": false,
+      "decision": "denied",
+      "reason": "wrong-owner"
+    },
+    "eligible": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "fund",
+      "dispatched": false,
+      "decision": "eligible"
+    }
+  },
+  "register": {
+    "wrongIdentity": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "register",
+      "dispatched": false,
+      "decision": "denied",
+      "reason": "wrong-owner"
+    },
+    "eligible": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "register",
+      "dispatched": false,
+      "decision": "eligible"
+    }
+  },
+  "matrix": {
+    "wrongIdentity": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "matrix",
+      "dispatched": false,
+      "decision": "denied",
+      "reason": "wrong-owner"
+    },
+    "eligible": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "matrix",
+      "dispatched": false,
+      "decision": "eligible"
+    }
+  },
+  "publish-service": {
+    "wrongIdentity": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "publish-service",
+      "dispatched": false,
+      "decision": "denied",
+      "reason": "wrong-owner"
+    },
+    "eligible": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "publish-service",
+      "dispatched": false,
+      "decision": "eligible"
+    }
+  },
+  "publish-domain": {
+    "wrongIdentity": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "publish-domain",
+      "dispatched": false,
+      "decision": "denied",
+      "reason": "wrong-owner"
+    },
+    "eligible": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "publish-domain",
+      "dispatched": false,
+      "decision": "eligible"
+    }
+  },
+  "deploy": {
+    "wrongIdentity": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "deploy",
+      "dispatched": false,
+      "decision": "denied",
+      "reason": "wrong-owner"
+    },
+    "eligible": {
+      "version": 1,
+      "source": "local-policy",
+      "effect": "deploy",
+      "dispatched": false,
+      "decision": "eligible"
+    }
+  }
+}

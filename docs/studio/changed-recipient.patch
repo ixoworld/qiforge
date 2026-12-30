@@ -1,0 +1,17 @@
+diff --git a/ixo-auth-worker/scripts/test-action-chain-tx.mjs b/ixo-auth-worker/scripts/test-action-chain-tx.mjs
+index 7bbe43a..ccbae66 100644
+--- a/ixo-auth-worker/scripts/test-action-chain-tx.mjs
++++ b/ixo-auth-worker/scripts/test-action-chain-tx.mjs
+@@ -457,6 +457,12 @@ describe('chain tx signing', () => {
+       }),
+       /sign_doc_mismatch/
+     );
++    // IXO-7295: preserve the amount and substitute only the bank recipient.
++    assert.notEqual(m0.toAddress, admin);
++    await assert.rejects(
++      changed({ messages: [{ ...m0, toAddress: admin }, m1, m2] }),
++      /sign_doc_mismatch/
++    );
+     await assert.rejects(
+       changed({ chainId: 'ixo-other-1' }),
+       /sign_doc_mismatch/

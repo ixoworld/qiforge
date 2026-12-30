@@ -1,0 +1,285 @@
+{
+  "$id": "urn:ixo:qiforge:provisioning:plan.v1.json",
+  "$comment": "Structural checks only. Validate semantic constraints with the matching SDK before use.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 1
+    },
+    "network": {
+      "type": "string",
+      "const": "testnet"
+    },
+    "chainId": {
+      "type": "string",
+      "const": "pandora-8"
+    },
+    "ownerDid": {
+      "type": "string",
+      "pattern": "^did:ixo:ixo1[023456789acdefghjklmnpqrstuvwxyz]{38}$"
+    },
+    "oracleDid": {
+      "type": "string",
+      "pattern": "^did:ixo:ixo1[023456789acdefghjklmnpqrstuvwxyz]{38}$"
+    },
+    "profile": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "orgName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": ["name", "orgName", "description"],
+      "additionalProperties": false
+    },
+    "services": {
+      "minItems": 1,
+      "maxItems": 20,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "price": {
+            "type": "object",
+            "properties": {
+              "currency": {
+                "type": "string",
+                "const": "PAY"
+              },
+              "amount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": ["currency", "amount"],
+            "additionalProperties": false
+          },
+          "deliverables": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "doneMeans": {
+            "minItems": 1,
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "price",
+          "deliverables",
+          "doneMeans"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "domain": {
+      "type": "object",
+      "properties": {
+        "visibility": {
+          "type": "string",
+          "const": "private"
+        },
+        "documents": {
+          "type": "object",
+          "properties": {
+            "domain": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "description": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "changelog": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            }
+          },
+          "required": ["domain", "description", "changelog"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["visibility", "documents"],
+      "additionalProperties": false
+    },
+    "deployment": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "const": "cloudflare-workers"
+        },
+        "accountId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "subdomain": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "oracleWorker": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*-testnet$"
+        },
+        "mcpWorker": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*-testnet$"
+        }
+      },
+      "required": [
+        "provider",
+        "accountId",
+        "subdomain",
+        "oracleWorker",
+        "mcpWorker"
+      ],
+      "additionalProperties": false
+    },
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "oracle": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "mcp": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "app": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "skill": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      },
+      "required": ["oracle", "mcp", "app", "skill"],
+      "additionalProperties": false
+    },
+    "secretRefs": {
+      "type": "object",
+      "properties": {
+        "oracle": {
+          "type": "string",
+          "pattern": "^secret:\\/\\/[a-z][a-z0-9-]{0,31}\\/[a-z][a-z0-9-]{0,62}$"
+        },
+        "matrix": {
+          "type": "string",
+          "pattern": "^secret:\\/\\/[a-z][a-z0-9-]{0,31}\\/[a-z][a-z0-9-]{0,62}$"
+        },
+        "cloudflare": {
+          "type": "string",
+          "pattern": "^secret:\\/\\/[a-z][a-z0-9-]{0,31}\\/[a-z][a-z0-9-]{0,62}$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^secret:\\/\\/[a-z][a-z0-9-]{0,31}\\/[a-z][a-z0-9-]{0,62}$"
+        }
+      },
+      "required": ["oracle", "matrix", "cloudflare"],
+      "additionalProperties": false
+    },
+    "actions": {
+      "minItems": 1,
+      "maxItems": 6,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "const": 1
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fund",
+              "register",
+              "matrix",
+              "publish-service",
+              "publish-domain",
+              "deploy"
+            ]
+          },
+          "recipientDid": {
+            "type": "string",
+            "pattern": "^did:ixo:ixo1[023456789acdefghjklmnpqrstuvwxyz]{38}$"
+          },
+          "amountUixo": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "maxFeeUixo": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["version", "id", "kind", "maxFeeUixo"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "version",
+    "network",
+    "chainId",
+    "ownerDid",
+    "oracleDid",
+    "profile",
+    "services",
+    "deployment",
+    "artifacts",
+    "secretRefs",
+    "actions"
+  ],
+  "additionalProperties": false
+}
