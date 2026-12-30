@@ -1,0 +1,61 @@
+{
+  "name": "@ixo/qiforge-provisioning",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Versioned, portable QiForge Oracle provisioning contracts for CLI and MCP clients",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ixoworld/qiforge.git",
+    "directory": "packages/qiforge-provisioning"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json",
+    "./schemas/*": "./schemas/*",
+    "./fixtures/*": "./fixtures/*"
+  },
+  "files": [
+    "dist",
+    "src",
+    "schemas",
+    "fixtures",
+    "CONSENT.md",
+    "EFFECTS.md",
+    "JOURNAL.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js",
+        "default": "./dist/index.js"
+      },
+      "./package.json": "./package.json",
+      "./schemas/*": "./schemas/*",
+      "./fixtures/*": "./fixtures/*"
+    }
+  },
+  "dependencies": {
+    "zod": "^4.4.3",
+    "@scure/base": "2.2.0",
+    "@scure/bip39": "2.2.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/schemas.mjs --check",
+    "prepack": "pnpm build",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit",
+    "schemas": "tsc -p tsconfig.build.json && node scripts/schemas.mjs --write && prettier --write schemas"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "@ixo/impactxclient-sdk": "3.2.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

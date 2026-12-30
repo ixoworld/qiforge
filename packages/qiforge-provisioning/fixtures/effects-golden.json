@@ -1,0 +1,141 @@
+{
+  "messages": [
+    {
+      "typeUrl": "/cosmos.bank.v1beta1.MsgSend",
+      "bytesBase64": "CippeG8xcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BkeGx2ZjASKml4bzFxZ3BxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BxeXFzenV6ZWZ6ZRoOCgR1aXhvEgYyNTAwMDA="
+    },
+    {
+      "typeUrl": "/ixo.entity.v1beta1.MsgCreateEntity",
+      "bytesBase64": "CgZvcmFjbGUaMmRpZDppeG86aXhvMXF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwZHhsdmYwIiYKA2l4bxIfaHR0cHM6Ly93M2lkLm9yZy9peG8vY29udGV4dC92MSI4CgVjbGFzcxIvZGlkOml4bzplbnRpdHk6NGZlYTk1MzM5YjRjZjczOGNiZjA4NzliMDJkMGRhNzcq6AEKDmF1dGhlbnRpY2F0aW9uEtUBCl1kaWQ6aXhvOml4bzFxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncGR4bHZmMCNpeG8xcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BkeGx2ZjASFENvc21vc0FjY291bnRBZGRyZXNzGjJkaWQ6aXhvOml4bzFxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncGR4bHZmMCIqaXhvMXF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwZHhsdmYwMjkKC3tpZH0jbWF0cml4EhBNYXRyaXhIb21lU2VydmVyGhhodHRwczovL3Rlc3RteC5peG8uZWFydGgyWwoIe2lkfSNhcGkSDW9yYWNsZVNlcnZpY2UaQGh0dHBzOi8vc3R1ZGlvLWNvbGQtY2hhaW4tb3JhY2xlLXRlc3RuZXQuc3R1ZGlvLWRlbW8ud29ya2Vycy5kZXYyVgoHe2lkfSN3cxIJd3NTZXJ2aWNlGkBodHRwczovL3N0dWRpby1jb2xkLWNoYWluLW9yYWNsZS10ZXN0bmV0LnN0dWRpby1kZW1vLndvcmtlcnMuZGV2QsQBCghTZXR0aW5ncxIIe2lkfSNwcm8aB1Byb2ZpbGUiEGFwcGxpY2F0aW9uL2pzb24qT2h0dHBzOi8vdGVzdG14Lml4by5lYXJ0aC9fbWF0cml4L21lZGlhL3YzL2Rvd25sb2FkL3Rlc3RteC5peG8uZWFydGgvRGVtb1Byb2ZpbGUyO2JhZmtyZWlhMjNzYWlxZGZqY2w3ZTVpdHJ6Mml5aGMyaWR0Ymk3M21vaHBmaG1vd2lxaDc1bjVnYWppOgVmYWxzZUpKCgVhZ2VudBIyZGlkOml4bzppeG8xcWdwcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwcXlxc3p1emVmemUaBWFkbWluIgZtYXRyaXhSBgjA5NPZBloGCMCgtLkSYi9kaWQ6aXhvOmVudGl0eTozZDA3OWViYzBiMzMyYWFkMzMwNWJiNGE1MWM3MmVkYnIyZGlkOml4bzppeG8xcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BkeGx2ZjB6Kml4bzFxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncGR4bHZmMA=="
+    },
+    {
+      "typeUrl": "/ixo.iid.v1beta1.MsgAddLinkedResource",
+      "bytesBase64": "Ci9kaWQ6aXhvOmVudGl0eToxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMRLJAQoKZG9tYWluQ2FyZBIIe2lkfSNkbW4aC0RvbWFpbiBDYXJkIhBhcHBsaWNhdGlvbi9qc29uKk5odHRwczovL3Rlc3RteC5peG8uZWFydGgvX21hdHJpeC9tZWRpYS92My9kb3dubG9hZC90ZXN0bXguaXhvLmVhcnRoL0RlbW9Eb21haW4yO2JhZmtyZWlmbG55bGdkbDRreDI1NG5zZm9jYnNuYXpwd3Q3a3Bjdmx5Mmhtb2N2b2g2MnppaWRjNGR1OgVmYWxzZRoqaXhvMXF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwZHhsdmYw"
+    },
+    {
+      "typeUrl": "/ixo.iid.v1beta1.MsgAddLinkedResource",
+      "bytesBase64": "Ci9kaWQ6aXhvOmVudGl0eToxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMRLIAQoJYWdlbnRDYXJkEgp7aWR9I2FjYXJkGgpBZ2VudCBDYXJkIhBhcHBsaWNhdGlvbi9qc29uKk1odHRwczovL3Rlc3RteC5peG8uZWFydGgvX21hdHJpeC9tZWRpYS92My9kb3dubG9hZC90ZXN0bXguaXhvLmVhcnRoL0RlbW9BZ2VudDI7YmFma3JlaWNpM2RzNHBoZHk3NDM0azVncWp6N3R1d2N1bGthcnN4bWRvaHNlN2M1b3l6aG01eHZuZW06BWZhbHNlGippeG8xcXlxc3pxZ3BxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BkeGx2ZjA="
+    },
+    {
+      "typeUrl": "/ixo.iid.v1beta1.MsgAddLinkedResource",
+      "bytesBase64": "Ci9kaWQ6aXhvOmVudGl0eToxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMRLWAQoRb3JhY2xlQXV0aFpDb25maWcSCHtpZH0jb3J6GhJPcmFsZSBBdXRoWiBDb25maWciEGFwcGxpY2F0aW9uL2pzb24qTWh0dHBzOi8vdGVzdG14Lml4by5lYXJ0aC9fbWF0cml4L21lZGlhL3YzL2Rvd25sb2FkL3Rlc3RteC5peG8uZWFydGgvRGVtb0F1dGhaMjtiYWZrcmVpZ29idXpnc3M2cmM2YXU3bG9xdWx4Z3dkZ3Byc2tmZjZibHp2cmtpZmp6Z2VwcXgyazJ2YToFZmFsc2UaKml4bzFxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncGR4bHZmMA=="
+    },
+    {
+      "typeUrl": "/ixo.iid.v1beta1.MsgAddVerification",
+      "bytesBase64": "Ci9kaWQ6aXhvOmVudGl0eToxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMRK7AQoMa2V5QWdyZWVtZW50EqoBCjpkaWQ6aXhvOmVudGl0eToxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSNwMjU2LWVuYy0xEghNdWx0aWtleRovZGlkOml4bzplbnRpdHk6MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEyMXpEbmFlcHNMN0FYZW5Ka1ZZZGtoNUt1S3NTVTdZa2g3a3lYYUxMVTdhdU45RldTaVoaKml4bzFxeXFzenFncHF5cXN6cWdwcXlxc3pxZ3BxeXFzenFncGR4bHZmMA=="
+    }
+  ],
+  "cards": {
+    "domainCard": {
+      "@context": [
+        "https://www.w3.org/ns/credentials/v2",
+        "https://w3id.org/ixo/context/v1",
+        {
+          "schema": "https://schema.org/",
+          "ixo": "https://w3id.org/ixo/vocab/v1",
+          "prov": "http://www.w3.org/ns/prov#",
+          "proj": "https://linked.data.gov.au/def/project#",
+          "xsd": "http://www.w3.org/2001/XMLSchema#",
+          "id": "@id",
+          "type": "@type",
+          "ixo:vector": {
+            "@container": "@list",
+            "@type": "xsd:double"
+          },
+          "@protected": true
+        }
+      ],
+      "id": "did:ixo:entity:11111111111111111111111111111111#dmn",
+      "type": ["VerifiableCredential", "ixo:DomainCard"],
+      "issuer": {
+        "id": "did:ixo:ixo1qyqszqgpqyqszqgpqyqszqgpqyqszqgpdxlvf0"
+      },
+      "validFrom": "2026-12-30T12:00:00.000Z",
+      "credentialSchema": {
+        "id": "https://github.com/ixoworld/domainCards/schemas/ixo-domain-card-1.json",
+        "type": "JsonSchema"
+      },
+      "credentialSubject": {
+        "id": "did:ixo:entity:11111111111111111111111111111111",
+        "type": ["ixo:oracle"],
+        "additionalType": ["schema:Organization"],
+        "name": "Qi Cold Chain",
+        "alternateName": ["IXO"],
+        "description": "Review temperature excursions in two synthetic shipments on Pandora. Demonstration only. No safety or release decisions.",
+        "logo": {
+          "type": "schema:ImageObject",
+          "id": "https://studio.example/logo.svg",
+          "contentUrl": "https://studio.example/logo.svg"
+        },
+        "image": [
+          {
+            "type": "schema:ImageObject",
+            "id": "https://studio.example/cover.svg",
+            "contentUrl": "https://studio.example/cover.svg"
+          }
+        ],
+        "address": {
+          "type": "schema:PostalAddress",
+          "addressLocality": "Testnet"
+        },
+        "makesOffer": [
+          {
+            "type": "schema:Offer",
+            "identifier": "cold-chain-excursion-review",
+            "itemOffered": {
+              "type": "schema:Service",
+              "name": "Cold Chain Excursion Review",
+              "description": "Check an example shipment against a 2 to 8 °C demonstration band using ten-minute samples.",
+              "serviceOutput": "A temperature timeline, observed range, excursion intervals and total minutes outside the band."
+            },
+            "priceSpecification": {
+              "type": "schema:PriceSpecification",
+              "price": 0,
+              "priceCurrency": "PAY"
+            },
+            "ixo:acceptanceCriteria": [
+              "CC-104 reports zero minutes outside the band.",
+              "CC-205 reports 30 minutes above the band and a peak of 10.4 °C.",
+              "The timeline and text summary identify the same shipment."
+            ]
+          }
+        ]
+      }
+    },
+    "agentCard": {
+      "@context": [
+        "https://www.w3.org/ns/credentials/v2",
+        "https://w3id.org/ixo/ns/agent-card/v1"
+      ],
+      "id": "did:ixo:entity:11111111111111111111111111111111#acard",
+      "type": ["VerifiableCredential", "ixo:AgentCard"],
+      "issuer": {
+        "id": "did:ixo:ixo1qyqszqgpqyqszqgpqyqszqgpqyqszqgpdxlvf0"
+      },
+      "validFrom": "2026-12-30T12:00:00.000Z",
+      "credentialSubject": {
+        "id": "did:ixo:entity:11111111111111111111111111111111",
+        "name": "Qi Cold Chain",
+        "description": "Review temperature excursions in two synthetic shipments on Pandora. Demonstration only. No safety or release decisions.",
+        "version": "1.0.0",
+        "services": [
+          {
+            "id": "cold-chain-excursion-review",
+            "name": "Cold Chain Excursion Review",
+            "description": "Check an example shipment against a 2 to 8 °C demonstration band using ten-minute samples.",
+            "price": {
+              "amount": 0,
+              "currency": "PAY"
+            },
+            "deliverables": "A temperature timeline, observed range, excursion intervals and total minutes outside the band.",
+            "doneMeans": [
+              "CC-104 reports zero minutes outside the band.",
+              "CC-205 reports 30 minutes above the band and a peak of 10.4 °C.",
+              "The timeline and text summary identify the same shipment."
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

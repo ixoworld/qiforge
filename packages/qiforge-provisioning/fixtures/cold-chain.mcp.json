@@ -1,0 +1,100 @@
+{
+  "name": "oracle_plan",
+  "arguments": {
+    "plan": {
+      "actions": [
+        {
+          "version": 1,
+          "id": "fund",
+          "kind": "fund",
+          "recipientDid": "did:ixo:ixo1qgpqyqszqgpqyqszqgpqyqszqgpqyqszuzefze",
+          "amountUixo": 250000,
+          "maxFeeUixo": 30000
+        },
+        {
+          "version": 1,
+          "id": "register",
+          "kind": "register",
+          "maxFeeUixo": 30000
+        },
+        {
+          "version": 1,
+          "id": "matrix",
+          "kind": "matrix",
+          "maxFeeUixo": 0
+        },
+        {
+          "version": 1,
+          "id": "publish-service",
+          "kind": "publish-service",
+          "maxFeeUixo": 30000
+        },
+        {
+          "version": 1,
+          "id": "publish-domain",
+          "kind": "publish-domain",
+          "maxFeeUixo": 30000
+        },
+        {
+          "version": 1,
+          "id": "deploy",
+          "kind": "deploy",
+          "maxFeeUixo": 0
+        }
+      ],
+      "secretRefs": {
+        "oracle": "secret://studio/oracle-key",
+        "matrix": "secret://studio/matrix-bot",
+        "cloudflare": "secret://studio/deploy-grant"
+      },
+      "artifacts": {
+        "oracle": "sha256:79db763d7b12f936ac8ca2b510feddeae52e820d55169b03cfde37a3448f722d",
+        "mcp": "sha256:607a37a478a4d8619a79622ef1ce720f80a299b03152e19d3ce8954b5a0fd176",
+        "app": "sha256:02cc8d80ba6a1d436ead6100fcbfa433910ee0f6213ac1f0967a892d3e36da4b",
+        "skill": "sha256:cc8e04bd1a71c6dca366242a339d8c4d990801451abf6da2311eb7abe9003851"
+      },
+      "deployment": {
+        "provider": "cloudflare-workers",
+        "accountId": "ffffffffffffffffffffffffffffffff",
+        "oracleWorker": "studio-cold-chain-oracle-testnet",
+        "mcpWorker": "studio-cold-chain-mcp-testnet",
+        "subdomain": "studio-demo"
+      },
+      "domain": {
+        "visibility": "private",
+        "documents": {
+          "description": "sha256:2b25354f595c9c60055fdd18da3005a09fd23bece1ea61331c8daac855afe0ef",
+          "changelog": "sha256:c46d3cabea45cfeb10d8dc1fd1f82b74655aa190eb6111f475ebb0dd2588c462",
+          "domain": "sha256:2e63b8b62f04d2825c0a15e0add815d0f96b339dcb354c8a65bd21d6cb687598"
+        }
+      },
+      "services": [
+        {
+          "id": "cold-chain-excursion-review",
+          "name": "Cold Chain Excursion Review",
+          "description": "Check an example shipment against a 2 to 8 °C demonstration band using ten-minute samples.",
+          "price": {
+            "amount": 0,
+            "currency": "PAY"
+          },
+          "deliverables": "A temperature timeline, observed range, excursion intervals and total minutes outside the band.",
+          "doneMeans": [
+            "CC-104 reports zero minutes outside the band.",
+            "CC-205 reports 30 minutes above the band and a peak of 10.4 °C.",
+            "The timeline and text summary identify the same shipment."
+          ]
+        }
+      ],
+      "profile": {
+        "name": "Qi Cold Chain",
+        "orgName": "IXO",
+        "description": "Review temperature excursions in two synthetic shipments on Pandora. Demonstration only. No safety or release decisions."
+      },
+      "oracleDid": "did:ixo:ixo1qgpqyqszqgpqyqszqgpqyqszqgpqyqszuzefze",
+      "ownerDid": "did:ixo:ixo1qyqszqgpqyqszqgpqyqszqgpqyqszqgpdxlvf0",
+      "chainId": "pandora-8",
+      "network": "testnet",
+      "version": 1
+    }
+  }
+}

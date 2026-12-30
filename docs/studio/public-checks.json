@@ -1,0 +1,50 @@
+{
+  "issue": "IXO-7295",
+  "observedUTC": "2026-12-30",
+  "network": "pandora-8",
+  "mode": "read-only",
+  "credentialsUsed": false,
+  "externalWrites": 0,
+  "checks": [
+    {
+      "provider": "Pandora",
+      "heightBeforeRead": "20933235",
+      "entity": "did:ixo:entity:b44649513e539033e006fe3697ce45f0",
+      "controllerMatched": true,
+      "soleLinkedAdminMatched": true,
+      "endpointsMatched": true,
+      "resources": ["Settings", "domainCard", "agentCard", "oracleAuthZConfig"],
+      "privateDocumentAnchorObserved": false
+    },
+    {
+      "provider": "Matrix media",
+      "domainProofMatched": true,
+      "agentProofMatched": true,
+      "offer": "Cold Chain Excursion Review",
+      "price": {
+        "amount": 0,
+        "currency": "PAY"
+      }
+    },
+    {
+      "provider": "Domain Indexer",
+      "httpStatus": 200,
+      "status": "completed",
+      "blockchain_version_id": "bafkreigplmqtomhn2edg7y7nsxdqvl5rm6u3i5kybjqhuxltmp3ejyemey"
+    },
+    {
+      "url": "https://testnet.vfs.ixo.earth/.well-known/did.json",
+      "status": 200,
+      "audience": "did:web:testnet.vfs.ixo.earth"
+    },
+    {
+      "url": "https://testnet.vfs.ixo.earth/api/fs/tree?path=%2F&limit=1",
+      "status": 401
+    },
+    {
+      "url": "https://testmx.ixo.earth/_matrix/client/v3/account/whoami",
+      "status": 401
+    }
+  ],
+  "limitations": "Public readbacks only. No permission, private-file, signing, spend, recovery or deployment proof."
+}
