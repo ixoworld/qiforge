@@ -1056,6 +1056,9 @@ importers:
         specifier: ^4.4.3
         version: 4.4.3
     devDependencies:
+      '@ixo/impactxclient-sdk':
+        specifier: 3.2.0
+        version: 3.2.0
       typescript:
         specifier: ^5.9.3
         version: 5.9.3

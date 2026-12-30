@@ -1,0 +1,15 @@
+{
+  "entityDid": "did:ixo:entity:11111111111111111111111111111111",
+  "validFrom": "2026-12-30T12:00:00.000Z",
+  "logo": "https://studio.example/logo.svg",
+  "coverImage": "https://studio.example/cover.svg",
+  "location": "Testnet",
+  "media": {
+    "profile": "DemoProfile",
+    "domainCard": "DemoDomain",
+    "agentCard": "DemoAgent",
+    "authz": "DemoAuthZ"
+  },
+  "publicKeyMultibase": "zDnaepsL7AXenJkVYdkh5KuKsSU7Ykh7kyXaLLU7auN9FWSiZ",
+  "domainFileId": "fixture-domain-file"
+}

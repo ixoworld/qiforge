@@ -79,3 +79,21 @@ In a disposable [VFS checkout](https://github.com/ixoworld/ixo-virtual-filesyste
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm exec vitest run tests/entity.test.ts tests/scope.test.ts tests/routes/hidden.test.ts tests/routes/fs.test.ts tests/routes/cid-feature.test.ts tests/routes/principal-namespace.test.ts
 ```
+
+## Local execution and consent checks
+
+The [SDK](../../packages/qiforge-provisioning/README.md) connects [unsigned effects](../../packages/qiforge-provisioning/EFFECTS.md), [the signed journal](../../packages/qiforge-provisioning/JOURNAL.md) and [browser consent](../../packages/qiforge-provisioning/CONSENT.md). A successful review records the owner's decision for one schedule. The host verifies current execution authority separately.
+
+Run these checks from the repository root with Playwright and Chromium available to the browser script.
+
+```sh
+pnpm --filter @ixo/qiforge-provisioning build
+pnpm --filter @ixo/qiforge-provisioning test
+node docs/studio/consent-browser.mjs
+```
+
+Terra's [browser receipt](consent-browser.json), [desktop review](consent-desktop.png) and [mobile review](consent-mobile.png) use synthetic owners and intercepted HTTPS navigation. The fixture denies every provider operation. The separate Portal checks above establish no Studio consent.
+
+To reproduce the email scope check, apply [the test-only patch](scope-email.patch) to a disposable Auth Hub checkout at `5b8b8def8ae7f4f583246863ada1868d69c7f834`. In `ixo-auth-worker` run `pnpm exec vitest run tests/routes/scoped-exchange.test.ts -t IXO-7296`. This exercises an isolated exchange and rejects a second use. It does not register a client.
+
+Before testing across physical devices, verify the registered HTTPS callback, session broker, storage alarms and URL log suppression. Obtain approval for the email disclosure or provide a reviewed identity-only scope. Repeat on a separate device with the expected owner and a different account. Check cancellation, expiry and replay before enabling any provider writes.

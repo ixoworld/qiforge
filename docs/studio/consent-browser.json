@@ -1,0 +1,64 @@
+{
+  "issue": "IXO-7296",
+  "timeUTC": "2026-12-30T16:20:54.112Z",
+  "browser": "Chromium 149.0.7827.55",
+  "mode": "Intercepted HTTPS navigation with a simulated Hub and synthetic owners. No deployed callback, real identity, signatures, or cloud actions.",
+  "results": [
+    {
+      "mode": "separate browser without consent cookie",
+      "status": "pass",
+      "http": 403
+    },
+    {
+      "mode": "approve",
+      "status": "pass",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "decision": "approved",
+      "resumable": false,
+      "reviewChecks": "Budget, service, cookie restrictions, history, layout, logs and agent status",
+      "details": "20 steps, keyboard expansion, unsigned transfer preview"
+    },
+    {
+      "mode": "callback replay and handoff reuse",
+      "status": "pass",
+      "http": 403
+    },
+    {
+      "mode": "cancel",
+      "status": "pass",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "decision": "cancelled",
+      "resumable": true,
+      "reviewChecks": "Budget, service, cookie restrictions, history, layout, logs and agent status",
+      "details": "20 steps, keyboard expansion, unsigned transfer preview"
+    },
+    {
+      "mode": "stale",
+      "status": "pass",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "decision": "denied",
+      "resumable": true,
+      "reviewChecks": "Budget, service, cookie restrictions, history, layout, logs and agent status"
+    },
+    {
+      "mode": "wrong-owner",
+      "status": "pass",
+      "http": 403
+    },
+    {
+      "mode": "cancel-login",
+      "status": "pass",
+      "http": 200
+    }
+  ],
+  "unexpectedRequests": 0
+}

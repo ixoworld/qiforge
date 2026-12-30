@@ -1,6 +1,6 @@
 # @ixo/qiforge-provisioning
 
-QiForge Studio's portable version 1 contract for Pandora (`pandora-8`). A CLI and an MCP tool can preview the same plan in a Worker or Node.js 22+ with Web Crypto. No signing material, wallet, file system or network is required by the SDK.
+QiForge Studio's portable version 1 contract for Pandora (`pandora-8`). A CLI and an MCP tool can preview the same plan in a Worker or Node.js 22+ with Web Crypto. Offline previews require no signing material, wallet, file system or network.
 
 ## Preview a plan
 
@@ -51,6 +51,16 @@ Every object is closed. The generated JSON Schemas check wire structure. The SDK
 Canonicalisation accepts decoded JSON with safe integer numbers, ordinary records and dense arrays. It rejects sparse arrays, accessors, lone surrogates and non-JSON data. Supply unique member names in source JSON. Like JSON.parse, the CLI preview processes the final value for a repeated member. Always show the validated snapshot to the owner. Sort keys recursively by UTF-16 code units, retain array order and Unicode code points, and use compact ECMAScript JSON encoding. Hash the UTF-8 bytes with SHA-256 and prefix the lowercase hexadecimal digest with `sha256:`. Changing any material value requires a new digest and approval.
 
 Reject unknown versions. Keep previous schemas and fixtures readable for audit. Introduce incompatible fields, altered canonicalisation, new networks or approval semantics under a new wire version with separate fixtures, migration notes and explicit owner review. A migration must create a distinct plan, show its diff and obtain new consent. Never reinterpret historical approvals, mutate signed records or silently upgrade a pending run.
+
+## Run a reviewed plan
+
+Use `createStudioRun` on a trusted server. See the repository’s `test/studio.test.ts` for a synthetic example.
+
+1. Prepare verified public material and inject [provider ports](./EFFECTS.md), a [persistent journal](./JOURNAL.md), [browser consent](./CONSENT.md) and an independent authority check.
+2. Call `start()` once, then `handoff()`. Deliver the private handoff to the owner. Serve the consent handler from the registered Studio origin. Expose only the redacted `status()` to the agent.
+3. Use `load()` to recover the latest snapshot. Call `advance(revision)` for one step at a time. Require fresh consent after expiry or cancellation. Reconcile ambiguous outcomes before retrying. Never treat approval as a signature or grant.
+
+The fixtures use synthetic IDs and simulated providers. Live use requires verified resource reservations, trusted session and grant checks, receipt keys, provider implementations and a registered HTTPS callback. The sample browser fixture denies all writes.
 
 ## Development
 

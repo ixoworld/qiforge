@@ -18,7 +18,10 @@
     "dist",
     "src",
     "schemas",
-    "fixtures"
+    "fixtures",
+    "CONSENT.md",
+    "EFFECTS.md",
+    "JOURNAL.md"
   ],
   "publishConfig": {
     "access": "public",
@@ -49,7 +52,8 @@
   },
   "devDependencies": {
     "typescript": "^5.9.3",
-    "vitest": "^3.2.4"
+    "vitest": "^3.2.4",
+    "@ixo/impactxclient-sdk": "3.2.0"
   },
   "engines": {
     "node": ">=22"
