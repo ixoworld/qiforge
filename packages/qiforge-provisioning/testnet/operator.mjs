@@ -1,6 +1,7 @@
 // Use in a private QA process only. Never print the handoff or token.
 import { writeFile, readFile } from 'node:fs/promises';
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
 const { fetch, URL, AbortSignal } = globalThis;
 export function operator({ origin, token }) {
   if (
@@ -36,7 +37,11 @@ export function operator({ origin, token }) {
     remove: (id) => call('DELETE', id),
   };
 }
-if (import.meta.main) {
+// Node 22.17 (the workspace pin) predates import.meta.main.
+if (
+  import.meta.main ??
+  (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url)
+) {
   try {
     const [action, path] = process.argv.slice(2);
     const env = process.env;

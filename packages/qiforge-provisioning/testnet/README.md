@@ -15,7 +15,7 @@ Run `pnpm test` and `pnpm build` from the package directory. The host tests subs
 
 ## Exercise a handoff
 
-In a private QA process supply `STUDIO_ORIGIN` and `STUDIO_TOKEN` through the environment. Use `operator({origin,token})` from `operator.mjs` for in-memory automation. Alternatively, on a Node version supporting `import.meta.main` (22.18+, 24.2+), set `HANDOFF` to an unused absolute filename in a private directory outside the checkout.
+In a private QA process supply `STUDIO_ORIGIN` and `STUDIO_TOKEN` through the environment. Use `operator({origin,token})` from `operator.mjs` for in-memory automation. Alternatively, on Node.js 22 or newer, set `HANDOFF` to an unused absolute filename in a private directory outside the checkout.
 
 ```sh
 node testnet/operator.mjs create "$HANDOFF"
